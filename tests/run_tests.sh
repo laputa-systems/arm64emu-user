@@ -781,6 +781,7 @@ if [ -x tests/fixtures/unsupported.bin ]; then
     check_unsup "prctl reported once"    0  $'prctl=-1 errno=22\nprctl=-1 errno=22\nafter' 1 "" / "$UB" prctl
     check_unsup "ioctl reported once"    0  $'ioctl=-1 errno=25\nioctl=-1 errno=25\nafter' 1 "" / "$UB" ioctl
     check_unsup "designed ENOSYS quiet"  0  $'quiet=-1 errno=38\nquiet=-1 errno=38\nafter' 0 "" / "$UB" quiet
+    check_unsup "openat2 reported once"  0  $'openat2=-1 errno=38\nopenat2=-1 errno=38\nafter' 1 "" / "$UB" openat2
     check_unsup "strict syscall"         70 "" 1 "" --strict / "$UB" syscall
     check_unsup "strict prctl"           70 "" 1 "" --strict / "$UB" prctl
     check_unsup "strict ioctl"           70 "" 1 "" --strict / "$UB" ioctl
