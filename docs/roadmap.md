@@ -176,6 +176,13 @@ issues disabled, and posting any of them needs the owner's consent.
   so the job hit its 180-minute limit. Upstream's own run on 90fe88c was
   cancelled the same way. Next step: reproduce it in an i386 container, then
   fix the backend or delete it with the other 32-bit host support in phase 4.
+- On GitHub's runners (kernel 7.0) every emulator process that lives past
+  about 50 ms gains 8 to 9 MB of RSS: pages 0 to 2047 of the shared process
+  registry mapping become resident whatever the guest does. It does not
+  happen on Linux 7.3 hosts, and transparent huge pages are off for shmem
+  there. The `vachurn` fixture now waits past it in both runs. Next step:
+  find what touches those pages, since it inflates every short-lived guest
+  process on those kernels.
 
 ## Sequence
 
