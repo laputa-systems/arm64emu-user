@@ -368,25 +368,45 @@ unchained and chained afresh.
   segments exist.
 - **Key.** A hash of the emulator executable's content, `be_codegen_caps()` (CPU
   features and fuse/VRA knobs), `A64_JIT_PDMAX/SLOWMEM/SSE`, and the format. The image
-  is the guest path and size, which only partitions: a hit also needs the live
+  is the guest path, size and mtime, which only partitions: a hit also needs the live
   guest words to equal the stored ones (and the FP-mode set), so a rebuilt or
   patched binary misses instead of running stale code.
-- **Trust.** The directory and segments must be owned by the effective uid and not
-  group- or other-writable, and are opened without following symlinks. Entries are
-  copied out of the mapping, bounded and checksummed before use. The checksum
-  catches corruption, not forgery: whoever can write the cache can run code as the
-  emulator, so keep it out of anything the guest can write. Failures fall back to
-  translation (a rejected segment is counted; a bad directory disables the cache
-  with a message).
+- **Trust.** The cache is host code that the emulator runs, so the directory must
+  stay out of guest reach: never place it inside a rootfs or any path the guest can
+  write. The root, the partition and every segment must be owned by the effective
+  uid and not group- or other-writable, and are opened without following symlinks;
+  anything else is refused (a bad root or partition disables the cache with a
+  message, a bad segment is skipped and counted). Entries are copied out of the
+  mapping, bounded and checksummed before use. The checksum catches corruption,
+  not forgery: whoever can write the cache as this uid can already run code as
+  this uid.
+- **Truncation while mapped.** Segments are mapped, not copied: copying a 9 to 40 MB
+  segment at every start would cost about as much as the translation it saves. The
+  size is checked against the header before mapping, and the emulator never
+  truncates or rewrites a published segment (it renames new files in and unlinks
+  old ones, which leaves live mappings valid). A SIGBUS therefore needs the owner
+  to truncate a published segment under a running process, which the ownership
+  rule already puts outside the threat model.
+- **Lifecycle.** The root is bounded by `A64_PCACHE_MAX_BYTES` (default 1 GiB).
+  A process that wrote a segment then sums every segment under the root and unlinks
+  the least recently used first (by mtime, never the one just written), removes
+  partitions it empties, and removes temp files older than an hour. A rebuilt
+  emulator or guest (new content hash or mtime) starts a new partition; the old
+  one is no longer used, so it ages out. Loaders refresh a segment's mtime at most once an hour, so a segment in
+  use is not evicted for being old. Within a partition, four or more segments are
+  merged into one.
 - **Not covered.** Code outside the program image and interpreter (dlopen,
-  `ld.so`-loaded libraries), eviction of obsolete partitions, fsync (a torn file
-  fails its checksum).
+  `ld.so`-loaded libraries), and fsync (a torn file fails its checksum).
 
 ## Testing
 
 - `make test-jit` first runs `tests/run_consist.sh` (random-input FP
   consistency, jit vs. interpreter on the same host — the FP corner semantics
-  are host-C by design and have no qemu oracle), then the entire differential
+  are host-C by design and have no qemu oracle) and `tests/run_pcache.sh`
+  (persistent cache, x86-64 hosts: cold, warm and verify-mode runs of a small
+  corpus equal the uncached run; self-modifying code; a rebuilt binary of the
+  same size and mtime; damaged, group-writable and symlinked caches fall back;
+  concurrent writers; variants compact; the size bound evicts), then the entire differential
   suite (bit-exact vs. `qemu-aarch64`) with `--jit` on — the same wrapper
   trick as `make test-seccomp`. `tests/asm/round3.S` and `tests/asm/round4.S`
   are the targeted vectors for everything inlined in rounds 3–4 (addressing

@@ -224,6 +224,7 @@ test32-jit:
 # host this is also the only thing that ever executes backend_a64.c.
 test-jit: arm64chroot
 	sh tests/run_consist.sh ./arm64chroot
+	sh tests/run_pcache.sh ./arm64chroot
 	printf '#!%s\nexec ./arm64chroot --jit "$$@"\n' "$$(command -v sh)" > tests/jit_emu.sh
 	chmod +x tests/jit_emu.sh
 	bash tests/run_tests.sh tests/jit_emu.sh

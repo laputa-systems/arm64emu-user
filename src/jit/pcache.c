@@ -7,7 +7,10 @@
  * refused. Checksums catch truncation and corruption, not forgery: a process
  * able to write this uid's cache can already run code as this uid. Entries
  * are copied out of the mapping before they are checked, and every size and
- * offset is bounded before use. */
+ * offset is bounded before use. A segment is mapped, not copied: its size is
+ * validated before the mapping, and the emulator itself never truncates or
+ * rewrites one (it renames new files in and unlinks old ones), so a SIGBUS
+ * needs the owner to truncate a published segment under a running process. */
 #if defined(__x86_64__)
 
 #include <dirent.h>
@@ -31,6 +34,11 @@
 #define PC_FILE_MAX   (1ull << 30)
 #define PC_PART_MAX   (256ull << 20)
 #define PC_REC_CAP    (128ull << 20)
+#define PC_ROOT_MAX   (1ull << 30)
+#define PC_TOUCH_AFTER 3600
+#define PC_TMP_AGE    3600
+#define PC_EVICT_MAX  65536
+#define PC_SEEN_BITS  21
 
 typedef struct {
     u64 csum;
@@ -78,6 +86,9 @@ static struct {
     u64 hits, misses, stale, corrupt, recorded, skipped, segs_bad, loaded_ent;
     u64 load_ns, write_ns, wrote_bytes, wrote_ents, lookup_ns, install_ns;
     int warned;
+    u64 root_max, evicted;
+    u64 *seen;
+    u32 nseen;
 } g;
 
 static const u64 K1 = 0x9E3779B97F4A7C15ull, K2 = 0xC2B2AE3D27D4EB4Full;
@@ -175,6 +186,10 @@ static void env_parse(void) {
     strcpy(g.root, d);
     const char *v = getenv("A64_PCACHE_VERIFY");
     g.verify = v && *v && strcmp(v, "0");
+    const char *mb = getenv("A64_PCACHE_MAX_BYTES");
+    char *end;
+    unsigned long long n = mb ? strtoull(mb, &end, 10) : 0;
+    g.root_max = mb && *mb && !*end && n ? n : PC_ROOT_MAX;
     const char *s = getenv("A64_PCACHE_STATS");
     g.stats = s && *s && strcmp(s, "0");
     g.env_state = ENV_ON;
@@ -207,13 +222,9 @@ static int build_key(void) {
     return 0;
 }
 
-/* The partition directory for this build/host key and image, as an open fd
- * checked against the trust model; -1 if there is none (create == 0) or it
- * cannot be trusted. Caller holds an fd window. */
-static int open_partition(int create) {
-    char part[48];
-    snprintf(part, sizeof part, "%016llx-%016llx", (unsigned long long)g.key,
-             (unsigned long long)g.image);
+/* The cache root as an open fd checked against the trust model, or -1.
+ * Caller holds an fd window. */
+static int open_root(int create) {
     if (create) mkdir(g.root, 0700);
     int rfd = open(g.root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (rfd < 0) {
@@ -226,6 +237,19 @@ static int open_partition(int create) {
         close(rfd);
         return -1;
     }
+    return rfd;
+}
+
+/* The partition directory for this build/host key and image, as an open fd
+ * checked against the trust model; -1 if there is none (create == 0) or it
+ * cannot be trusted. Caller holds an fd window. */
+static int open_partition(int create) {
+    char part[48];
+    snprintf(part, sizeof part, "%016llx-%016llx", (unsigned long long)g.key,
+             (unsigned long long)g.image);
+    int rfd = open_root(create);
+    if (rfd < 0) return -1;
+    struct stat st;
     if (create) mkdirat(rfd, part, 0700);
     int dfd = openat(rfd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     close(rfd);
@@ -246,8 +270,10 @@ static int seg_map(int dfd, const char *name, PCSeg *out) {
     if (fstat(fd, &st) == 0 && trusted(&st, 0) && st.st_size >= (off_t)sizeof(PCHdr) &&
         (u64)st.st_size <= PC_FILE_MAX && !(st.st_size & 7))
         m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (m == MAP_FAILED) return -1;
+    if (m == MAP_FAILED) {
+        close(fd);
+        return -1;
+    }
     size_t size = (size_t)st.st_size;
     PCHdr h;
     memcpy(&h, m, sizeof h);
@@ -262,6 +288,8 @@ static int seg_map(int dfd, const char *name, PCSeg *out) {
                 pc_hash((const u8 *)m + sizeof h, table_bytes, g.key);
         ok = c == h.csum;
     }
+    if (ok && time(NULL) - st.st_mtime > PC_TOUCH_AFTER) futimens(fd, NULL);
+    close(fd);
     if (!ok) {
         munmap(m, size);
         return -1;
@@ -274,6 +302,12 @@ static int seg_map(int dfd, const char *name, PCSeg *out) {
     return 0;
 }
 
+static void drop_seen(void) {
+    if (g.seen) munmap(g.seen, 8ull << PC_SEEN_BITS);
+    g.seen = NULL;
+    g.nseen = 0;
+}
+
 static void unload(void) {
     for (int i = 0; i < g.nsegs; i++) munmap((void *)g.segs[i].base, g.segs[i].size);
     g.nsegs = 0;
@@ -281,6 +315,7 @@ static void unload(void) {
     if (g.rec) munmap(g.rec, PC_REC_CAP);
     g.rec = NULL;
     g.rec_len = 0;
+    drop_seen();
 }
 
 static int name_is_seg(const char *n) {
@@ -344,7 +379,8 @@ void pcache_image(const char *path, int fd, u64 exe_lo, u64 exe_hi, u64 interp_l
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return;
     size_t n = strlen(path);
-    g.image = pc_hash(path, n & ~7ull, (u64)st.st_size);
+    g.image = pc_hash(path, n & ~7ull,
+                      (u64)st.st_size ^ ((u64)st.st_mtim.tv_sec * K1) ^ (u64)st.st_mtim.tv_nsec);
     u64 tail = 0;
     memcpy(&tail, path + (n & ~7ull), n & 7);
     g.image = pc_hash(&tail, 8, g.image);
@@ -504,7 +540,24 @@ void pcache_record(const JitEnv *env, const JBlock *b, u8 fpmode, const u32 *wor
     u64 size = ent_size(&eh);
     u32 base = (u32)(b->code - env->cache_rx);
     if (!size) { stat_add(&g.skipped, 1); return; }
+    u64 key = pc_hash(words, (4ull * eh.ninsns) & ~7ull, pc ^ ((u64)fpmode << 56));
+    if (eh.ninsns & 1) key = (key ^ words[eh.ninsns - 1]) * K2;
+    key |= 1;
     rec_lock();
+    if (!g.seen)
+        g.seen = mmap(NULL, 8ull << PC_SEEN_BITS, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (g.seen == MAP_FAILED) g.seen = NULL;
+    if (g.seen && g.nseen < (3u << PC_SEEN_BITS) / 4) {
+        u32 m = (1u << PC_SEEN_BITS) - 1, h = (u32)(key >> 32) & m;
+        while (g.seen[h] && g.seen[h] != key) h = (h + 1) & m;
+        if (g.seen[h] == key) {
+            rec_unlock();
+            return;
+        }
+        g.seen[h] = key;
+        g.nseen++;
+    }
     if (!g.rec) {
         void *m = mmap(NULL, PC_REC_CAP, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
@@ -558,6 +611,92 @@ static int item_same(const Item *a, const Item *b) {
                    b->p + b->size - al8(4ull * y.ninsns), 4ull * x.ninsns);
 }
 
+typedef struct {
+    long long mtime;
+    u64 size;
+    char part[34], name[24];
+} Old;
+
+static int old_cmp(const void *a, const void *b) {
+    long long x = ((const Old *)a)->mtime, y = ((const Old *)b)->mtime;
+    return (x > y) - (x < y);
+}
+
+static int name_is_part(const char *n) { return strlen(n) == 33 && n[16] == '-'; }
+
+/* Keeps the root under g.root_max by unlinking the least recently used
+ * segments (mtime, refreshed by loaders), never the one just written, and
+ * sweeps stale temp files and emptied partitions. Races with other processes
+ * only cost them a cache write or a re-translation. Caller holds an fd window. */
+static void evict(const char *keep_part, const char *keep_seg) {
+    int rfd = open_root(0);
+    if (rfd < 0) return;
+    int lfd = dup(rfd);
+    DIR *rd = lfd >= 0 ? fdopendir(lfd) : NULL;
+    if (!rd) {
+        if (lfd >= 0) close(lfd);
+        close(rfd);
+        return;
+    }
+    size_t n = 0, cap = 256;
+    Old *v = malloc(cap * sizeof *v);
+    u64 total = 0;
+    time_t now = time(NULL);
+    struct dirent *pe;
+    while (v && (pe = readdir(rd)) != NULL) {
+        if (!name_is_part(pe->d_name)) continue;
+        int pfd = openat(rfd, pe->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (pfd < 0) continue;
+        struct stat ps;
+        int qfd = fstat(pfd, &ps) == 0 && trusted(&ps, 1) ? dup(pfd) : -1;
+        DIR *pd = qfd >= 0 ? fdopendir(qfd) : NULL;
+        if (!pd && qfd >= 0) close(qfd);
+        struct dirent *de;
+        while (pd && (de = readdir(pd)) != NULL) {
+            int seg = name_is_seg(de->d_name), tmp = !strncmp(de->d_name, ".tmp.", 5);
+            struct stat st;
+            if ((!seg && !tmp) || fstatat(pfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0 ||
+                !S_ISREG(st.st_mode) || st.st_uid != geteuid())
+                continue;
+            if (tmp) {
+                if (now - st.st_mtime > PC_TMP_AGE) unlinkat(pfd, de->d_name, 0);
+                continue;
+            }
+            total += (u64)st.st_size;
+            if (n == PC_EVICT_MAX) continue;
+            if (n == cap) {
+                Old *t = realloc(v, 2 * cap * sizeof *v);
+                if (!t) continue;
+                v = t;
+                cap *= 2;
+            }
+            v[n].mtime = st.st_mtim.tv_sec * 1000000000ll + st.st_mtim.tv_nsec;
+            v[n].size = (u64)st.st_size;
+            snprintf(v[n].part, sizeof v[n].part, "%s", pe->d_name);
+            snprintf(v[n].name, sizeof v[n].name, "%s", de->d_name);
+            n++;
+        }
+        if (pd) closedir(pd);
+        close(pfd);
+    }
+    closedir(rd);
+    if (v && total > g.root_max) {
+        qsort(v, n, sizeof *v, old_cmp);
+        for (size_t i = 0; i < n && total > g.root_max; i++) {
+            if (!strcmp(v[i].part, keep_part) && !strcmp(v[i].name, keep_seg)) continue;
+            char path[80];
+            snprintf(path, sizeof path, "%s/%s", v[i].part, v[i].name);
+            if (unlinkat(rfd, path, 0) == 0) {
+                total -= v[i].size;
+                stat_add(&g.evicted, v[i].size);
+                unlinkat(rfd, v[i].part, AT_REMOVEDIR);
+            }
+        }
+    }
+    free(v);
+    close(rfd);
+}
+
 static int write_all(int fd, const u8 *p, size_t n) {
     while (n) {
         ssize_t w = write(fd, p, n);
@@ -568,8 +707,7 @@ static int write_all(int fd, const u8 *p, size_t n) {
     return 0;
 }
 
-static void write_segment(int merge) {
-    size_t cap = 256, n = 0;
+static void write_segment(int merge) {    size_t cap = 256, n = 0;
     Item *items = malloc(cap * sizeof *items);
     if (!items) return;
     int ok = 1;
@@ -646,7 +784,7 @@ static void write_segment(int merge) {
     snprintf(tmp, sizeof tmp, ".tmp.%d.%llx", (int)getpid(),
              (unsigned long long)(sprof_now() & 0xffffff));
     fdwin_enter();
-    int dfd = open_partition(1);
+    int dfd = open_partition(1), wrote = 0;
     if (dfd >= 0) {
         int fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0) {
@@ -655,6 +793,7 @@ static void write_segment(int merge) {
             if (wr == 0 && renameat(dfd, tmp, dfd, name) == 0) {
                 stat_add(&g.wrote_bytes, cur);
                 stat_add(&g.wrote_ents, kept);
+                wrote = 1;
                 if (merge)
                     for (int s = 0; s < g.nsegs; s++)
                         if (strcmp(g.segs[s].name, name)) unlinkat(dfd, g.segs[s].name, 0);
@@ -663,6 +802,12 @@ static void write_segment(int merge) {
             }
         }
         close(dfd);
+        if (wrote) {
+            char part[48];
+            snprintf(part, sizeof part, "%016llx-%016llx", (unsigned long long)g.key,
+                     (unsigned long long)g.image);
+            evict(part, name);
+        }
     }
     fdwin_leave();
 done:
@@ -684,17 +829,19 @@ void pcache_flush(void) {
         fprintf(stderr,
                 "[a64pcache] pid=%d segs=%d seg_bytes=%llu hits=%llu misses=%llu stale=%llu "
                 "corrupt=%llu segs_bad=%llu recorded=%llu skipped=%llu wrote_ents=%llu "
-                "wrote_bytes=%llu load_ms=%.3f write_ms=%.3f lookup_ms=%.3f install_ms=%.3f\n",
+                "wrote_bytes=%llu evicted=%llu load_ms=%.3f write_ms=%.3f lookup_ms=%.3f install_ms=%.3f\n",
                 (int)getpid(), g.nsegs, (unsigned long long)g.seg_bytes,
                 (unsigned long long)g.hits, (unsigned long long)g.misses,
                 (unsigned long long)g.stale, (unsigned long long)g.corrupt,
                 (unsigned long long)g.segs_bad, (unsigned long long)g.recorded,
                 (unsigned long long)g.skipped, (unsigned long long)g.wrote_ents,
-                (unsigned long long)g.wrote_bytes, (double)g.load_ns / 1e6,
+                (unsigned long long)g.wrote_bytes, (unsigned long long)g.evicted,
+                (double)g.load_ns / 1e6,
                 (double)g.write_ns / 1e6, (double)g.lookup_ns / 1e6,
                 (double)g.install_ns / 1e6);
         g.hits = g.misses = g.stale = g.corrupt = g.recorded = g.skipped = 0;
         g.wrote_bytes = g.wrote_ents = g.load_ns = g.write_ns = g.segs_bad = 0;
+        g.evicted = 0;
         g.lookup_ns = g.install_ns = 0;
     }
     rec_unlock();
@@ -712,8 +859,10 @@ void pcache_fork_child(void) {
     if (g.env_state != ENV_ON) return;
     g.rec_lock = 0;
     g.rec_len = 0;
+    drop_seen();
     g.hits = g.misses = g.stale = g.corrupt = g.recorded = g.skipped = 0;
     g.wrote_bytes = g.wrote_ents = g.load_ns = g.write_ns = g.segs_bad = 0;
+    g.evicted = 0;
 }
 
 #endif /* __x86_64__ */
