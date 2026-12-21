@@ -114,9 +114,9 @@ typedef struct JitEnv {
      * BR/BLR/RET: guest pc -> block entry. Purged on any invalidation. */
 #define JIT_JC_BITS 12
 #define JIT_JC_SIZE (1u << JIT_JC_BITS)
-    /* 16 bytes on every host, for the same reason as DTlbEntry: the inline
-     * probe scales the index by a shift. */
-    struct JCEnt { u64 pc; const u8 *code; A64_HOST_PTRPAD } jcache[JIT_JC_SIZE];
+    /* 16 bytes, for the same reason as DTlbEntry: the inline probe scales
+     * the index by a shift. */
+    struct JCEnt { u64 pc; const u8 *code; } jcache[JIT_JC_SIZE];
 
     const u8 *epilogue_rx;      /* generated blocks jump here to exit */
     u32 (*enter)(struct JitEnv *env, const u8 *code_rx);   /* returns exit id */

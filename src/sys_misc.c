@@ -452,21 +452,8 @@ SYSDEF(futex) {
             }
         }
         /* GTimespec is exactly struct __kernel_timespec, so the guest's timeout
-         * needs no conversion -- but on a 32-bit host it must not go to plain
-         * SYS_futex, whose timespec is two 32-bit words there. It would read
-         * tv_sec's low half as the seconds and its *high* half (always 0) as the
-         * nanoseconds, so every sub-second wait returned ETIMEDOUT at once and
-         * timed condvar/semaphore waits busy-spun. */
-#if defined(SYS_futex_time64) && __SIZEOF_LONG__ == 4
-        r = syscall(SYS_futex_time64, uaddr, (int)a1, (u32)a2, &gts, uaddr2, (u32)a5);
-        if (r < 0 && errno == ENOSYS) {   /* kernel older than 5.1 */
-            struct { s32 tv_sec, tv_nsec; } t32 =
-                { (s32)gts.tv_sec, (s32)gts.tv_nsec };
-            r = syscall(SYS_futex, uaddr, (int)a1, (u32)a2, &t32, uaddr2, (u32)a5);
-        }
-#else
+         * needs no conversion. */
         r = syscall(SYS_futex, uaddr, (int)a1, (u32)a2, &gts, uaddr2, (u32)a5);
-#endif
     } else {
         /* val2 (wake/requeue count) for the ops that take one, else no timeout. */
         unsigned long arg3 = takes_ts ? 0 : (u32)a3;
