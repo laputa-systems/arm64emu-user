@@ -3069,6 +3069,8 @@ static void dethread_join(CPU *c) {
     thr_reg_set_pers(g_tls.tid, m->dethread_personality);
     g_tls.personality = m->dethread_personality;
     pers_host_sticky(g_tls.personality);
+    prctl(PR_SET_PDEATHSIG, (unsigned long)m->dethread_pdeathsig);
+    if (m->dethread_slack > 0) prctl(PR_SET_TIMERSLACK, (unsigned long)m->dethread_slack);
     g_tls.image_gen = __atomic_load_n(&m->image_gen, __ATOMIC_ACQUIRE);
     g_tls.stop_gen = __atomic_load_n(&m->stop_gen, __ATOMIC_ACQUIRE);
     __atomic_store_n(&m->dethread_req, 0, __ATOMIC_RELEASE);
@@ -3164,6 +3166,9 @@ static int dethread_begin(CPU *c, const char *gpath, int *carrier_is_me) {
     __atomic_store_n(&m->dethread_parked, 0, __ATOMIC_RELAXED);
     __atomic_store_n(&m->dethread_done, 0, __ATOMIC_RELAXED);
     m->dethread_sigmask = g_tls.sigmask;
+    int pdsig = 0;
+    m->dethread_pdeathsig = prctl(PR_GET_PDEATHSIG, &pdsig) == 0 ? pdsig : 0;
+    m->dethread_slack = prctl(PR_GET_TIMERSLACK);
     m->dethread_ptlink = NULL;
     __atomic_store_n(&m->dethread_state, DT_PENDING, __ATOMIC_RELEASE);
     /* Publish the call-out last: this counter is what the run loop reads. */
