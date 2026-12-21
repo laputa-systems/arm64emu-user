@@ -514,7 +514,14 @@ static int put_locks(int fd) {
  * address space" nothing was enforcing and hidden the one that was. Column
  * layout and wording are the kernel's (fs/proc/base.c), because this is a file
  * people grep. */
-static void put_limits(int fd, struct Machine *m) {
+/* The table /proc/<pid>/limits shows: this process's own, or what another
+ * guest process published (0 when it has published nothing). */
+static int limits_table(struct Machine *m, s32 pid, int self, GRlimit *tab) {
+    if (self) { rlim_snapshot(m, tab); return 1; }
+    return rlim_of_process(pid, tab);
+}
+
+static void put_limits(int fd, const GRlimit *tab) {
     static const struct { const char *name, *unit; } ln[G_RLIM_NLIMITS] = {
         [G_RLIMIT_CPU]        = { "Max cpu time",           "seconds"   },
         [G_RLIMIT_FSIZE]      = { "Max file size",          "bytes"     },
@@ -537,8 +544,7 @@ static void put_limits(int fd, struct Machine *m) {
             "Limit", "Soft Limit", "Hard Limit", "Units");
     for (int i = 0; i < G_RLIM_NLIMITS; i++) {
         char cur[24], max[24];
-        GRlimit rl;
-        rlim_get(m, i, &rl);   /* the pair, as proc_pid_limits copies it */
+        GRlimit rl = tab[i];
         if (rl.rlim_cur == G_RLIM_INFINITY) strcpy(cur, "unlimited");
         else snprintf(cur, sizeof cur, "%llu",
                       (unsigned long long)rl.rlim_cur);
@@ -1315,7 +1321,11 @@ int procfs_pre_read(CPU *c, int fd, s64 off, s64 *ret) {
     case PF_LOADAVG: put_loadavg(fd);   break;
     case PF_UPTIME:  put_uptime(fd, m); break;
     case PF_STAT:    put_stat(fd, m);   break;
-    case PF_LIMITS:  put_limits(fd, m); break;   /* setrlimit since the open */
+    case PF_LIMITS: {   /* setrlimit since the open */
+        GRlimit tab[G_RLIM_NLIMITS];
+        if (limits_table(m, m->pf_fds[i].pid, m->pf_fds[i].self, tab)) put_limits(fd, tab);
+        break;
+    }
     case PF_LOCKS:   put_locks(fd);     break;   /* locks come and go */
     /* Re-read after a write must show what was written -- by us or, for a
      * child's namespace, by whoever set it up. */
@@ -2167,6 +2177,22 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret) {
                        gflags, ret);
     }
 
+    /* /proc/<pid>/limits of ANOTHER guest process: what it published in the
+     * registry. The host's file is its emulator's, whose open-file limit runs
+     * at the hard limit and whose address-space limits are not the guest's. */
+    s32 lpid;
+    const char *ltail = proc_other_tail(canon, &lpid);
+    if (ltail && lpid != (s32)getpid() && !strcmp(ltail, "limits") && proctab_has(lpid)) {
+        GRlimit tab[G_RLIM_NLIMITS];
+        if (!limits_table(m, lpid, 0, tab)) return 0;   /* nothing published yet */
+        if ((gflags & O_ACCMODE) != O_RDONLY) { *ret = -EACCES; return 1; }
+        if (gflags & G_O_DIRECTORY)           { *ret = -ENOTDIR; return 1; }
+        int fd = synth_memfd();
+        if (fd < 0) { *ret = synth_denied(); return 1; }
+        put_limits(fd, tab);
+        return pf_hand(m, fd, PF_LIMITS, lpid, 0, gflags, ret);
+    }
+
     /* Address-space files of ANOTHER guest process: refused, never passed
      * through (see proc_addrspace_leaf in path.c). Only for a pid we admit
      * exists -- a non-guest one keeps path.c's ENOENT, so this cannot be used
@@ -2329,8 +2355,8 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret) {
         else if (!strcmp(tail, "mounts"))     kind = PF_MOUNTS;
         else if (!strcmp(tail, "mountinfo"))  kind = PF_MOUNTINFO;
         else if (!strcmp(tail, "mountstats")) kind = PF_MOUNTSTATS;
-        /* Only this process's: another guest's limits live in its own Machine,
-         * which is not shared, and its host file describes its emulator. */
+        /* This process's; another guest's is answered above, from what it
+         * published in the registry. */
         else if (!strcmp(tail, "limits"))     kind = PF_LIMITS;
         /* Writable, and only while the guest believes it has a user namespace
          * of its own -- otherwise the host files are the truthful answer. */
@@ -2419,7 +2445,12 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret) {
          * refuses is left to the host, which discloses nothing that way. */
         if (put_locks(fd) < 0) { fdheld_close(fd); return 0; }
         break;
-    case PF_LIMITS:     put_limits(fd, m); break;
+    case PF_LIMITS: {
+        GRlimit tab[G_RLIM_NLIMITS];
+        limits_table(m, 0, 1, tab);
+        put_limits(fd, tab);
+        break;
+    }
     case PF_UIDMAP: case PF_GIDMAP: case PF_SETGROUPS:
                         put_idmap(fd, m, kind, 0); break;
     }

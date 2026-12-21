@@ -257,9 +257,9 @@ struct Machine {
      * sys.h), which puts the emulator's own descriptors above every number the
      * guest can hold. tests/c/fdlimit.c is the differential record.
      *
-     * The rest are stored here too -- so the guest reads back one coherent set
-     * -- and also applied to the host, where the host is the thing that
-     * enforces them.
+     * The rest are the host's, read from it and applied to it, where the host
+     * is the thing that enforces them -- and where another guest process's
+     * prlimit64 can reach them. Their entries here are only the seed.
      *
      * Written under the task lock (rlim_set, sys_misc.c), where do_prlimit
      * writes under task_lock, and read as a pair under it; a single field is
@@ -530,6 +530,9 @@ static inline int fake_root(const struct Machine *m) {
 u64  rlim_cur(struct Machine *m, int res);
 u64  rlim_max(struct Machine *m, int res);
 void rlim_get(struct Machine *m, int res, GRlimit *out);
+void rlim_snapshot(struct Machine *m, GRlimit *tab);   /* all of them, as one */
+void rlim_publish(struct Machine *m);                  /* ...into the registry */
+int  rlim_of_process(s32 pid, GRlimit *tab);           /* another guest's; 0 = unknown */
 
 /* Ownership remap for -fake-id: a file the host reports as owned by the real
  * invoking user is presented to the guest as owned by the fake identity;
@@ -1127,6 +1130,18 @@ void exec_close_image(int fd);
  * multicall binary made of hardlinks (uutils' coreutils) checks that the last
  * component of /proc/self/exe is the utility it was run as. */
 #define PATH_STOP_AT_L2S   4
+/* openat2's RESOLVE_* rules (sys_file.c). PATH_BENEATH answers EXDEV to any
+ * step out of the starting directory: an absolute path or symlink, a ".." above
+ * it, a magic link. PATH_IN_ROOT makes the starting directory the root that
+ * absolute names re-root at and ".." stops at; a magic link is EXDEV there too.
+ * PATH_NO_SYMLINKS answers ELOOP to any symlink the walk would follow and
+ * PATH_NO_MAGICLINKS to a /proc magic link. PATH_NO_XDEV answers EXDEV to a
+ * step onto another mount. */
+#define PATH_BENEATH        8
+#define PATH_IN_ROOT       16
+#define PATH_NO_SYMLINKS   32
+#define PATH_NO_MAGICLINKS 64
+#define PATH_NO_XDEV      128
 int path_resolve(struct Machine *m, int dirfd, const char *gpath,
                  unsigned flags, char *host_out, char *canon_out);
 
@@ -1612,6 +1627,13 @@ int  proctab_setgroups_write(s32 pid, int deny, int *err);
 void proctab_mem_publish(const ProcMem *pm);          /* the owner, on change */
 void proctab_mem_seed(int slot, const ProcMem *pm);   /* pre-fork, as seccomp */
 int  proctab_mem_get(s32 pid, ProcMem *out);          /* a reader; 0 = unknown */
+/* A guest process's resource limits (G_RLIM_NLIMITS of them), published by
+ * the owner on every change and seeded into a fork child's reservation, for
+ * another process's prlimit64 and /proc/<pid>/limits. _get answers 0 when
+ * nothing has been published. */
+void proctab_rlim_publish(const GRlimit *tab);
+void proctab_rlim_seed(int slot, const GRlimit *tab);
+int  proctab_rlim_get(s32 pid, GRlimit *tab);
 
 /* The rusage layout the *kernel* fills, which is not always the libc's: a
  * 32-bit host built with 64-bit time_t (-D_TIME_BITS=64 here, and 32-bit musl
