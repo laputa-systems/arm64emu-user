@@ -3293,6 +3293,9 @@ static const IoctlEnt ioctl_tab[] = {
     { 0x5421 /*FIONBIO*/,    4, 2, IOK_FILE },
     { 0x5422 /*TIOCNOTTY*/,  0, 0, IOK_TTY },
     { 0x8905 /*SIOCATMARK*/, 4, 1, IOK_FILE },   /* sockatmark(3); ENOTTY off a socket */
+    { 0x540C /*TIOCEXCL*/,   0, 0, IOK_TTY },     /* exclusive mode on, off, and its state */
+    { 0x540D /*TIOCNXCL*/,   0, 0, IOK_TTY },
+    { 0x80045440 /*TIOCGEXCL*/, 4, 1, IOK_TTY },
     { 0x5451 /*FIOCLEX*/,    0, 0, IOK_FD },
     { 0x5450 /*FIONCLEX*/,   0, 0, IOK_FD },
     { 0x80045430 /*TIOCGPTN*/, 4, 1, IOK_TTY },
@@ -5940,6 +5943,22 @@ SYSDEF(splice) {
     if (inp)  { s64 g = in_off;  if (copy_to_guest(c, a1, &g, 8) < 0) return (u64)(s64)-EFAULT; }
     if (outp) { s64 g = out_off; if (copy_to_guest(c, a3, &g, 8) < 0) return (u64)(s64)-EFAULT; }
     return (u64)n;
+}
+
+SYSDEF(tee) {
+    /* tee(fd_in, fd_out, len, flags): duplicates pipe contents between two
+     * pipes, consuming nothing. Guest fd == host fd and SPLICE_F_* are
+     * arch-generic, so it forwards like splice; the host answers EINVAL for
+     * a descriptor that is no pipe. */
+    if (mfd_write_denied(c, (int)a1)) return (u64)(s64)-EPERM;
+    size_t len = rw_count(a2);
+    ssize_t n;
+#ifdef __BIONIC__
+    n = syscall(SYS_tee, (int)a0, (int)a1, len, (unsigned)a3);
+#else
+    n = tee((int)a0, (int)a1, len, (unsigned)a3);
+#endif
+    return n < 0 ? host_err() : (u64)n;
 }
 
 SYSDEF(copy_file_range) {

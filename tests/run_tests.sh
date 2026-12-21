@@ -2873,6 +2873,11 @@ check_fixture ptsioctl $'softcar_get0=0\nsoftcar_set1=0 errno=0\nsoftcar_now=1 c
 # output is a real kernel's.
 check_fixture ioctlorder $'pipe_tcsets=-1 errno=25\npipe_tiocswinsz=-1 errno=25\npipe_tiocspgrp=-1 errno=25\nsock_tcsets=-1 errno=25\nclosed_tcsets=-1 errno=9\nclosed_fionbio=-1 errno=9\nopath_tcsets=-1 errno=9\nslave_tiocmset=-1 errno=25\nslave_tiocmbis=-1 errno=25\nslave_tiocpkt=-1 errno=25\nslave_tiocsptlck=-1 errno=25\nslave_tcsets=-1 errno=14\nslave_tiocswinsz=-1 errno=14\nslave_tiocssoftcar=-1 errno=14\nmaster_tiocpkt=-1 errno=14\npipe_fionbio=-1 errno=14\npipe_tcgets=-1 errno=25\nslave_tcgets=-1 errno=14\nslave_tiocgsoftcar=-1 errno=14\nsock_tiocoutq=-1 errno=14\ndone' \
     "A64_TTYIOCTL_FORCE_DENY=1" "denied tier"
+# Setting a clock unprivileged (the kernel's errnos in its order, the clock
+# untouched), tee(2) between pipes, and the pty exclusive-mode ioctls.
+# Self-checking: qemu-user answers several of the clock rows itself. The
+# expected output is a real kernel's.
+check_fixture settime $'realtime=-1 errno=1\nrealtime_bad_nsec=-1 errno=22\nrealtime_negative=-1 errno=22\nrealtime_null=-1 errno=14\nmonotonic=-1 errno=22\nmonotonic_null=-1 errno=22\nboottime=-1 errno=22\nprocess_cputime=-1 errno=22\nthread_cputime=-1 errno=22\nunknown_clock_99=-1 errno=22\nsettimeofday=-1 errno=1\nsettimeofday_bad_usec=-1 errno=22\nsettimeofday_tz=-1 errno=1\nsettimeofday_bad_tz=-1 errno=1\nsettimeofday_null_null=-1 errno=1\nrealtime_untouched=1\ntee: w=7 t=7 a=teedata/7 b=teedata/7\ntee_from_non-pipe=-1 errno=22\ntiocexcl=0\ntiocgexcl=0\nexcl_state=1\ntiocnxcl=0\nexcl_state_after=0\ntiocexcl_non-tty=-1 errno=25\ndone'
 # AT_EXECFN and comm: the path execve was GIVEN, not the one it resolved to.
 # Through a symlink, a relative path or a script a kernel keeps the name as
 # written; the emulator reported the resolved file's, and uutils' coreutils

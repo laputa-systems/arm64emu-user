@@ -28,7 +28,7 @@ SYSDEF(utimensat); SYSDEF(fsync); SYSDEF(fdatasync); SYSDEF(sendfile);
 SYSDEF(sync); SYSDEF(syncfs); SYSDEF(readahead);
 SYSDEF(mount); SYSDEF(pivot_root); SYSDEF(seccomp); SYSDEF(umount2);
 SYSDEF(fallocate); SYSDEF(statfs); SYSDEF(fstatfs); SYSDEF(truncate);
-SYSDEF(statx); SYSDEF(ppoll); SYSDEF(pselect6); SYSDEF(splice);
+SYSDEF(statx); SYSDEF(ppoll); SYSDEF(pselect6); SYSDEF(splice); SYSDEF(tee);
 SYSDEF(copy_file_range); SYSDEF(flock); SYSDEF(faccessat2);
 SYSDEF(sync_file_range); SYSDEF(eventfd2);
 SYSDEF(inotify_init1); SYSDEF(inotify_add_watch); SYSDEF(inotify_rm_watch);
@@ -76,7 +76,7 @@ SYSDEF(rt_sigqueueinfo); SYSDEF(rt_tgsigqueueinfo); SYSDEF(pidfd_send_signal);
 SYSDEF(pidfd_open); SYSDEF(pidfd_getfd); SYSDEF(signalfd4);
 
 /* sys_time.c */
-SYSDEF(clock_gettime); SYSDEF(clock_getres); SYSDEF(clock_nanosleep);
+SYSDEF(clock_gettime); SYSDEF(clock_settime); SYSDEF(settimeofday); SYSDEF(clock_getres); SYSDEF(clock_nanosleep);
 SYSDEF(gettimeofday); SYSDEF(nanosleep); SYSDEF(setitimer); SYSDEF(getitimer);
 SYSDEF(timerfd_create); SYSDEF(timerfd_settime); SYSDEF(timerfd_gettime);
 SYSDEF(timer_create); SYSDEF(timer_settime); SYSDEF(timer_gettime);
@@ -156,6 +156,7 @@ static const struct {
     { G_NR_ppoll, sys_ppoll, "ppoll" },
     { G_NR_pselect6, sys_pselect6, "pselect6" },
     { G_NR_splice, sys_splice, "splice" },
+    { G_NR_tee, sys_tee, "tee" },
     { G_NR_copy_file_range, sys_copy_file_range, "copy_file_range" },
     { G_NR_readlinkat, sys_readlinkat, "readlinkat" },
     { G_NR_newfstatat, sys_newfstatat, "newfstatat" },
@@ -290,6 +291,8 @@ static const struct {
     { G_NR_signalfd4, sys_signalfd4, "signalfd4" },
 
     { G_NR_clock_gettime, sys_clock_gettime, "clock_gettime" },
+    { G_NR_clock_settime, sys_clock_settime, "clock_settime" },
+    { G_NR_settimeofday, sys_settimeofday, "settimeofday" },
     { G_NR_clock_getres, sys_clock_getres, "clock_getres" },
     { G_NR_clock_nanosleep, sys_clock_nanosleep, "clock_nanosleep" },
     { G_NR_gettimeofday, sys_gettimeofday, "gettimeofday" },
@@ -409,7 +412,7 @@ static const u16 quiet_enosys[] = {
     G_NR_init_module, G_NR_delete_module, G_NR_reboot, G_NR_setdomainname,
     G_NR_swapon, G_NR_swapoff, G_NR_finit_module, G_NR_kexec_file_load,
     /* clock setting */
-    G_NR_clock_settime, G_NR_settimeofday, G_NR_adjtimex, G_NR_clock_adjtime,
+    G_NR_adjtimex, G_NR_clock_adjtime,
     /* security / introspection */
     G_NR_kcmp, G_NR_bpf, G_NR_pkey_mprotect,
     G_NR_io_pgetevents,
@@ -430,7 +433,7 @@ static const u16 quiet_enosys[] = {
 static const struct { u16 nr; const char *name; } sysname_extra[] = {
     { G_NR_acct, "acct" }, { G_NR_adjtimex, "adjtimex" }, { G_NR_bpf, "bpf" },
     { G_NR_cachestat, "cachestat" }, { G_NR_clock_adjtime, "clock_adjtime" },
-    { G_NR_clock_settime, "clock_settime" }, { G_NR_clone3, "clone3" },
+    { G_NR_clone3, "clone3" },
     { G_NR_close_range, "close_range" }, { G_NR_delete_module, "delete_module" },
     { G_NR_epoll_pwait2, "epoll_pwait2" }, { G_NR_fanotify_init, "fanotify_init" },
     { G_NR_finit_module, "finit_module" },
@@ -461,9 +464,8 @@ static const struct { u16 nr; const char *name; } sysname_extra[] = {
     { G_NR_sched_getattr, "sched_getattr" }, { G_NR_sched_setattr, "sched_setattr" },
     { G_NR_setdomainname, "setdomainname" }, { G_NR_set_mempolicy, "set_mempolicy" },
     { G_NR_set_mempolicy_home_node, "set_mempolicy_home_node" },
-    { G_NR_settimeofday, "settimeofday" },
     { G_NR_statmount, "statmount" },
-    { G_NR_swapoff, "swapoff" }, { G_NR_swapon, "swapon" }, { G_NR_tee, "tee" },
+    { G_NR_swapoff, "swapoff" }, { G_NR_swapon, "swapon" },
     { G_NR_userfaultfd, "userfaultfd" },
     { G_NR_vhangup, "vhangup" }, { G_NR_vmsplice, "vmsplice" },
 };

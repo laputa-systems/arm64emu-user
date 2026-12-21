@@ -111,6 +111,12 @@ is not the oracle for most, so the expected block is a native run's):
   `SIOCATMARK` (`sockatmark(3)`) is in the table as an int out. Both were
   missing, so every PTY pair a libc opens through `TIOCGPTPEER` failed
   `ENOTTY` (`tests/c/ptypeer.c`).
+- `TIOCEXCL`, `TIOCNXCL` and `TIOCGEXCL` (a tty's exclusive mode) are in the
+  table, and `tee(2)` is forwarded to the host. `clock_settime` and
+  `settimeofday` are forwarded after the guest's arguments are read, so the
+  host kernel answers with its own errnos in its own order: a clock with no
+  setter is `EINVAL` before its timespec is read, and an unprivileged caller
+  gets `EPERM`. All five were `ENOSYS` or `ENOTTY` (`tests/fixtures/settime.c`).
 - The termios2 ioctls — `TCGETS2`, `TCSETS2`, `TCSETSW2`, `TCSETSF2` — are in
   the `ioctl` table beside `TCGETS`/`TCSETS*`, as the 44-byte `struct termios2`
   (the 36-byte termios plus `c_ispeed`/`c_ospeed`, the same layout on every

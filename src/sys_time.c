@@ -5,8 +5,10 @@
 #include <signal.h>
 #include <string.h>
 #include <sys/time.h>
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "sys.h"
 
@@ -48,6 +50,41 @@ static int clockid_allowed(s32 id) {
     s32 pid = (s32)((u32)~id >> 3);
     if (pid == 0) return 1;                      /* this task */
     return (id & 4 /* PERTHREAD */) ? proctab_has_task(pid) : proctab_has(pid);
+}
+
+/* Linux reads a clock's setter before the timespec (EINVAL, then EFAULT),
+ * and settimeofday(NULL, tz) still reaches the capability check, which libc
+ * wrappers skip, so the host is called through syscall(2). */
+static int settable_clock(s32 clk) {
+    return clk == 0 /*REALTIME*/ || (clk < 0 && clockid_allowed(clk));
+}
+
+SYSDEF(clock_settime) {
+    s32 clk = (s32)a0;
+    if (!settable_clock(clk)) return (u64)(s64)-EINVAL;
+    struct timespec ts;
+    if (ts_in(c, a1, &ts) < 0) return (u64)(s64)-EFAULT;
+    long r = syscall(SYS_clock_settime, (clockid_t)clk, &ts);
+    return r < 0 ? host_err() : 0;
+}
+
+SYSDEF(settimeofday) {
+    struct timeval tv;
+    struct timezone tz;
+    if (a0) {
+        s64 g[2];
+        if (copy_from_guest(c, g, a0, sizeof g) < 0) return (u64)(s64)-EFAULT;
+        tv.tv_sec = (time_t)g[0];
+        tv.tv_usec = (suseconds_t)g[1];
+    }
+    if (a1) {
+        s32 g[2];
+        if (copy_from_guest(c, g, a1, sizeof g) < 0) return (u64)(s64)-EFAULT;
+        tz.tz_minuteswest = g[0];
+        tz.tz_dsttime = g[1];
+    }
+    long r = syscall(SYS_settimeofday, a0 ? &tv : NULL, a1 ? &tz : NULL);
+    return r < 0 ? host_err() : 0;
 }
 
 SYSDEF(clock_gettime) {

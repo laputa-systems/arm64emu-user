@@ -149,6 +149,7 @@ static const struct { u16 nr; u8 t[6]; u8 rt; } argdefs[] = {
     { G_NR_ppoll,     { AT_PTR, AT_UINT, AT_TIMESPEC, AT_PTR, AT_UINT }, 0 },
     { G_NR_pselect6,  { AT_INT, AT_PTR, AT_PTR, AT_PTR, AT_TIMESPEC, AT_PTR }, 0 },
     { G_NR_splice,    { AT_FD, AT_PTR, AT_FD, AT_PTR, AT_UINT, AT_HEX }, 0 },
+    { G_NR_tee,       { AT_FD, AT_FD, AT_UINT, AT_HEX }, 0 },
     { G_NR_copy_file_range, { AT_FD, AT_PTR, AT_FD, AT_PTR, AT_UINT, AT_HEX }, 0 },
     { G_NR_sync,      { AT_NONE }, 0 },
     { G_NR_syncfs,    { AT_FD }, 0 },
@@ -281,6 +282,8 @@ static const struct { u16 nr; u8 t[6]; u8 rt; } argdefs[] = {
     { G_NR_sigaltstack,    { AT_PTR, AT_PTR }, 0 },
     /* time */
     { G_NR_clock_gettime,  { AT_INT, AT_TIMESPEC_O }, 0 },
+    { G_NR_clock_settime,  { AT_INT, AT_PTR }, 0 },
+    { G_NR_settimeofday,   { AT_PTR, AT_PTR }, 0 },
     { G_NR_clock_getres,   { AT_INT, AT_TIMESPEC_O }, 0 },
     { G_NR_gettimeofday,   { AT_TIMEVAL_O, AT_PTR }, 0 },
     { G_NR_nanosleep,      { AT_TIMESPEC, AT_PTR }, 0 },
