@@ -271,8 +271,6 @@ byte-for-byte identical.
 ```sh
 make                 # native build (./arm64chroot)
 make test            # differential test suite
-make test-seccomp    # same suite with the emulator under an Android-Oreo
-                     # seccomp mimic (no device needed)
 ```
 
 The suite runs on an x86-64 host and on a real AArch64 one, and works out for
