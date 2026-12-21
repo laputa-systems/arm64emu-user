@@ -28,3 +28,6 @@ tests/.cache/
 
 # code editors
 *.swp
+
+# fleet scratch
+/.work/
