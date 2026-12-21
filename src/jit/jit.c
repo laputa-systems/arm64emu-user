@@ -62,8 +62,7 @@ static inline u8 jit_fpmode(const CPU *c) {
 }
 
 /* ---- backend stubs for hosts without a code generator ---- */
-#if !defined(__x86_64__) && !defined(__aarch64__) && !defined(__i386__) && \
-    !defined(__arm__)
+#if !defined(__x86_64__) && !defined(__aarch64__)
 int  be_available(void) { return 0; }
 void be_emit_thunks(Emit *e, JitEnv *env) { (void)e; (void)env; }
 int  be_emit_block(Emit *e, JitEnv *env, JBlock *b, const struct IRBlock *ir) {

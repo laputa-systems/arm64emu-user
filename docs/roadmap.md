@@ -180,12 +180,12 @@ issues disabled, and posting any of them needs the owner's consent.
   tool the minimal rootfs lacks; 21 need triage. The 15 Crabc tests are the
   classes listed above. The only features reported unsupported were
   `openat2` and `prctl(PR_SET_PTRACER)`.
-- CI no longer runs `make test32-jit`. At the fork point the `sigtramp`
-  fixture, which floods a thread with 20,000 signals, takes 34 minutes under
+- The 32-bit host builds are retired. At the fork point the `sigtramp`
+  fixture, which floods a thread with 20,000 signals, took 34 minutes under
   the i686 interpreter and did not finish in 107 minutes under the i686 JIT,
-  so the job hit its 180-minute limit. Upstream's own run on 90fe88c was
-  cancelled the same way. Next step: reproduce it in an i386 container, then
-  retire the 32-bit host backend with the other out-of-scope platforms in phase 2; do not spend fleet compute repairing it.
+  so the job hit its 180-minute limit; upstream's own run on 90fe88c was
+  cancelled the same way. The i686 and ARM32 backends, `make m32`, `make
+  test32` and `make test32-jit` are gone; the tagged reference keeps them.
 - On GitHub's runners (kernel 7.0) every emulator process that lives past
   about 50 ms gains 8 to 9 MB of RSS: pages 0 to 2047 of the shared process
   registry mapping become resident whatever the guest does. It does not

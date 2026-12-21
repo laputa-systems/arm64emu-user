@@ -17,7 +17,7 @@ Emulator has 2 modes:
 
 * Interpreter: very slow, doesn't use translation to host machine code and
   therefore is portable.
-* JIT: fast, available only for AArch64, x86-64, i686 and ARM32 hosts. If SELinux restricts
+* JIT: fast, available only for AArch64 and x86-64 hosts. If SELinux restricts
   execmem, emulator falls back to memfd dual-mapping or to the interpreter.
 
 If you are interested in a system-mode emulator that can actually boot
@@ -60,8 +60,8 @@ arm64chroot [options] <rootfs> <program> [args...]
                           (symbolic flags, quoted strings, structs, errno)
   -d, --debug             Per-instruction trace (very verbose)
   -j, --jit               Translate hot basic blocks to native code (AArch64 /
-                          x86-64 / i686 / ARM32 hosts; falls back to the
-                          interpreter elsewhere)
+                          x86-64 hosts; falls back to the interpreter
+                          elsewhere)
       --no-predecode      Disable the decoded-instruction cache (diagnostic; slower)
       --strict            Exit 70 at the first unsupported syscall, prctl option
                           or ioctl, including calls a libc probes for and falls
@@ -270,7 +270,6 @@ byte-for-byte identical.
 
 ```sh
 make                 # native build (./arm64chroot)
-make m32             # 32-bit build (gcc -m32 on x86-64, armhf on an ARM host)
 make test            # differential test suite
 make test-seccomp    # same suite with the emulator under an Android-Oreo
                      # seccomp mimic (no device needed)
@@ -283,8 +282,6 @@ itself what each provides (`tests/hostenv.sh`):
 |---|---|---|
 | guest compiler | `aarch64-linux-gnu-gcc` | the system `cc` |
 | oracle | `qemu-aarch64` | `qemu-aarch64` if installed, else the CPU |
-| `make test32` | `gcc -m32` | armhf cross gcc, or SKIP |
-| `make test32-jit` | the same, with `--jit` | the same, with `--jit` |
 
 `A64_CC` overrides the compiler and `A64_ORACLE=qemu|native|recorded` the
 oracle. Running against hardware is the stricter check of the two live modes
@@ -332,7 +329,6 @@ Wipe test environment with `make clean-testenv`.
 Cross-compile for a specific host (static, no runtime deps):
 
 ```sh
-make CC=arm-linux-gnueabihf-gcc -static arm64chroot     # 32-bit ARM host
 make CC=aarch64-linux-gnu-gcc  -static arm64chroot      # 64-bit ARM host
 ```
 
@@ -375,11 +371,9 @@ src/
                 ID registers (the kernel's MRS emulation)
   predecode.c   decoded-instruction cache: direct-threaded fast path over ~200
                 hot forms; PD_GENERIC falls back to exec_a64 (the default engine)
-  jit/          optional --jit translator (AArch64, x86-64, i686 & ARM32 hosts):
+  jit/          optional --jit translator (AArch64 and x86-64 hosts):
     ir.h frontend.c   per-block decode -> linear IR -> liveness / flag fusion
     backend_a64.c backend_x86_64.c   register-allocating single-pass emitters
-    backend_x86_32.c backend_arm32.c   ILP32 emitters: guest 64-bit values as
-                host register-pair halves, only destinations allocated
     jit.c         code cache, block chaining, invalidation, W^X/memfd fallback
   elf.c         ELF64 loader, PT_INTERP, initial stack/auxv/HWCAP, sigtramp page
   path.c        rootfs containment resolver handing every syscall a pinned
@@ -421,7 +415,7 @@ tests/          asm + C differential tests, run_tests.sh; hostenv.sh picks the
 a per-thread, per-PC cache of the *decoded* form that self-validates against the
 fetched word, so self-modifying/remapped code needs no flush — and everything else
 falls back to `exec_a64`. `--no-predecode` and any per-instruction debug flag select
-the plain `exec_a64` step. The optional `--jit` (`src/jit/`, AArch64, x86-64, i686 and ARM32 hosts
+the plain `exec_a64` step. The optional `--jit` (`src/jit/`, AArch64 and x86-64 hosts
 only) adds a translating tier above both: it compiles guest basic blocks to native
 host code and falls back to `exec_a64` for anything it does not emit. It is off by
 default and the interpreter stays the source of truth. See
@@ -435,9 +429,7 @@ caches one page's host pointer per thread.
 
 **Portability.** No 128-bit host types are required (64×64→128 multiply and
 the saturating-SIMD helpers use pure 64-bit arithmetic); little-endian host
-assumed (all four targets qualify). The `make m32` build runs natively on
-x86-64 so ILP32-host correctness — struct conversions, `uintptr_t` leaves,
-wide atomics — is exercised continuously, not just on real 32-bit hardware.
+assumed.
 
 ## Known limitations
 

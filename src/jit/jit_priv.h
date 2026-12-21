@@ -2,8 +2,8 @@
 /* Copyright 2026 Sylirre */
 /* JIT internals shared between the runtime (jit.c) and the host backends.
  * One backend compiles per host (self-selected by #ifdef in backend_*.c);
- * jit.c provides inert stubs on hosts without one, so the runtime links —
- * and stays ILP32-clean — everywhere. */
+ * jit.c provides inert stubs on hosts without one, so the runtime links
+ * everywhere. */
 #ifndef A64_JIT_PRIV_H
 #define A64_JIT_PRIV_H
 
@@ -16,31 +16,18 @@
  * guest page boundary (invalidation is page-granular). JIT_INSN_MAX_BYTES is
  * the worst-case emitted host bytes per guest instruction across backends;
  * translate() reserves the full budget up front so emission cannot overrun.
- * An ILP32 backend legalizes every 64-bit guest op into 32-bit register pairs
- * and its inline memory probe compares a 64-bit tag in two halves, so the same
- * guest instruction emits several times the code — DC ZVA (an address mask plus
- * DCZVA_STORES stores, each with a helper bail arm) is the outlier that sets
- * the bound. Reserving too little does not truncate a block: emission latches
+ * Reserving too little does not truncate a block: emission latches
  * overflow and translate() retries with half the instructions, and a single
  * instruction that cannot fit disables the JIT outright. */
 #define JIT_MAX_BLOCK_INSNS 128
-#if A64_HOST_ILP32
-#define JIT_INSN_MAX_BYTES  384   /* measured: ~84 B/insn average, worst block
-                                   * ~232, and a retry costs a re-translation */
-#else
 #define JIT_INSN_MAX_BYTES  64
-#endif
 #define JIT_BLOCK_MAX_BYTES (JIT_MAX_BLOCK_INSNS * JIT_INSN_MAX_BYTES + 256)
 
 /* Largest per-thread code cache a host's direct branch can span, in MiB: the
  * exit stubs and the chain patches are plain branches from anywhere in the cache
  * to anywhere else. x86 rel32 covers any size; AArch64's B imm26 reaches
- * +-128 MiB; ARM32's imm24 only +-32 MiB. */
-#if defined(__arm__)
-#define JIT_CACHE_MAX_MB 32
-#else
+ * +-128 MiB. */
 #define JIT_CACHE_MAX_MB 128
-#endif
 
 #define JIT_HASH_BITS 14                      /* block table buckets/thread */
 #define JIT_HASH_SIZE (1u << JIT_HASH_BITS)

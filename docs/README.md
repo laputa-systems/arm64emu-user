@@ -11,7 +11,7 @@ top-level [`README.md`](../README.md).
 | [jit.md](jit.md) | The optional `--jit`: the basic-block translator, per-thread code caches and chaining, inline softmmu/atomics/FP, the invalidation protocol, and the FP correctness model. |
 | [syscalls.md](syscalls.md) | The syscall dispatcher, ABI, LP64↔host struct marshalling, rootfs path containment, and `--fake-id` mode. |
 | [signals-and-processes.md](signals-and-processes.md) | Guest signal delivery, job control, and the `fork`/`vfork`/`execve`/threads process model. |
-| [portability-and-pitfalls.md](portability-and-pitfalls.md) | Host portability (ARM32/ARM64/x86/x86-64) and a catalog of subtle bugs and the lessons behind them. |
+| [portability-and-pitfalls.md](portability-and-pitfalls.md) | Host portability (ARM64/x86-64) and a catalog of subtle bugs and the lessons behind them. |
 | [android-termux.md](android-termux.md) | Android/Termux: the seccomp-whitelist problem and the emulator's defenses, building with clang, the `make test-seccomp` no-device regression gate, on-device smoke tests. |
 
 ## One-paragraph summary
@@ -23,7 +23,7 @@ an instruction-fetch inline) and **exceptions** (`exception_take`). Everything
 else — a portable software address space, an ELF loader, a ~190-syscall layer,
 rootfs path containment, guest signal delivery, and a fake-identity mode — is new
 code written for user mode. The core is driven by a predecode direct-threaded
-interpreter and, on AArch64/x86-64/i686/ARM32 hosts, an optional basic-block JIT (`--jit`);
+interpreter and, on AArch64/x86-64 hosts, an optional basic-block JIT (`--jit`);
 neither touches the copied core. The design goal throughout is a single portable
 code path that runs identically on 32- and 64-bit, strongly- and weakly-ordered
 hosts, validated instruction-for-instruction against `qemu-aarch64` — or,
