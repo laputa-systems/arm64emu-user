@@ -11,13 +11,191 @@ A test counts only when its result matches native arm64.
 
 ## Status
 
-Phase 1 is in progress.
+Phase 1 (2026-12-21) repaired the blockers, added a native reference and
+instrumented startup. The work landed in PRs #2 to #5. Measurements were taken
+on a 32-core x86_64 host at load1 22 to 25, inside a memory-capped cgroup.
+Native arm64 references came from Alpine 3.22 in Docker on an Apple M1 Max
+(kernel 7.3.7) and from `ubuntu-24.04-arm` CI.
 
+### Blockers
+
+| Blocker | Outcome |
+|---|---|
+| `xsht test` SIGSEGV | Fixed. Guest threads ran the emulator's handlers on musl's 128 KiB default thread stack, and one `openat` through the path resolver needs more than that. Guest threads now get an explicit 8 MiB stack. Test: `tests/c/threadstack.c`. |
+| XSH applets fail with `linux-capabilities: Invalid argument` | Fixed. `prctl(PR_CAP_AMBIENT)` fell through to EINVAL, and it now passes through to the host. Test: `tests/c/capambient.c`. |
+| `fchmodat2` | Implemented. Test: `tests/fixtures/fchmodat2.c`, against recorded Linux 7.3 answers because Ubuntu 24.04's qemu-user answers ENOSYS. |
+| Silent fallbacks | Each unsupported syscall, ioctl, prctl or flag is reported once on stderr. `--strict` (`A64_STRICT=1`) exits 70 at the first one. There is no QEMU fallback. Test: `tests/fixtures/unsupported.c`. |
+| Crabc failures | Failures where native passes dropped from 30 to 14. The open classes are listed below. |
+| `xsht` SIGILL under `-j` | Fixed by implementing FEAT_DIT; see XSH below. |
+| Full XSH suite | Runs. `openat2` is the dominant failure; see XSH below. |
+
+### Crabc correctness
+
+Crabc (crabc-rs at `4162c56`) has 827 test results natively. Every
+runner executed the same static aarch64 binaries from the crate directory,
+and `bench/corpus/compare.sh` lists the tests that pass natively and fail
+or never report under each emulator:
+
+| Runner | ok | failed | Fails where native passes |
+|---|---|---|---|
+| native arm64 (M1 Max, Docker, seccomp unconfined) | 816 | 9 | n/a |
+| arm64chroot `-j` | 803 | 17 | 15 (10 fail, 5 never report) |
+| qemu-aarch64 (user mode, no binfmt) | 768 | 52 | 47 |
+
+The arm64chroot run predates the `recvfrom` `MSG_TRUNC` fix; with it the
+socket transport binary passes 19 of 19, which leaves 14.
+
+The qemu-user failures, by cause:
+
+- 31 tests re-execute the test binary for an isolated child and get ENOEXEC.
+  Without binfmt registration, which fleet policy prohibits, the kernel
+  cannot run an aarch64 image. arm64chroot runs execve in-process.
+- 4 directory tests get ENOMEM where the kernel answers EINVAL for a small
+  getdents buffer.
+- remap_file_pages (2) and the SO_COOKIE option (2) are unimplemented, and
+  one test each fails on an auxv entry reported as 0, the full signal mask
+  word, and an empty mmsg batch (EFAULT).
+- 2 tests depend on `/proc/<pid>/task/<tid>/syscall`, the same class that
+  arm64chroot fails below.
+- 2 sync tests time out on the busy host, as they do under arm64chroot.
+- 1 unit test of the library itself fails only under qemu.
+
+Open arm64chroot classes, each with its root cause and next step:
+
+| Class | Tests | Root cause | Next step |
+|---|---|---|---|
+| openat2 | 4 | Not implemented. | Add the `RESOLVE_*` flags to the path.c resolver. |
+| `/proc/<pid>/task/<tid>/syscall` | 3 | The file reads EACCES, so a test cannot see a sibling blocked in a syscall. | Synthesize it from the guest syscall number and arguments the emulator holds. |
+| signalfd and guest RT signals 63/64 | 2, plus a hang | Guest signals 63 and 64 are remapped on the host. sigtimedwait finds them, but signalfd reads EAGAIN. | Make signalfd consult the emulator's remapped-signal queue. |
+| prlimit on a child | 1 | RLIMIT_NOFILE is virtualized per process, so another process's limit is unreachable and the call returns EPERM. | Publish each process's virtual limits through proctab. |
+| sync, syncfs | 2 | Host: a native `sync -f` took 107 s on the loaded host. | None in the emulator; run on an idle host. |
+
+`sched_rr_interval` (2 tests) passes under the emulator but fails natively.
+
+### XSH
+
+The XSH release's `xsht` runs. A sample of the suite ran under three
+runners: every tenth of the 1,794 test ids, with the `sync` tests excluded,
+two jobs at a time. Native x86_64 is the host build of the same suite, not an
+arm64 reference. The full suite natively on arm64 (M1 Max, Docker) gave 8,094
+passed, 60 failed, 106 skipped, 1 timeout and 4 cancelled.
+
+| Runner | Passed | Failed | Skipped | Wall |
+|---|---|---|---|---|
+| native x86_64 | 1,755 | 11 | 28 | 205 s |
+| arm64chroot `-j` | 1,593 | 149 | 52 | 2,311 s |
+| qemu-aarch64 | 1,722 | 35 | 37 | 3,471 s |
+
+The arm64chroot and qemu runs shared the host, each pinned to its own eight
+CPUs. The 149 arm64chroot failures, by cause:
+
+- **81 ENOSYS**, almost all `openat2`, which `xsh`'s file-system root,
+  archive and `cp` code uses. Implementing `openat2` is the top XSH
+  blocker.
+- **17 missing rootfs tools** (`git`, `strace`, `bash`, `zip`,
+  `script`, `filefrag`). The corpus rootfs is minimal Alpine; native
+  x86_64 had them.
+- **15 path-resolution failures** from bind mounts whose target directories
+  did not exist in the rootfs. The corpus scripts now create them.
+- **36 other**, 8 of which also fail on native x86_64. The rest include
+  `dhcp-client` (3), `install` (3), `df`, `ln` and `setpriv` (2 each)
+  and the account applets `getent`, `login` and `passwd`. Each needs
+  triage against the native arm64 result.
+
+Besides `openat2`, the only feature reported unsupported was
+`prctl(PR_SET_PTRACER)` (`0x59616d61`). Next step: pass it through or
+model Yama. XSH runs without `--strict` until `openat2` exists, because
+strict mode would stop every test that reaches it.
+
+`xsht` executes `mrs x8, DIT` and `msr DIT, #1` whenever Rust's feature
+cache reports AES, PMULL and SHA2, without checking for DIT. The emulator's
+CPU model lacked DIT, so the JIT died with SIGILL. FEAT_DIT is now
+implemented (test: `tests/c/dit.c`). The guest code would also fault on a
+real CPU with those features and no DIT.
+
+### Startup
+
+`A64_PROFILE=1` writes one line per process image. The line gives wall and
+CPU time, the loader phases, JIT time and block count, syscall time and
+count, and predecode fills. CPU ms, as medians of 15 interleaved rounds:
+
+| Workload | native x86_64 | qemu | arm64chroot `-j` before | after | interpreter after |
+|---|---|---|---|---|---|
+| hello (static musl) | 0.1 | 3.7 | 10.7 | 1.3 | 0.8 |
+| `xsh --startup` | 1.3 | 93.3 | 43.3 | 34.3 | 17.1 |
+| xsh, empty script | 1.8 | 136.9 | 52.6 | 43.9 | 19.3 |
+| xsh, small script | 3.3 | 287.2 | 103.1 | 91.2 | 63.5 |
+
+Where the time goes:
+
+- **Hello-world startup was emulator setup, not translation.** Proctab
+  lookups scanned all 4,096 shared registry entries, about 4,100 minor faults
+  and 4 ms. Address-space teardown read the whole 16 MiB level-1 table at
+  the first exec, another 3 ms. Both are fixed.
+- **Under `-j`, translation dominates XSH startup.** `xsh --startup` takes
+  34.6 ms of wall time: 22.1 ms translating 11,582 blocks (about 1.9 µs
+  each), 5.4 ms of ELF load (a pread copy of the large image) and 7.7 ms in
+  99 syscalls. The small script translates 37,080 blocks in 64.9 ms.
+- **The interpreter starts twice as fast**: 15.5 ms of wall time for
+  `xsh --startup`.
+
+The next steps follow from this. Tier execution by interpreting first and
+translating hot blocks. Make the persistent translation cache the main
+startup lever. Map file-backed ELF segments instead of copying them.
+
+### Throughput
+
+Successful tests per CPU-hour (user plus system time of the whole run) on
+the XSH sample above:
+
+| Runner | Passed | CPU s | Tests per CPU-hour |
+|---|---|---|---|
+| native x86_64 | 1,755 | 360 | 17,540 |
+| arm64chroot `-j` | 1,593 | 5,008 | 1,145 |
+| qemu-aarch64 | 1,722 | 7,274 | 852 |
+
+arm64chroot already delivers 1.34 times qemu's throughput while failing more
+tests; qemu spends 1.45 times its CPU. The arm64chroot run peaked at
+4.45 GB RSS across its process tree. A test counts here when it passed, not
+yet when it matched native arm64; the corpus CI's comparison step is what
+will turn this into the primary metric.
+
+### Upstream reports
+
+Drafts are in [upstream-drafts.md](upstream-drafts.md). Upstream has GitHub
+issues disabled, and posting any of them needs the owner's consent.
+
+### CI
+
+- `.github/workflows/corpus.yml` runs the pinned corpus natively on
+  `ubuntu-24.04-arm`, then under `arm64chroot -j` on x86_64, and compares
+  the two. Its first JIT run (50745844406) found:
+
+  | Suite | native arm64 | arm64chroot `-j` | Pass natively, not emulated |
+  |---|---|---|---|
+  | Crabc | 773 ok, 7 failed | 759 ok, 12 failed | 15 |
+  | XSH, every tenth test | 1,599 ok, 156 failed, 39 skipped | 1,464 ok, 277 failed, 53 skipped | 123 |
+
+  Of the 123 XSH tests, 79 fail with ENOSYS from `openat2` and 23 need a
+  tool the minimal rootfs lacks; 21 need triage. The 15 Crabc tests are the
+  classes listed above. The only features reported unsupported were
+  `openat2` and `prctl(PR_SET_PTRACER)`.
+- `ptrace: mtjobctl (jit)` failed once on PR #5's x86_64 job ("counter
+  after detach moving", want "still") with an emulator tree that passed on
+  PR #4. It is timing-dependent; next step: reproduce it under load.
 - CI no longer runs `make test32-jit`. At the fork point the `sigtramp`
-  fixture hangs under the i686 JIT backend until the job's 180-minute limit;
-  upstream's own run on 90fe88c was cancelled the same way. Next step:
-  reproduce it in an i386 container, then fix the backend or delete it with
-  the other 32-bit host support in phase 4.
+  fixture, which floods a thread with 20,000 signals, takes 34 minutes under
+  the i686 interpreter and did not finish in 107 minutes under the i686 JIT,
+  so the job hit its 180-minute limit. Upstream's own run on 90fe88c was
+  cancelled the same way. Next step: reproduce it in an i386 container, then
+  fix the backend or delete it with the other 32-bit host support in phase 4.
+- On GitHub's runners (kernel 7.0) every emulator process that lives past
+  about 50 ms gains 8 to 9 MB of RSS: pages 0 to 2047 of the shared process
+  registry mapping become resident whatever the guest does. It does not
+  happen on Linux 7.3 hosts, and transparent huge pages are off for shmem
+  there. The `vachurn` fixture now waits past it in both runs. Next step:
+  find what touches those pages, since it inflates every short-lived guest
+  process on those kernels.
 
 ## Sequence
 
