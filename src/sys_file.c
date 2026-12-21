@@ -3292,6 +3292,7 @@ static const IoctlEnt ioctl_tab[] = {
     { 0x541B /*FIONREAD*/,   4, 1, IOK_FILE },
     { 0x5421 /*FIONBIO*/,    4, 2, IOK_FILE },
     { 0x5422 /*TIOCNOTTY*/,  0, 0, IOK_TTY },
+    { 0x8905 /*SIOCATMARK*/, 4, 1, IOK_FILE },   /* sockatmark(3); ENOTTY off a socket */
     { 0x5451 /*FIOCLEX*/,    0, 0, IOK_FD },
     { 0x5450 /*FIONCLEX*/,   0, 0, IOK_FD },
     { 0x80045430 /*TIOCGPTN*/, 4, 1, IOK_TTY },
@@ -3967,6 +3968,14 @@ SYSDEF(ioctl) {
     if (cmd == TC_GETS2 || cmd == TC_SETS2 || cmd == TC_SETSW2 || cmd == TC_SETSF2)
         return tty_termios2(c, (int)a0, cmd, a2);
     if (cmd == TC_GSID) return tty_tiocgsid(c, (int)a0, a2);
+    /* TIOCGPTPEER (Linux 4.13): open the slave of the pty master a0 without a
+     * path lookup, returning the new descriptor. The argument is open(2)
+     * flags by value, whose O_* bits differ between arm64 and the host. A
+     * descriptor that is no master is the kernel's answer (ENOTTY). */
+    if (cmd == 0x5441 /*TIOCGPTPEER*/) {
+        int r = ioctl((int)a0, 0x5441, (unsigned long)(unsigned)oflags_g2h((int)a2));
+        return r < 0 ? host_err() : (u64)r;
+    }
     const IoctlEnt *e = NULL;
     for (size_t i = 0; i < sizeof ioctl_tab / sizeof ioctl_tab[0]; i++)
         if (ioctl_tab[i].cmd == cmd) { e = &ioctl_tab[i]; break; }

@@ -106,6 +106,11 @@ is not the oracle for most, so the expected block is a native run's):
   `ENOTTY` — and a pointer they cannot copy through (null included) is
   `EFAULT`; they used to be answered on any descriptor, and a fault fell into
   the generic table's `ENOTTY`.
+- `TIOCGPTPEER` opens a pty master's slave by descriptor, its `open(2)` flags
+  translated to the host's `O_*` bits (they differ between arm64 and x86);
+  `SIOCATMARK` (`sockatmark(3)`) is in the table as an int out. Both were
+  missing, so every PTY pair a libc opens through `TIOCGPTPEER` failed
+  `ENOTTY` (`tests/c/ptypeer.c`).
 - The termios2 ioctls — `TCGETS2`, `TCSETS2`, `TCSETSW2`, `TCSETSF2` — are in
   the `ioctl` table beside `TCGETS`/`TCSETS*`, as the 44-byte `struct termios2`
   (the 36-byte termios plus `c_ispeed`/`c_ospeed`, the same layout on every
