@@ -9,7 +9,7 @@ crabc() { # dir -> "binary::test result" lines
         sed -n "s/^test \(.*\) \.\.\. \(ok\|FAILED\|ignored\)$/$n::\1 \2/p" "$f"
     done | sort
 }
-xsh() { [ -f "$1/xsh.log" ] && sed -n 's/^\([^ ]*::[^ ]*\) \.\.\. \([A-Za-z]*\).*/\1 \2/p' "$1/xsh.log" | sort; }
+xsh() { [ -f "$1/xsh.log" ] || return 0; sed -n 's/^\([^ ]*::[^ ]*\) \.\.\. \([A-Za-z]*\).*/\1 \2/p' "$1/xsh.log" | sort; }
 count() { awk '{c[$2]++} END {for (k in c) printf "%s=%d ", k, c[k]}'; }
 tmp=$(mktemp -d)
 for s in crabc xsh; do
