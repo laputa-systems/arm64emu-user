@@ -328,7 +328,7 @@ else
     bad "build chain" "$AGCC failed"
 fi
 
-# a dynamically linked guest: interpreter, libc and program all come from the cache
+# a dynamically linked guest: the program and its interpreter are cached, libc is not
 export A64_TEST_ROOT="${A64_TEST_ROOT:-$PWD/tests/.cache/rootfs}"
 GLIBC_ROOT=$A64_TEST_ROOT/glibc
 [ -d "$GLIBC_ROOT/lib" ] || bash tests/setup_env.sh >/dev/null 2>&1
