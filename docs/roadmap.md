@@ -23,7 +23,7 @@ Native arm64 references came from Alpine 3.22 in Docker on an Apple M1 Max
 |---|---|
 | `xsht test` SIGSEGV | Fixed. Guest threads ran the emulator's handlers on musl's 128 KiB default thread stack, and one `openat` through the path resolver needs more than that. Guest threads now get an explicit 8 MiB stack. Test: `tests/c/threadstack.c`. |
 | XSH applets fail with `linux-capabilities: Invalid argument` | Fixed. `prctl(PR_CAP_AMBIENT)` fell through to EINVAL, and it now passes through to the host. Test: `tests/c/capambient.c`. |
-| `fchmodat2` | Implemented. Test: `tests/c/fchmodat2.c`. |
+| `fchmodat2` | Implemented. Test: `tests/fixtures/fchmodat2.c`, against recorded Linux 7.3 answers because Ubuntu 24.04's qemu-user answers ENOSYS. |
 | Silent fallbacks | Each unsupported syscall, ioctl, prctl or flag is reported once on stderr. `--strict` (`A64_STRICT=1`) exits 70 at the first one. There is no QEMU fallback. Test: `tests/fixtures/unsupported.c`. |
 | Crabc failures | Failures where native passes dropped from 30 to 14. The open classes are listed below. |
 | `xsht` SIGILL under `-j` | Fixed by implementing FEAT_DIT; see XSH below. |
