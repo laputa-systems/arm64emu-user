@@ -807,6 +807,10 @@ typedef struct {
      * creator is untraced or thread creation is not followed. */
     s32 pt_tracer, pt_tracer_tid;
     u32 pt_options, pt_seize;
+    /* Set by the creator once its PTRACE_EVENT_CLONE stop is visible to the
+     * tracer's wait, when pt_clone_ev says it will report one. */
+    u32 pt_clone_ev;
+    volatile u32 pt_clone_reported;
     pthread_t host;
 } GThread;
 
@@ -881,6 +885,17 @@ static void *thread_entry(void *arg) {
      * this thread after the wake. */
     __atomic_store_n(t->start_tid, tid, __ATOMIC_RELEASE);
     syscall(SYS_futex, (s32 *)t->start_tid, 1 /*FUTEX_WAKE*/, 1, NULL, NULL, 0);
+    /* The creator's PTRACE_EVENT_CLONE stop is published before this thread's
+     * initial attach stop. The kernel's creator stops right after waking the
+     * new task, which still has its SIGSTOP to take, so a tracer finds the
+     * clone event first; here the creator has a futex wake to return from
+     * first. A tracer that resumed this thread before it heard of the creation
+     * could see it execve -- and the exec release the creator's unreported
+     * stop -- before the event ever reached it. */
+    if (t->pt_clone_ev)
+        while (!__atomic_load_n(&t->pt_clone_reported, __ATOMIC_ACQUIRE))
+            syscall(SYS_futex, (u32 *)&t->pt_clone_reported, 0 /*FUTEX_WAIT*/, 0,
+                    NULL, NULL, 0);
     ptrace_thread_child_stop(c);
     emu_loop(c);
     /* Thread exited via exit()/exit_group(): CLONE_CHILD_CLEARTID wakes
@@ -1976,6 +1991,7 @@ SYSDEF(clone) {
             t->pt_tracer_tid = ptrace_self_tracer_tid();
             t->pt_options = ptrace_self_options();
             t->pt_seize = ptrace_self_seize();
+            t->pt_clone_ev = 1;
         }
         /* Startup handshake: the guest tid is the new thread's real host tid
          * (see GThread), known only once it runs, so park here until
@@ -2005,14 +2021,16 @@ SYSDEF(clone) {
         while ((tid = __atomic_load_n(&start_tid, __ATOMIC_ACQUIRE)) == 0)
             syscall(SYS_futex, (s32 *)&start_tid, 0 /*FUTEX_WAIT*/, 0,
                     NULL, NULL, 0);
-        /* t may already be freed (thread ran and exited): don't touch it.
+        /* t may already be freed (thread ran and exited): don't touch it --
+         * unless pt_ev, when the thread waits for pt_clone_reported before it
+         * runs anything, so t is alive until ptrace_report_thread_clone sets it.
          * PARENT_SETTID was written by the thread itself pre-handshake (see
          * thread_entry) -- a creator-side store here could overwrite the
          * CLEARTID clear of a thread that already ran to completion. */
         /* Creator's clone event stop (before "returning" the new tid), so the
          * tracer learns it via PTRACE_GETEVENTMSG; the new thread's own
          * initial stop is published independently by ptrace_thread_child_stop. */
-        if (pt_ev) ptrace_report_event(c, pt_ev, (u64)tid);
+        if (pt_ev) ptrace_report_thread_clone(c, (u64)tid, &t->pt_clone_reported);
         return (u64)tid;
     }
 
@@ -2087,6 +2105,12 @@ SYSDEF(clone) {
     /* ...and so is the forking thread's personality, which becomes the
      * child's main thread's and its base. */
     proctab_pers_seed(rsv, g_tls.personality);
+    /* ...and the resource limits, which a fork copies. */
+    {
+        GRlimit tab[G_RLIM_NLIMITS];
+        rlim_snapshot(m, tab);
+        proctab_rlim_seed(rsv, tab);
+    }
 
     /* vfork's exchange page, before there are two of us to share it. */
     struct VforkBox *box = NULL;
@@ -4542,6 +4566,17 @@ SYSDEF(prctl) {
         case G_PR_GET_TAGGED_ADDR_CTRL:
             if (a1 || a2 || a3 || a4) return (u64)(s64)-EINVAL;
             return g_tls.tagged_addr_ctrl;
+        /* Yama's exception to ptrace_scope (yama_task_prctl). Guest ptrace is
+         * the emulator's own (ptracetab.c), which no ptrace_scope restricts,
+         * so there is nothing to record: the answer is a Yama kernel's, 0 for
+         * clearing and for PR_SET_PTRACER_ANY, and otherwise 0 only when the
+         * argument, read as a pid_t, names a task (a zombie still does). */
+        case G_PR_SET_PTRACER: {
+            if (a1 == 0 || a1 == G_PR_SET_PTRACER_ANY) return 0;
+            pid_t pid = (pid_t)(s32)a1;
+            if (pid <= 0 || (kill(pid, 0) < 0 && errno == ESRCH)) return (u64)(s64)-EINVAL;
+            return 0;
+        }
         default:
             return emu_unsupported(c, "prctl option", (u64)(u32)op, NULL, -EINVAL);
     }

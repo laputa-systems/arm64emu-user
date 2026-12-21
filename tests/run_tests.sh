@@ -781,7 +781,6 @@ if [ -x tests/fixtures/unsupported.bin ]; then
     check_unsup "prctl reported once"    0  $'prctl=-1 errno=22\nprctl=-1 errno=22\nafter' 1 "" / "$UB" prctl
     check_unsup "ioctl reported once"    0  $'ioctl=-1 errno=25\nioctl=-1 errno=25\nafter' 1 "" / "$UB" ioctl
     check_unsup "designed ENOSYS quiet"  0  $'quiet=-1 errno=38\nquiet=-1 errno=38\nafter' 0 "" / "$UB" quiet
-    check_unsup "openat2 reported once"  0  $'openat2=-1 errno=38\nopenat2=-1 errno=38\nafter' 1 "" / "$UB" openat2
     check_unsup "strict syscall"         70 "" 1 "" --strict / "$UB" syscall
     check_unsup "strict prctl"           70 "" 1 "" --strict / "$UB" prctl
     check_unsup "strict ioctl"           70 "" 1 "" --strict / "$UB" ioctl
@@ -2897,6 +2896,7 @@ check_fixture posixmq $'open=0\nopen_excl=-1 errno=17\nopen_missing=-1 errno=2\n
 # output is a real kernel's.
 check_fixture tcptrunc $'tcp_peek_trunc=4 buf=a5a5a5a5\ntcp_trunc_from=4 addrlen=0\ntcp_trunc=4 buf=a5a5a5a5\ntcp_read=4 buf=65666768\nudp_trunc=8 buf=61626364\ndone'
 check_fixture fchmodat2 $'file nofollow: 0 mode=600\nfile follow: 0 mode=640\nlink nofollow: errno=95\nlink follow: 0 mode=604\ndangling nofollow: errno=95\ndangling follow: errno=2\nmissing: errno=2\nempty path, no flag: errno=2\nbad flag: errno=22\nO_PATH file, empty path: 0 mode=620\nO_RDONLY file, empty path: 0 mode=644\nO_PATH symlink, empty path: errno=95\nO_PATH symlink, empty path, nofollow: errno=95\nbad fd, empty path: errno=9\nlibc fchmodat nofollow: 0 mode=610\ndone'
+check_fixture openat2 $'size 0: errno=22\nsize 23: errno=22\nsize 32 zero tail: ok top\nsize 32 nonzero tail: errno=7\nsize 4097: errno=7\nhow unmapped: errno=14\nflags upper bit: ok top\nflags unknown bit: errno=22\nmode without create: errno=22\nmode beyond 07777: errno=22\nresolve unknown bit: errno=22\nbeneath and in_root: errno=22\ncached with create: errno=11\ncached with trunc: errno=11\nO_PATH write: errno=22\nO_PATH cloexec: ok\ndirectory and create: errno=22\nplain symlink: ok top\nempty path: errno=2\nbeneath file: ok top\nbeneath absolute: errno=18\nbeneath absolute bad fd: errno=18\nbeneath bad fd: errno=9\nbeneath file fd: errno=20\nbeneath dotdot: errno=18\nbeneath dotdot back: ok top\nbeneath dot: ok\nbeneath dotdot at root: errno=18\nbeneath relative link: ok top\nbeneath absolute link: errno=18\nbeneath up link inside: ok top\nbeneath up link escaping: errno=18\nbeneath dir link: ok sub\nbeneath create: ok\nbeneath magic link: errno=18\nbeneath cwd link: errno=18\nbeneath no_magiclinks magic: errno=40\nbeneath proc stat: ok\nin_root absolute: ok top\nin_root dotdot: ok sub\nin_root dotdot dir: ok\nin_root up link: ok sub\nin_root absolute link: errno=2\nin_root create: ok\nin_root created inside: 1\nin_root magic link: errno=18\nno_symlinks file: ok top\nno_symlinks link: errno=40\nno_symlinks dir link: errno=40\nno_symlinks nofollow path: ok\nno_symlinks nofollow: errno=40\nno_symlinks proc self: errno=40\nno_symlinks magic: errno=40\nno_magiclinks fd link: errno=40\nno_magiclinks exe: errno=40\nno_magiclinks proc self: ok\nno_magiclinks symlink: ok top\nno_magiclinks nofollow path: ok\nno_xdev file: ok top\nno_xdev into proc: errno=18\nno_xdev inside proc: ok\nno_xdev out of proc: errno=18\nno_xdev root: ok\nno_xdev proc root: ok\ndone'
 check_fixture settime $'realtime=-1 errno=1\nrealtime_bad_nsec=-1 errno=22\nrealtime_negative=-1 errno=22\nrealtime_null=-1 errno=14\nmonotonic=-1 errno=22\nmonotonic_null=-1 errno=22\nboottime=-1 errno=22\nprocess_cputime=-1 errno=22\nthread_cputime=-1 errno=22\nunknown_clock_99=-1 errno=22\nsettimeofday=-1 errno=1\nsettimeofday_bad_usec=-1 errno=22\nsettimeofday_tz=-1 errno=1\nsettimeofday_bad_tz=-1 errno=1\nsettimeofday_null_null=-1 errno=1\nrealtime_untouched=1\ntee: w=7 t=7 a=teedata/7 b=teedata/7\ntee_from_non-pipe=-1 errno=22\ntiocexcl=0\ntiocgexcl=0\nexcl_state=1\ntiocnxcl=0\nexcl_state_after=0\ntiocexcl_non-tty=-1 errno=25\ndone'
 # AT_EXECFN and comm: the path execve was GIVEN, not the one it resolved to.
 # Through a symlink, a relative path or a script a kernel keeps the name as
@@ -3020,6 +3020,13 @@ check_fixture execorder $'nonelf_big=e2big\nnonelf_small=enoexec\nscript_big=e2b
 # guest's limit entirely (it answers 0/0/1/0/0 here). The bands were measured
 # against a real kernel with this same program built for the host.
 check_fixture stackrlimit $'tiny=1\nsmall=1\ndefault=1\nlarge=1\nscales=1\ndone'
+# prlimit64 reading a live child's limits: the ones the emulator keeps for the
+# guest (NOFILE, STACK, AS) from what the child published, CORE from the
+# host, the same for its /proc/<pid>/limits, then as a zombie, then ESRCH
+# once reaped. It used to answer EPERM, and /proc/<pid>/limits showed the
+# child's emulator's own open-file limit. The expected block is a real
+# kernel's, taken natively.
+check_fixture prlimitchild $'nofile: cur=77 max=set\nstack: cur=3145728 max=inf\nas: cur=1099511627776 max=inf\ncore: cur=0 max=inf\nown nofile differs=1\nbad resource: -22\nlimits Max open files: soft=77\nlimits Max stack size: soft=3145728\nlimits Max core file size: soft=0\nzombie nofile: cur=77 max=set\nreaped nofile: -3\nno such pid: -3\ndone'
 # A stack grows down to meet a fault in the hole below it (mem.c,
 # as_stack_grow): the main stack from the kernel's initial size to whatever
 # RLIMIT_STACK is at the fault, and a MAP_GROWSDOWN mapping within the guard
@@ -3524,6 +3531,13 @@ if [ -d "$ALPINE/tmp" ] && [ -n "$AGCC" ] &&
     rm -f "$ALPINE/tmp/ci_proctid"
     fx_rm tests/fixtures/proctid.bin
 fi
+# capset for a guest holding no capabilities: the version is judged first
+# (the preferred one written back), then the pid, then the data; the empty
+# sets are accepted, any held bit is EPERM, and bits past CAP_LAST_CAP are
+# dropped rather than judged. It used to refuse every call, so setpriv could
+# not even empty the inheritable set. The expected block is a real kernel's,
+# taken natively as uid 1000 with no capabilities.
+check_fixture capset $'badver=-22 version_is_v3=1\nnull_data=-14\nother_pid_null_data=-1\nnegative_pid=-1\nempty=0\nempty_own_pid=0\nempty_v1=0\nv1_ignores_second_word=0\nraise_inh=-1\nraise_perm=-1\nraise_eff=-1\nraise_cap40=-1\nraise_cap41=0\nraise_cap63=0\nafter rc=0 eff=0,0 perm=0,0 inh=0,0\ndone'
 # The prctl operations a guest process owns because it is a host process
 # (subreaper, timer slack, THP, MCE, timing, speculation, securebits), the
 # parent-death signal translated both ways (32/33 ride a carrier), the tid
@@ -3532,6 +3546,7 @@ fi
 # these; the expected block is a real kernel's, taken natively.
 check_fixture prctlset $'dumpable=1\nset_dump0=0 get=0\nset_dump2=-22 set_dump1=0\npdeath_set=0\npdeath_get=0 v=10\npdeath_set33=0\npdeath_get33=0 v=33\npdeath_bad=-22\npdeath_clear=0\npdeath_cleared=0 v=0\nsubreaper_get0=0 v=0\nsubreaper_set=0\nsubreaper_get1=0 v=1\norphan_parent_is_me=1\nreaped_grandchild=1\nsubreaper_off=0\nslack_default_positive=1\nslack_set=0 get=123456\nslack_reset=0 get_default=1\nthp_get=0\nthp_set=0 get=1\nthp_clear=0 get=0\nthp_badargs=-22\ntid_addr=0 nonzero=1\ntiming=0 set_timing=0\nmce_get=2\nsecurebits=0\nspec_answered=1\nspec_badargs=-22\nbogus=-22\ndone'
 check_fixture execthrstate $'before: pdeathsig=0 slack_set=0\nafter: pdeathsig=10 timerslack=123456'
+check_fixture ptracer $'any=0\nzero=0\nself=0\nparent=0\nextra_args=0\nmissing=-22\nnegative=-22\nwide_self=0\nwide_zero=-22\nchild=0\nzombie=0\nreaped=-22\ndone'
 # MADV_REMOVE punches a hole in the object behind a shared mapping (zeroes
 # for every sharer, a hole in the file), EINVAL on private anonymous memory,
 # EACCES on a private or read-only shared file mapping, done up to the first

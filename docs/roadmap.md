@@ -180,9 +180,6 @@ issues disabled, and posting any of them needs the owner's consent.
   tool the minimal rootfs lacks; 21 need triage. The 15 Crabc tests are the
   classes listed above. The only features reported unsupported were
   `openat2` and `prctl(PR_SET_PTRACER)`.
-- `ptrace: mtjobctl (jit)` failed once on PR #5's x86_64 job ("counter
-  after detach moving", want "still") with an emulator tree that passed on
-  PR #4. It is timing-dependent; next step: reproduce it under load.
 - CI no longer runs `make test32-jit`. At the fork point the `sigtramp`
   fixture, which floods a thread with 20,000 signals, takes 34 minutes under
   the i686 interpreter and did not finish in 107 minutes under the i686 JIT,
