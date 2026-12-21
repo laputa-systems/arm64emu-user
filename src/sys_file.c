@@ -5626,9 +5626,19 @@ SYSDEF(statx) {
                G_AT_STATX_SYNC_TYPE))
         return (u64)(s64)-EINVAL;
     char host[PATH_MAX];
+    char mcanon[PATH_MAX];     /* where stx_mnt_id is judged (procfs_mount_id) */
+    mcanon[0] = 0;
     u8 buf[256];
     long r;
     if ((gf & G_AT_EMPTY_PATH) && gpath[0] == 0) {
+        if ((int)(s32)a0 == G_AT_FDCWD) {
+            int gone = 0;
+            cwd_current(c->m, mcanon, &gone);
+        } else if (procfs_fd_synth(c->m, (int)(s32)a0, NULL)) {
+            strcpy(mcanon, "/proc");   /* a memfd on the host, a proc file to the guest */
+        } else if (dirfd_guest_path(c->m, (int)(s32)a0, mcanon) < 0) {
+            mcanon[0] = 0;
+        }
         r = host_statx((int)(s32)a0, "", AT_EMPTY_PATH, (unsigned)a3, buf);
         if (r < 0 && errno == ENOSYS) {
             struct stat st;
@@ -5641,6 +5651,7 @@ SYSDEF(statx) {
         char canon[PATH_MAX];
         int rr = path_resolve(c->m, (int)(s32)a0, gpath, rf, host, canon);
         if (rr < 0) return (u64)(s64)rr;
+        strcpy(mcanon, canon);
         PathPin pin;
         if ((rr = path_pin(c->m, canon, host, &pin)) < 0) return (u64)(s64)rr;
         int hf = (pin.pinned || (gf & G_AT_SYMLINK_NOFOLLOW)) ? AT_SYMLINK_NOFOLLOW : 0;
@@ -5709,6 +5720,17 @@ SYSDEF(statx) {
         path_unpin(&pin);
     }
     if (r < 0) return host_err();
+    if (mcanon[0]) {
+        /* Linux answers the mount on every statx, whatever was asked, as the
+         * unique ID when that was requested; the fstat fallback has none. */
+        u32 smask;
+        memcpy(&smask, buf, 4);                           /* stx_mask */
+        smask &= ~(G_STATX_MNT_ID | G_STATX_MNT_ID_UNIQUE);
+        smask |= ((unsigned)a3 & G_STATX_MNT_ID_UNIQUE) ? G_STATX_MNT_ID_UNIQUE : G_STATX_MNT_ID;
+        memcpy(buf, &smask, 4);
+        u64 mid = (u64)procfs_mount_id(c->m, mcanon);
+        memcpy(buf + 144, &mid, 8);                       /* stx_mnt_id */
+    }
     if (c->m->fake_id) {   /* remap stx_uid (off 20), stx_gid (off 24) */
         u32 u, g;
         memcpy(&u, buf + 20, 4); memcpy(&g, buf + 24, 4);

@@ -595,6 +595,8 @@ typedef struct {
 #define G_AT_NO_AUTOMOUNT      0x800
 #define G_AT_STATX_SYNC_TYPE   0x6000   /* AT_STATX_{SYNC_AS_STAT,FORCE_SYNC,DONT_SYNC} */
 #define G_STATX__RESERVED      0x80000000u
+#define G_STATX_MNT_ID         0x1000u
+#define G_STATX_MNT_ID_UNIQUE  0x4000u
 
 /* mount(2) flags (arch-uniform) and umount2(2) flags, for the bind-mount
  * emulation in sys_file.c. MS_MGC_VAL is the legacy magic some tools still OR

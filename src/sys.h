@@ -654,6 +654,11 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret);
 int procfs_stat_fallback(CPU *c, const char *canon, int nofollow, int host_rc,
                          struct stat *st);
 
+/* The ID /proc/self/mountinfo gives the mount a canonical guest path is on:
+ * the longest mount point containing it among the rows the table shows. statx
+ * reports it as stx_mnt_id, which tools look up in that table. */
+int procfs_mount_id(struct Machine *m, const char *canon);
+
 /* Every synthesized file is a descriptor the emulator tracks by number, with
  * the access mode the guest opened it in: the backing memfd is O_RDWR
  * whatever the guest asked, so the mode is enforced here, not by the host --
