@@ -544,11 +544,10 @@ host_missing_features() {   # host_missing_features <source-file> -> missing nam
 
 # ---- emulator-host syscall gating -------------------------------------------
 # A test can be blocked by what the environment the EMULATOR runs in can do,
-# which is not always the same thing as what this machine can do. The ARM32
-# build has no CI runner of its own, so it is exercised under qemu-user
-# (docs/jit.md), and qemu-user is an interposer with defects of its own.
-# Sixteen of them stop correct tests dead, each reproducible in a few lines that
-# never touch the emulator:
+# which is not always the same thing as what this machine can do: a sandbox
+# (make test-seccomp), or an interposer such as qemu-user with defects of its
+# own. Sixteen qemu-user defects stop correct tests dead, each reproducible in
+# a few lines that never touch the emulator:
 #
 #   mremap-dup      mremap(old_size=0) on a shareable mapping duplicates it
 #                   (man 2 mremap). qemu-user aborts the process instead --
@@ -687,8 +686,8 @@ host_missing_features() {   # host_missing_features <source-file> -> missing nam
 # BUILT AND RUN THE WAY THE EMULATOR IS -- same compiler, same ABI flags, so
 # the same interpreter picks it up -- because the question is what the
 # emulator's own process can do -- run under the same sandbox, when the run
-# puts the emulator in one (A64_EMU_WRAP). On an ordinary host, and on real
-# ARM32 silicon, every probe passes and every test runs; nothing is gated away
+# puts the emulator in one (A64_EMU_WRAP). On an ordinary host every probe
+# passes and every test runs; nothing is gated away
 # on a machine that can actually answer.
 A64_EMU_CC="${A64_EMU_CC:-${CC:-cc}}"
 A64_EMU_CFLAGS="${A64_EMU_CFLAGS:-}"

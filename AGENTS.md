@@ -62,41 +62,13 @@ On an x86_64 host (the primary development one), additionally:
 
 * aarch64-linux-gnu-gcc (aarch64-linux-gnu-gcc-13) — builds the guest programs
 * qemu-aarch64, qemu-aarch64-static — the differential oracle
-* gcc-multilib — the `make test32` ILP32-host build
 
 On an AArch64 host the system `cc` already builds guest programs and the CPU
-is itself the oracle, so none of the three are needed (`qemu-aarch64` is still
-used when installed; `A64_ORACLE=native` forces hardware). `make test32` there
-wants an armhf cross compiler and an AArch64 CPU that implements AArch32 at
-EL0, and skips with a reason when either is missing.
-
-The ARM32 code generator has no CI (the AArch64 runners do not implement
-AArch32 at EL0), so on an x86_64 host it is exercised through binfmt/qemu-arm
-with an armhf cross compiler — the emulator is ARM32 code under emulation while
-the oracle still runs natively, so the differential comparison is intact:
-
-```sh
-make M32CC=arm-linux-gnueabihf-gcc "M32FLAGS=-static" test32-jit
-```
-
-Static matters: `QEMU_LD_PREFIX` is contended between the aarch64 guest sysroot
-(which the suite needs for the dyn tests) and the armhf one (which a dynamic
-armhf emulator needs); a static emulator needs neither. That checks the emitter;
-only a real armv7 device checks that the silicon agrees with what it emits.
-**Both tiers gate at zero failures in either engine** — the qemu-arm one used to
-be read against a ~44-failure baseline, but every one of those turned out to be
-an emulator bug rather than the tier's slowness (see docs/jit.md). The rows
-qemu-arm itself cannot run — it asserts on `mremap(old_size=0)` (the
-emulator's own use of it, and the guest's), writes nothing for
-`getsockopt(SO_RCVTIMEO)`, ignores `waitid`'s rusage argument, drops an iovec
-segment it cannot lock, caps POSIX timers at 32, mistakes `SO_GET_FILTER` for
-an int option, refuses the subreaper/THP prctls, installs every SCM_RIGHTS
-descriptor into a short control buffer, ignores `MADV_REMOVE`, grows no stack
-from a system call's copy, hands an `F_SETSIG` signal no descriptor, aborts on
-a select past descriptor 1023, answers ENOTTY for `TCGETS2` on a tty, copies an ioctl's argument in before the kernel can refuse the descriptor, and cannot start where `vm.mmap_min_addr` reads
-0 (the full list is in tests/hostenv.sh) — carry a `NEEDS-HOST-SYSCALL:` marker (in a C
-test or a fixture alike) and skip there, naming what is missing; they run in
-full on real armv7 silicon.
+is itself the oracle, so neither is needed (`qemu-aarch64` is still used when
+installed; `A64_ORACLE=native` forces hardware). A test that needs something
+of the emulator's own host process carries a `NEEDS-HOST-SYSCALL:` marker (in a
+C test or a fixture alike) and skips, naming what is missing, where that host
+cannot do it (tests/hostenv.sh).
 
 ## Project structure
 
@@ -111,11 +83,10 @@ src/
   exception.c                        Pending-exception recorder (SVC/abort/undef/BRK -> run loop)
   loop.c                             Run loop + exception dispatch + signal delivery point + the thread call-out safepoint (stop_gen) + EL0's view of the ID registers (the kernel's MRS emulation)
   predecode.c predecode.h            Decoded-instruction cache: direct-threaded fast path over ~200 hot forms; PD_GENERIC falls back to exec_a64 (the default engine)
-  jit/                               Optional --jit translator (AArch64, x86-64, i686 & ARM32 hosts):
+  jit/                               Optional --jit translator (AArch64 and x86-64 hosts):
     jit.h jit_priv.h                 Public API + internals shared by the runtime and host backends
     ir.h frontend.c                  Per-block decode -> linear IR -> liveness / flag fusion
     backend_a64.c backend_x86_64.c   Register-allocating single-pass emitters
-    backend_x86_32.c backend_arm32.c ILP32 emitters: guest 64-bit values as host register-pair halves
     jit.c                            Code cache, block chaining, invalidation, W^X/memfd fallback
   elf.c                              ELF64 loader, PT_INTERP, initial stack/auxv/HWCAP, sigtramp page
   path.c                             Rootfs containment resolver: the walk, plus the pin that hands each syscall a parent-directory fd + final component instead of a path string the host would re-resolve (no concurrent rename can redirect it); bind table (mount/umount/pivot_root; process-shared, private per faked mount namespace), tmpfs backing dirs, /proc & /dev special cases
@@ -180,8 +151,6 @@ Basic testing which enough for most cases to ensure no regressions:
 
 * `make test`: full suite vs the oracle, interpreter mode.
 * `make test-jit`: FP jit-vs-interpreter consistency + entire suite with --jit.
-* `make test32`: suite against the 32-bit ILP32-host build (skips, with the reason named, where the host has no runnable 32-bit toolchain).
-* `make test32-jit`: the same build with `--jit` — the gate for the 32-bit code generators (and, where there is none yet, for the interpreter fallback).
 
 The oracle is `qemu-aarch64`, or on an AArch64 host the CPU itself when qemu
 is not installed; `A64_ORACLE=qemu|native|recorded` pins it and `A64_CC`
@@ -213,7 +182,7 @@ No `-E` is needed for these: the guest gets PATH=/usr/local/sbin:/usr/local/bin:
 
 Acceptance criteria:
 
-* Test suite pass: interpreter + JIT, 32-bit host build.
+* Test suite pass: interpreter + JIT.
 * Real-workload runs produce desired results.
 * No crashes.
 * No hangups.
