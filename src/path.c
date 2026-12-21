@@ -1980,7 +1980,8 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         /* Follow symlinks (last component only if the caller wants it). A
          * trailing slash overrides that: the kernel follows a final symlink
          * regardless, because the slash demands a directory to enter. */
-        if (last && (flags & PATH_NOFOLLOW_LAST) && !want_dir) continue;
+        if (last && (flags & PATH_NOFOLLOW_LAST) &&
+            (!want_dir || (flags & PATH_PARENTAT))) continue;
         char tgt[PATH_MAX];
         ssize_t tn;
         r = canon_to_host(m, canon, hostbuf, NULL, NULL);
@@ -2080,7 +2081,7 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
     int r = canon_to_host(m, canon, host_out, NULL, &plain);   /* -bind > /dev,/proc > rootfs */
     if (r < 0) return r;
     if (fast && (!plain || want_dir)) { *fast = 0; return 0; }
-    if (want_dir) {
+    if (want_dir && !(flags & PATH_PARENTAT)) {
         struct stat st;
         if (stat(host_out, &st) == 0) {
             if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
@@ -2168,6 +2169,8 @@ int path_resolve_pin(struct Machine *m, int dirfd, const char *gpath,
     pin->lowfd = -1;
     pin->name = pin->host;
     pin->host[0] = 0;
+    size_t glen = strlen(gpath);
+    pin->slash = glen && gpath[glen - 1] == '/';
     int fast = !pathfast_off();
     if (fast) {
         int r = path_walk(m, dirfd, gpath, flags, pin->host, canon, &fast);

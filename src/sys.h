@@ -480,6 +480,7 @@ static inline int resolve_pin(CPU *c, int dirfd, u64 path_va, unsigned rflags,
     long n = copy_str_from_guest(c, gpath, path_va, sizeof gpath);
     if (n < 0) {
         pin->dfd = AT_FDCWD; pin->pinned = 0; pin->name = pin->host; pin->host[0] = 0;
+        pin->slash = 0;
         return (int)n;
     }
     return path_resolve_pin(c->m, dirfd, gpath, rflags, pin, canon_out);
