@@ -148,11 +148,11 @@ static void shift_cl(Emit *e, int w, int n, int rm) {
 }
 
 static void reloc_last4(BE *be, u32 kind) {
-    JitEnv *env = be->env;
-    if (!env->reloc_on || be->e->overflow) return;
-    if (env->nreloc >= JIT_RELOC_MAX) { env->reloc_ovf = 1; return; }
+    JReloc *r = be->env->reloc;
+    if (!r || !r->on || be->e->overflow) return;
+    if (r->n >= JIT_RELOC_MAX) { r->ovf = 1; return; }
     u32 off = (u32)(be->e->rx - be->b->code) - 4;
-    env->reloc[env->nreloc++] = (off << 2) | kind;
+    r->v[r->n++] = (off << 2) | kind;
 }
 
 static void jmp_to(Emit *e, const u8 *target) {

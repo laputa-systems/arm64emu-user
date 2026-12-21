@@ -29,11 +29,16 @@ typedef struct {
 
 int  pcache_active(void);
 int  pcache_verify(void);
-/* The program image just loaded, named by guest path and size only: a
- * rebuild at the same path keeps its partition, and any block whose words
- * changed simply stops matching. */
-void pcache_image(const char *path, int fd, u64 exe_lo, u64 exe_hi, u64 interp_lo,
-                  u64 interp_hi);
+/* The program image just loaded, named by guest path, size and mtime (a rebuild
+ * starts a new partition; a same-size, same-mtime rewrite keeps it, and any
+ * block whose words changed simply stops matching). `rootfs` is the host
+ * prefix of the guest's root, empty for "/": a cache directory the guest can
+ * reach through it or a writable bind is refused. */
+void pcache_image(const char *rootfs, const char *path, int fd, u64 exe_lo, u64 exe_hi,
+                  u64 interp_lo, u64 interp_hi);
+/* Per-thread buffer for a validated entry, NULL if it cannot be allocated. */
+PCHit *pcache_hit_buf(void);
+void pcache_hit_free(void);
 /* 1: *hit holds the block; 0: miss; -1: the entry fetch faulted (recorded). */
 int  pcache_lookup(CPU *c, u64 pc, u8 fpmode, PCHit *hit);
 void pcache_materialize(const PCHit *h, u8 *rw, const u8 *rx,
@@ -53,9 +58,12 @@ void pcache_fork_child(void);
 typedef struct { int unused; } PCHit;
 static inline int  pcache_active(void) { return 0; }
 static inline int  pcache_verify(void) { return 0; }
-static inline void pcache_image(const char *path, int fd, u64 a, u64 b, u64 c, u64 d) {
-    (void)path; (void)fd; (void)a; (void)b; (void)c; (void)d;
+static inline void pcache_image(const char *rootfs, const char *path, int fd, u64 a, u64 b,
+                                u64 c, u64 d) {
+    (void)rootfs; (void)path; (void)fd; (void)a; (void)b; (void)c; (void)d;
 }
+static inline PCHit *pcache_hit_buf(void) { return NULL; }
+static inline void pcache_hit_free(void) {}
 static inline int  pcache_lookup(CPU *c, u64 pc, u8 fpmode, PCHit *hit) {
     (void)c; (void)pc; (void)fpmode; (void)hit;
     return 0;

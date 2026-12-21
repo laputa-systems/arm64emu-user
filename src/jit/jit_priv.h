@@ -75,6 +75,16 @@ typedef struct JEdge {
  * (x86-64: r15, arm64: x27) and addresses the fields BEFORE jcache at fixed
  * small offsets (arm64 LDR imm12 reach); keep new generated-code-visible
  * fields in that leading group, 8-aligned. */
+/* Relocation sites of the block being emitted, collected for the persistent
+ * translation cache (pcache.c) while `on` is set: each is (byte offset from the
+ * block's code << 2) | JREL_*. `ovf` means the block outgrew the table and
+ * cannot be cached. Heap-allocated only when the cache is active. */
+#define JIT_RELOC_MAX 2048
+typedef struct JReloc {
+    u32 on, n, ovf;
+    u32 v[JIT_RELOC_MAX];
+} JReloc;
+
 typedef struct JitEnv {
     CPU *c;                     /* pinned second register loads this (offset 0) */
     volatile u32 interrupt;     /* safepoint flag: signal/invalidate/mapping */
@@ -146,15 +156,7 @@ typedef struct JitEnv {
 #define JIT_THRASH_LIMIT 32
     struct { u64 page; u32 count; } thrash[JIT_THRASH_SLOTS];
 
-    /* Relocation sites of the block being emitted, collected for the
-     * persistent translation cache (pcache.c) while reloc_on is set: each is
-     * (byte offset from the block's code << 2) | JREL_*. reloc_ovf means the
-     * block outgrew the table and cannot be cached. */
-#define JIT_RELOC_MAX 2048
-    u32 reloc_on;
-    u32 nreloc;
-    u32 reloc_ovf;
-    u32 reloc[JIT_RELOC_MAX];
+    JReloc *reloc;              /* NULL unless the persistent cache is on */
 } JitEnv;
 
 /* A rel32 to the shared epilogue thunk, or the imm32 exit id (block index << 1

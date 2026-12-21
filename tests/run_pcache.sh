@@ -29,19 +29,22 @@ build() {   # build <src> <out> [-D...]
     "$AGCC" -march=armv8.1-a -DUSERMODE -static -nostdlib -Wl,-N "$@" -o "$o" "$s" 2>/dev/null
 }
 
-# run <cache|-> <verify> <bin>: stdout, then rc, in $T/out; stderr in $T/err
+# run <cache|-> <verify> <bin> [arg]: stdout, then rc, in $T/out; stderr in $T/err
 run() {
     rc_c=$1 rc_v=$2 rc_b=$3
     if [ "$rc_c" = - ]; then
-        env -u A64_PCACHE -u A64_PCACHE_VERIFY A64_PCACHE_STATS=1 "$EMU" --jit / "$rc_b" >"$T/out" 2>"$T/err"
+        env -u A64_PCACHE -u A64_PCACHE_VERIFY A64_PCACHE_STATS=1 "$EMU" --jit / "$rc_b" ${4:+"$4"} >"$T/out" 2>"$T/err"
     else
-        A64_PCACHE=$rc_c A64_PCACHE_VERIFY=$rc_v A64_PCACHE_STATS=1 "$EMU" --jit / "$rc_b" >"$T/out" 2>"$T/err"
+        A64_PCACHE=$rc_c A64_PCACHE_VERIFY=$rc_v A64_PCACHE_STATS=1 "$EMU" --jit / "$rc_b" ${4:+"$4"} >"$T/out" 2>"$T/err"
     fi
     echo "rc=$?" >>"$T/out"
 }
 stat() {   # stat <field>: the last stats line's counter, 0 if absent
     sv=$(sed -n "s/.*[[:space:]]$1=\([0-9][0-9]*\).*/\1/p" "$T/err" | tail -n 1)
     echo "${sv:-0}"
+}
+stat_sum() {   # stat_sum <field>: the counter summed over every process's stats line
+    sed -n "s/.*[[:space:]]$1=\([0-9][0-9]*\).*/\1/p" "$T/err" | { s=0; while read -r v; do s=$((s+v)); done; echo "$s"; }
 }
 segs() {
     n=0
@@ -59,8 +62,10 @@ for n in $corpus; do
     if build "tests/asm/$n.S" "$T/bin/$n.bin"; then built="$built $n"
     else bad "build $n" "$AGCC failed"; fi
 done
-if build tests/pcache/smc.S "$T/bin/smc.bin"; then built="$built smc"
-else bad "build smc" "$AGCC failed"; fi
+for n in smc smc2 fpmode threads; do
+    if build "tests/pcache/$n.S" "$T/bin/$n.bin"; then built="$built $n"
+    else bad "build $n" "$AGCC failed"; fi
+done
 
 cache=$T/cache
 for n in $built; do
@@ -85,6 +90,19 @@ run "$cache" 0 "$T/bin/smc.bin"
 if [ "$(out)" = rc=33 ] && [ "$(stat hits)" -gt 0 ]; then ok "smc warm"
 else bad "smc warm" "$(out) hits=$(stat hits)"; fi
 
+# the rewritten word is not the first of its block
+run "$cache" 0 "$T/bin/smc2.bin"
+if [ "$(out)" = rc=33 ] && [ "$(stat hits)" -gt 0 ]; then ok "smc later word, warm"
+else bad "smc later word, warm" "$(out) hits=$(stat hits)"; fi
+
+# FPCR.FZ set in the middle of a run: the same code is translated twice, once
+# per mode, and replay must not mix them up
+run - 0 "$T/bin/fpmode.bin"
+if [ "$(out)" = rc=1 ]; then ok "fpmode reference"; else bad "fpmode reference" "$(out)"; fi
+run "$cache" 0 "$T/bin/fpmode.bin"
+if [ "$(out)" = rc=1 ] && [ "$(stat hits)" -gt 0 ]; then ok "fpmode warm"
+else bad "fpmode warm" "$(out) hits=$(stat hits)"; fi
+
 # default off: no cache without A64_PCACHE, and a relative path is refused
 run - 0 "$T/bin/hello.bin"
 if ! grep -q a64pcache "$T/err"; then ok "off by default"
@@ -94,27 +112,34 @@ here=$PWD
 if grep -q absolute "$T/err" && [ ! -e "$T/rel" ]; then ok "relative path refused"
 else bad "relative path refused" "$(cat "$T/err")"; fi
 
-# a rebuilt binary: same path, size and mtime, different code
+# a rebuilt binary: same path, size and mtime, different code. The second
+# fixture changes a word that is not the first of its block.
 sb=$T/stale.bin
-if build tests/pcache/stale.S "$sb" -DV=1; then
-    cp -p "$sb" "$T/stale1.bin"
+stale_check() {   # stale_check <label> <source>
+    sl=$1 ss=$2
+    if build "$ss" "$sb" -DV=1; then
+        cp -p "$sb" "$T/stale1.bin"
+        touch -r "$T/stale1.bin" "$sb"
+    else
+        bad "build $sl" "$AGCC failed"
+        return
+    fi
+    rm -rf "$T/sc"
+    run "$T/sc" 0 "$sb"; r1=$(out)
+    build "$ss" "$sb" -DV=2
     touch -r "$T/stale1.bin" "$sb"
-else
-    bad "build stale" "$AGCC failed"
-fi
-rm -rf "$T/sc"
-run "$T/sc" 0 "$sb"; r1=$(out)
-build tests/pcache/stale.S "$sb" -DV=2
-touch -r "$T/stale1.bin" "$sb"
-if [ "$(wc -c <"$sb")" = "$(wc -c <"$T/stale1.bin")" ]; then ok "stale fixture same size"
-else bad "stale fixture same size" "sizes differ"; fi
-run "$T/sc" 0 "$sb"; r2=$(out); st=$(stat stale)
-run "$T/sc" 1 "$sb"; r3=$(out); h3=$(stat hits)
-if [ "$r1" = rc=1 ] && [ "$r2" = rc=2 ] && [ "$r3" = rc=2 ] && [ "$st" -ge 1 ] && [ "$h3" -gt 0 ]; then
-    ok "stale binary detected"
-else
-    bad "stale binary detected" "rc $r1/$r2/$r3 stale=$st hits=$h3"
-fi
+    if [ "$(wc -c <"$sb")" = "$(wc -c <"$T/stale1.bin")" ]; then ok "$sl fixture same size"
+    else bad "$sl fixture same size" "sizes differ"; fi
+    run "$T/sc" 0 "$sb"; r2=$(out); st=$(stat stale)
+    run "$T/sc" 1 "$sb"; r3=$(out); h3=$(stat hits)
+    if [ "$r1" = rc=1 ] && [ "$r2" = rc=2 ] && [ "$r3" = rc=2 ] && [ "$st" -ge 1 ] && [ "$h3" -gt 0 ]; then
+        ok "$sl detected"
+    else
+        bad "$sl detected" "rc $r1/$r2/$r3 stale=$st hits=$h3"
+    fi
+}
+stale_check "stale binary" tests/pcache/stale.S
+stale_check "stale binary, later word" tests/pcache/stale2.S
 
 # several variants of one image accumulate segments, then compact
 rm -rf "$T/cc"
@@ -222,6 +247,154 @@ if [ "$(stat hits)" -gt 0 ]; then ok "size bound keeps newest"; else bad "size b
 run "$T/ec" 0 "$T/bin/hello.bin"; hello=$(out)
 run - 0 "$T/bin/hello.bin"
 if [ "$hello" = "$(out)" ]; then ok "evicted image still runs"; else bad "evicted image still runs" "output differs"; fi
+
+
+# a cache recorded under one code generator setting is not read under another
+for knob in A64_JIT_NOFUSE A64_JIT_NOVRA; do
+    for n in alu simd; do
+        b=$T/bin/$n.bin
+        rm -rf "$T/kc"
+        run - 0 "$b"; ref=$(out)
+        ( export "$knob=1"; run "$T/kc" 0 "$b" ); cold=$(out)
+        run "$T/kc" 0 "$b"; other=$(out); oh=$(stat hits)
+        ( export "$knob=1"; run "$T/kc" 0 "$b" ); same=$(out); sh_=$(stat hits)
+        run "$T/kc" 0 "$b"; back=$(out); bh=$(stat hits)
+        if [ "$ref" = "$cold" ] && [ "$ref" = "$other" ] && [ "$ref" = "$same" ] && [ "$ref" = "$back" ] &&
+           [ "$oh" = 0 ] && [ "$sh_" -gt 0 ] && [ "$bh" -gt 0 ]; then
+            ok "key covers $knob ($n)"
+        else
+            bad "key covers $knob ($n)" "hits under the other setting=$oh, same=$sh_, back=$bh"
+        fi
+    done
+done
+
+# verify mode must be able to fail: a segment whose code was altered and
+# re-sealed passes every check but the retranslation
+HCC=$(command -v "${CC:-cc}" 2>/dev/null || command -v gcc 2>/dev/null || true)
+if [ -n "$HCC" ] && "$HCC" -O1 -o "$T/forge" tests/pcache/forge.c 2>/dev/null; then
+    fresh
+    "$T/forge" "$seg" >/dev/null
+    run "$T/tc" 1 "$T/bin/hello.bin"
+    if grep -q "pcache verify" "$T/err" && [ "$(tail -n 1 "$T/out")" = rc=134 ]; then
+        ok "verify aborts on a re-sealed segment"
+    else
+        bad "verify aborts on a re-sealed segment" "$(tail -n 1 "$T/out"): $(head -c 200 "$T/err")"
+    fi
+else
+    echo "SKIP pcache/verify abort: no host C compiler"
+fi
+
+# a symlinked segment or partition is not followed
+run - 0 "$T/bin/hello.bin"; ref=$(out)
+fresh
+mv "$seg" "$T/seg.copy" && ln -s "$T/seg.copy" "$seg"
+run "$T/tc" 0 "$T/bin/hello.bin"
+if [ "$(out)" = "$ref" ] && [ "$(stat hits)" = 0 ] && [ "$(stat segs_bad)" -ge 1 ]; then ok "symlinked segment"
+else bad "symlinked segment" "hits=$(stat hits) segs_bad=$(stat segs_bad)"; fi
+fresh
+part=$(dirname "$seg")
+mv "$part" "$T/part.copy" && ln -s "$T/part.copy" "$part"
+run "$T/tc" 0 "$T/bin/hello.bin"
+if [ "$(out)" = "$ref" ] && [ "$(stat hits)" = 0 ]; then ok "symlinked partition"
+else bad "symlinked partition" "hits=$(stat hits)"; fi
+
+# threads, and a fork that execs another cached program
+b=$T/bin/threads.bin
+run - 0 "$b"; ref=$(out)
+if [ "$ref" != rc=80 ]; then bad "threads reference" "$ref"; fi
+rm -rf "$T/pt"
+run "$T/pt" 0 "$b"; cold=$(out)
+run "$T/pt" 0 "$b"; warm=$(out); wh=$(stat hits)
+run "$T/pt" 1 "$b"; ver=$(out)
+if [ "$ref" = "$cold" ] && [ "$ref" = "$warm" ] && [ "$ref" = "$ver" ] && [ "$wh" -gt 0 ]; then
+    ok "threads: cold, warm and verify agree"
+else
+    bad "threads: cold, warm and verify agree" "$ref/$cold/$warm/$ver hits=$wh"
+fi
+if build tests/pcache/chain.S "$T/bin/chain.bin"; then
+    b=$T/bin/chain.bin h=$T/bin/hello.bin
+    run - 0 "$b" "$h"; ref=$(out)
+    rm -rf "$T/xc"
+    run "$T/xc" 0 "$b" "$h"; cold=$(out)
+    run "$T/xc" 0 "$b" "$h"; warm=$(out); wh=$(stat_sum hits)
+    run "$T/xc" 1 "$b" "$h"; ver=$(out)
+    if [ "$ref" = "$cold" ] && [ "$ref" = "$warm" ] && [ "$ref" = "$ver" ] && [ "$wh" -gt 0 ] &&
+       [ "$(segs "$T/xc")" -ge 2 ]; then
+        ok "fork and exec: cold, warm and verify agree"
+    else
+        bad "fork and exec: cold, warm and verify agree" "hits=$wh segments=$(segs "$T/xc")"
+    fi
+else
+    bad "build chain" "$AGCC failed"
+fi
+
+# a dynamically linked guest: interpreter, libc and program all come from the cache
+export A64_TEST_ROOT="${A64_TEST_ROOT:-$PWD/tests/.cache/rootfs}"
+GLIBC_ROOT=$A64_TEST_ROOT/glibc
+[ -d "$GLIBC_ROOT/lib" ] || bash tests/setup_env.sh >/dev/null 2>&1
+dyn=$GLIBC_ROOT/tmp/pcache_dyn.bin
+if [ -d "$GLIBC_ROOT/lib" ] && "$AGCC" -O2 -o "$dyn" tests/pcache/dyn.c 2>/dev/null; then
+    drun() {   # drun <cache|-> <verify>
+        if [ "$1" = - ]; then
+            env -u A64_PCACHE -u A64_PCACHE_VERIFY A64_PCACHE_STATS=1 "$EMU" --jit -0 /tmp/pcache_dyn.bin "$GLIBC_ROOT" /tmp/pcache_dyn.bin >"$T/out" 2>"$T/err"
+        else
+            A64_PCACHE=$1 A64_PCACHE_VERIFY=$2 A64_PCACHE_STATS=1 "$EMU" --jit -0 /tmp/pcache_dyn.bin "$GLIBC_ROOT" /tmp/pcache_dyn.bin >"$T/out" 2>"$T/err"
+        fi
+        echo "rc=$?" >>"$T/out"
+    }
+    rm -rf "$T/dc"
+    drun - 0; ref=$(out)
+    drun "$T/dc" 0; cold=$(out)
+    drun "$T/dc" 0; warm=$(out); wh=$(stat hits); wm=$(stat misses)
+    drun "$T/dc" 1; ver=$(out)
+    if [ "$ref" = "$cold" ] && [ "$ref" = "$warm" ] && [ "$ref" = "$ver" ] && [ "$wh" -gt 0 ] &&
+       grep -q '^dyn ' "$T/out"; then
+        ok "dynamic guest: cold, warm and verify agree (warm hits=$wh misses=$wm)"
+    else
+        bad "dynamic guest: cold, warm and verify agree" "hits=$wh: $ref / $warm"
+    fi
+    rm -f "$dyn"
+else
+    echo "SKIP pcache/dynamic guest: no glibc rootfs or no dynamic aarch64 toolchain"
+fi
+
+# a cache the guest can reach is refused: it would run native code in the emulator
+mkdir -p "$T/rfs/bin" "$T/bsrc"
+cp "$T/bin/hello.bin" "$T/rfs/bin/h"
+rrun() {   # rrun <cache> [emulator options...]
+    rr_c=$1; shift
+    A64_PCACHE=$rr_c A64_PCACHE_STATS=1 "$EMU" --jit "$@" "$T/rfs" /bin/h >"$T/out" 2>"$T/err"
+    echo "rc=$?" >>"$T/out"
+}
+run - 0 "$T/bin/hello.bin"; ref=$(out)
+rrun "$T/rfs/cache"
+if [ "$(out)" = "$ref" ] && grep -q "reachable from the guest" "$T/err" && [ ! -e "$T/rfs/cache" ]; then
+    ok "cache inside the rootfs refused"
+else
+    bad "cache inside the rootfs refused" "$(out): $(head -c 200 "$T/err")"
+fi
+rrun "$T/rfs/../rfs/cache"
+if [ "$(out)" = "$ref" ] && [ ! -e "$T/rfs/cache" ]; then ok "cache inside the rootfs refused via .."
+else bad "cache inside the rootfs refused via .." "$(out)"; fi
+ln -s "$T/rfs" "$T/rfs.link"
+rrun "$T/rfs.link/cache"
+if [ "$(out)" = "$ref" ] && [ ! -e "$T/rfs/cache" ]; then ok "cache inside the rootfs refused via symlink"
+else bad "cache inside the rootfs refused via symlink" "$(out)"; fi
+rrun "$T/bsrc/cache" -b "$T/bsrc:/mnt"
+if [ "$(out)" = "$ref" ] && grep -q "reachable from the guest" "$T/err" && [ ! -e "$T/bsrc/cache" ]; then
+    ok "cache under a writable bind refused"
+else
+    bad "cache under a writable bind refused" "$(out): $(head -c 200 "$T/err")"
+fi
+rm -rf "$T/oc"
+rrun "$T/oc"
+rrun "$T/oc"
+if [ "$(out)" = "$ref" ] && [ "$(stat hits)" -gt 0 ]; then ok "cache outside the rootfs works"
+else bad "cache outside the rootfs works" "$(out) hits=$(stat hits)"; fi
+rrun "$T/bsrc/cache" -b "$T/bsrc:/mnt:ro"
+rrun "$T/bsrc/cache" -b "$T/bsrc:/mnt:ro"
+if [ "$(out)" = "$ref" ] && [ "$(stat hits)" -gt 0 ]; then ok "cache under a read-only bind allowed"
+else bad "cache under a read-only bind allowed" "$(out) hits=$(stat hits)"; fi
 
 echo "== pcache: $pass passed, $fail failed =="
 [ "$fail" = 0 ]

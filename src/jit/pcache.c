@@ -89,6 +89,7 @@ static struct {
     u64 root_max, evicted;
     u64 *seen;
     u32 nseen;
+    char rootfs[PATH_MAX];
 } g;
 
 static const u64 K1 = 0x9E3779B97F4A7C15ull, K2 = 0xC2B2AE3D27D4EB4Full;
@@ -323,11 +324,46 @@ static int name_is_seg(const char *n) {
     return l == 20 && !strcmp(n + 16, ".seg");
 }
 
+/* Is `a` the same path as `b` or inside it, or the reverse? Both canonical. */
+static int overlaps(const char *a, const char *b) {
+    size_t la = strlen(a), lb = strlen(b), n = la < lb ? la : lb;
+    if (!strcmp(a, "/") || !strcmp(b, "/")) return 1;
+    if (strncmp(a, b, n)) return 0;
+    return la == lb || (la < lb ? b[la] == '/' : a[lb] == '/');
+}
+
+/* The guest can write its rootfs and every read-write bind source, and a
+ * writable cache is native code run in the emulator. With rootfs "/" there is
+ * no containment to protect. */
+static int guest_reachable(void) {
+    if (!g.rootfs[0]) return 0;
+    char dir[PATH_MAX], root[PATH_MAX], real[PATH_MAX];
+    snprintf(dir, sizeof dir, "%s", g.root);
+    size_t n = strlen(dir);
+    while (n > 1 && dir[n - 1] == '/') dir[--n] = 0;
+    char *slash = strrchr(dir, '/');
+    if (!slash) return 0;
+    const char *base = slash + 1;
+    if (slash == dir) slash[1] = 0;
+    else *slash = 0;
+    if (!realpath(dir, real)) return 0;
+    snprintf(root, sizeof root, "%s%s%s", real, strcmp(real, "/") ? "/" : "", base);
+    if (overlaps(root, g.rootfs)) return 1;
+    char guest[PATH_MAX], host[PATH_MAX];
+    int ro;
+    for (int i = 0, nb = bind_count(); i < nb; i++)
+        if (bind_get(i, guest, host, &ro) && !ro && overlaps(root, host)) return 1;
+    return 0;
+}
+
 static void load_all(void) {
     u64 t0 = g.stats ? sprof_now() : 0;
     int ok = 0;
     fdwin_enter();
-    if (build_key() == 0) {
+    if (guest_reachable())
+        warn_once("cache directory is reachable from the guest (inside the rootfs or a "
+                  "writable bind)", g.root);
+    else if (build_key() == 0) {
         int dfd = open_partition(1);
         if (dfd >= 0) {
             ok = 1;
@@ -372,10 +408,11 @@ int pcache_active(void) {
     return __atomic_load_n(&g.st, __ATOMIC_ACQUIRE) == ST_READY;
 }
 
-void pcache_image(const char *path, int fd, u64 exe_lo, u64 exe_hi, u64 interp_lo,
-                  u64 interp_hi) {
+void pcache_image(const char *rootfs, const char *path, int fd, u64 exe_lo, u64 exe_hi,
+                  u64 interp_lo, u64 interp_hi) {
     if (g.env_state == ENV_UNPARSED) env_parse();
     if (g.env_state != ENV_ON) return;
+    snprintf(g.rootfs, sizeof g.rootfs, "%s", rootfs);
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) return;
     size_t n = strlen(path);
@@ -513,6 +550,18 @@ int pcache_same(const PCHit *h, const JitEnv *env, const JBlock *b,
     return same;
 }
 
+static __thread PCHit *t_hit;
+
+PCHit *pcache_hit_buf(void) {
+    if (!t_hit) t_hit = malloc(sizeof *t_hit);
+    return t_hit;
+}
+
+void pcache_hit_free(void) {
+    free(t_hit);
+    t_hit = NULL;
+}
+
 /* ---- recording ---- */
 
 static void rec_lock(void) {
@@ -525,7 +574,7 @@ void pcache_record(const JitEnv *env, const JBlock *b, u8 fpmode, const u32 *wor
     if (__atomic_load_n(&g.st, __ATOMIC_ACQUIRE) != ST_READY) return;
     u64 pc = b->pc;
     if (!((pc >= g.lo[0] && pc < g.hi[0]) || (pc >= g.lo[1] && pc < g.hi[1])) ||
-        env->reloc_ovf || env->nfixups - fixups_before > PCACHE_FIX_MAX ||
+        env->reloc->ovf || env->nfixups - fixups_before > PCACHE_FIX_MAX ||
         env->nfixups >= JIT_MAX_FIXUPS) {
         stat_add(&g.skipped, 1);
         return;
@@ -535,7 +584,7 @@ void pcache_record(const JitEnv *env, const JBlock *b, u8 fpmode, const u32 *wor
     eh.exit_pc[0] = b->exit_pc[0]; eh.exit_pc[1] = b->exit_pc[1];
     eh.ninsns = b->ninsns; eh.code_len = code_len;
     eh.exit_off[0] = b->exit_off[0]; eh.exit_off[1] = b->exit_off[1];
-    eh.nreloc = env->nreloc; eh.nfix = env->nfixups - fixups_before;
+    eh.nreloc = env->reloc->n; eh.nfix = env->nfixups - fixups_before;
     eh.fpmode = fpmode;
     u64 size = ent_size(&eh);
     u32 base = (u32)(b->code - env->cache_rx);
@@ -571,7 +620,7 @@ void pcache_record(const JitEnv *env, const JBlock *b, u8 fpmode, const u32 *wor
     u8 *e = g.rec + g.rec_len;
     u32 *rl = (u32 *)(e + sizeof eh), *fx = rl + eh.nreloc;
     memcpy(e, &eh, sizeof eh);
-    memcpy(rl, env->reloc, 4ull * eh.nreloc);
+    memcpy(rl, env->reloc->v, 4ull * eh.nreloc);
     int ok = 1;
     for (u32 i = 0; i < eh.nfix; i++) {
         const JFixup *f = &env->fixups[fixups_before + i];
@@ -707,7 +756,8 @@ static int write_all(int fd, const u8 *p, size_t n) {
     return 0;
 }
 
-static void write_segment(int merge) {    size_t cap = 256, n = 0;
+static void write_segment(int merge, const u8 *rec, size_t rec_len) {
+    size_t cap = 256, n = 0;
     Item *items = malloc(cap * sizeof *items);
     if (!items) return;
     int ok = 1;
@@ -731,12 +781,12 @@ static void write_segment(int merge) {    size_t cap = 256, n = 0;
             }
         }
     }
-    for (size_t off = 0; ok && off < g.rec_len; ) {
+    for (size_t off = 0; ok && off < rec_len; ) {
         PCEnt eh;
-        memcpy(&eh, g.rec + off, sizeof eh);
+        memcpy(&eh, rec + off, sizeof eh);
         u64 size = ent_size(&eh);
-        if (!size || off + size > g.rec_len) break;
-        ADD(g.rec + off, size);
+        if (!size || off + size > rec_len) break;
+        ADD(rec + off, size);
         off += size;
     }
     u32 tsize = 16;
@@ -818,12 +868,20 @@ done:
 
 void pcache_flush(void) {
     if (__atomic_load_n(&g.st, __ATOMIC_ACQUIRE) != ST_READY) return;
+    /* Take the buffer and let other threads go on recording into a fresh one
+     * (dropped at exit): the spin lock never spans the merge's allocation and I/O. */
     rec_lock();
+    u8 *rec = g.rec;
+    size_t rec_len = g.rec_len;
+    g.rec = NULL;
+    g.rec_len = 0;
+    rec_unlock();
     u64 t0 = g.stats ? sprof_now() : 0;
     int crowded = g.nsegs >= PC_MERGE_AT;
-    if ((g.rec_len || crowded) && g.seg_bytes < PC_PART_MAX) write_segment(g.nsegs + 1 > PC_MERGE_AT);
-    else if (g.rec_len) stat_add(&g.skipped, 1);
-    g.rec_len = 0;
+    if ((rec_len || crowded) && g.seg_bytes < PC_PART_MAX)
+        write_segment(g.nsegs + 1 > PC_MERGE_AT, rec, rec_len);
+    else if (rec_len) stat_add(&g.skipped, 1);
+    if (rec) munmap(rec, PC_REC_CAP);
     if (g.stats) {
         g.write_ns += sprof_now() - t0;
         fprintf(stderr,
@@ -844,7 +902,6 @@ void pcache_flush(void) {
         g.evicted = 0;
         g.lookup_ns = g.install_ns = 0;
     }
-    rec_unlock();
 }
 
 void pcache_exec(void) {

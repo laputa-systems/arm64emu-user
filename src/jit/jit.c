@@ -464,6 +464,7 @@ static void jit_env_destroy(JitEnv *env) {
     free(env->arena);
     free(env->edges);
     free(env->fixups);
+    free(env->reloc);
     memset(env, 0, sizeof *env);
 }
 
@@ -758,10 +759,10 @@ static JBlock *jit_install_cached(JitEnv *env, u64 pc, const PCHit *h) {
 /* Verify mode only: move the fresh translation off the position it was
  * recorded at, so a relocation the cache missed shows as a byte difference. */
 static void jit_verify_skew(JitEnv *env, u64 pc) {
-    u32 pad = 16u * (1 + (u32)(pc >> 2) % 61), dummies = (u32)(pc >> 2) % 5;
+    u32 pad = 16u * (1 + (u32)(pc >> 2) % 61), dummies = 1 + (u32)(pc >> 2) % 5;
     if ((size_t)(env->end - env->ptr) < JIT_BLOCK_MAX_BYTES + pad ||
         env->nblocks + dummies + 1 >= JIT_MAX_BLOCKS)
-        return;
+        jit_flush_all(env);
     env->ptr += pad;
     while (dummies--) {
         JBlock *d = &env->arena[env->nblocks++];
@@ -779,7 +780,12 @@ static JBlock *jit_translate(JitEnv *env, CPU *c, u64 pc) {
     }
     u32 max_insns = JIT_MAX_BLOCK_INSNS;
     int pc_on = pcache_active(), pc_hit = 0, pc_tried = 0;
-    PCHit pc_ent;
+    PCHit *pc_ent = NULL;
+    if (pc_on) {
+        pc_ent = pcache_hit_buf();
+        if (!env->reloc) env->reloc = calloc(1, sizeof *env->reloc);
+        if (!pc_ent || !env->reloc) pc_on = 0;
+    }
 retry:
     if (env->nblocks >= JIT_MAX_BLOCKS ||
         env->nedges + 2 > 2 * JIT_MAX_BLOCKS ||
@@ -787,14 +793,14 @@ retry:
         jit_flush_all(env);
     if (pc_on && !pc_tried) {
         pc_tried = 1;
-        pc_hit = pcache_lookup(c, pc, env->fpmode_seen, &pc_ent);
+        pc_hit = pcache_lookup(c, pc, env->fpmode_seen, pc_ent);
         if (pc_hit < 0) return NULL;
         if (pc_hit > 0) {
             if (pcache_verify()) {
                 jit_verify_skew(env, pc);
             } else {
                 u64 t0 = UNLIKELY(g_sprof) ? sprof_now() : 0;
-                JBlock *hb = jit_install_cached(env, pc, &pc_ent);
+                JBlock *hb = jit_install_cached(env, pc, pc_ent);
                 if (UNLIKELY(g_sprof)) pcache_time_install(sprof_now() - t0);
                 return hb;
             }
@@ -815,9 +821,11 @@ retry:
     b->code = e.rx;
 
     u32 fixups_before = env->nfixups;
-    env->reloc_on = (u32)pc_on;
-    env->nreloc = 0;
-    env->reloc_ovf = 0;
+    if (env->reloc) {
+        env->reloc->on = (u32)pc_on;
+        env->reloc->n = 0;
+        env->reloc->ovf = 0;
+    }
     if (be_emit_block(&e, env, b, t_ir) < 0) {
         /* Discard the abandoned attempt's fixups along with its code, or the
          * table would stop being sorted by offset and the binary search in
@@ -847,7 +855,7 @@ retry:
         if (pc_hit > 0) {
             /* A shrunk retranslation is a different block, not comparable. */
             if (max_insns == JIT_MAX_BLOCK_INSNS &&
-                !pcache_same(&pc_ent, env, b, fixups_before, code_len)) {
+                !pcache_same(pc_ent, env, b, fixups_before, code_len)) {
                 fprintf(stderr, "arm64chroot: pcache verify: block %#llx differs from a fresh translation\n",
                         (unsigned long long)pc);
                 abort();
@@ -941,6 +949,7 @@ void jit_fork_child(void) {
 void jit_thread_exit(void) {
     free(t_ir);
     t_ir = NULL;
+    pcache_hit_free();
     JitEnv *env = &g_jit_env;
     if (!env->active) return;
     if (__atomic_load_n(&g_jit_stats, __ATOMIC_RELAXED) > 0) jstat_merge(env->c->icount);

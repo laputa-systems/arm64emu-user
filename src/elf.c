@@ -463,7 +463,7 @@ int load_elf(struct Machine *m, int fd, int interp_fd, const char *canon,
         entry = interp.entry;
         at_base = interp.base;
     }
-    pcache_image(canon, fd, exe.lo, exe.hi, interp.lo, interp.hi);
+    pcache_image(m->rootfs, canon, fd, exe.lo, exe.hi, interp.lo, interp.hi);
 
     /* Program break after the executable image, and the spans /proc reports
      * about it. The executable's, never the interpreter's: mm_struct records
