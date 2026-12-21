@@ -35,7 +35,7 @@ static inline void jit_disable(void) {
 }
 
 /* True if this build carries a code generator for the host architecture
- * (AArch64 or x86-64; other hosts run the interpreter). */
+ * (x86-64; other hosts run the interpreter). */
 int jit_backend_available(void);
 
 /* Run translated code until something needs emu_loop's attention (recorded

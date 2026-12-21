@@ -27,10 +27,9 @@ ATOMIC = $(shell echo 'int main(){return 0;}' | $(CC) $(CFLAGS) -latomic -x c - 
 CFLAGS += $(shell echo 'int main(){return 0;}' | $(CC) -Werror -Wno-atomic-alignment -x c - -o /dev/null 2>/dev/null && echo -Wno-atomic-alignment)
 
 CORE := src/core/cpu.c src/core/decode.c src/core/exec_fpsimd.c src/core/sysreg.c
-# JIT backends self-select by host #ifdef (empty TUs elsewhere), so the list
-# is host-independent.
-JIT  := src/jit/jit.c src/jit/frontend.c src/jit/backend_x86_64.c \
-        src/jit/backend_a64.c
+# The x86-64 backend is an empty TU on other hosts, so the list is
+# host-independent.
+JIT  := src/jit/jit.c src/jit/frontend.c src/jit/backend_x86_64.c
 SRCS := $(CORE) $(JIT) src/mem.c src/exception.c src/loop.c src/predecode.c src/elf.c src/path.c \
         src/signal.c src/syscall.c src/strace.c src/sys_file.c src/sys_mm.c src/sys_ipc.c src/sys_proc.c \
         src/sys_sig.c src/sys_time.c src/sys_misc.c src/sys_net.c src/sys_netlink.c \
@@ -112,8 +111,7 @@ test-pack: arm64chroot
 # The ENTIRE differential suite with the JIT enabled, through a wrapper
 # script: the oracle keeps the translator honest. Random-input FP
 # consistency (jit vs interpreter, same host) runs first — the FP corner
-# semantics are host-C by design and have no external oracle. On an AArch64
-# host this is also the only thing that ever executes backend_a64.c.
+# semantics are host-C by design and have no external oracle.
 test-jit: arm64chroot
 	sh tests/run_consist.sh ./arm64chroot
 	printf '#!%s\nexec ./arm64chroot --jit "$$@"\n' "$$(command -v sh)" > tests/jit_emu.sh

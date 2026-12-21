@@ -1341,9 +1341,7 @@ int be_vop_ok(unsigned vclass, u32 insn) {
             /* FCVTZS/FCVTZU inline branches AROUND cvttsd2si on the NaN and
              * saturation paths (and loads 0 for small-negative unsigned), so
              * the host invalid/inexact flags the FPSR accumulation relies on
-             * never fire there. The interpreter helper raises them by hand;
-             * the a64 backend's native fcvtzs is architecturally exact and
-             * keeps its inline. */
+             * never fire there. The interpreter helper raises them by hand. */
             return 0;
         case VC_FCMP: case VC_FCCMP:             /* half needs F16C to widen */
             return (((insn >> 22) & 3) == 3) ? cpu_has_f16c() : 1;
@@ -1365,8 +1363,8 @@ int be_vop_ok(unsigned vclass, u32 insn) {
         case VC_VH3: case VC_VHCM:               /* vector half: F16C */
             return cpu_has_f16c();
         case VC_VH2M: {
-            /* the FRINT keys the frontend now sends are a64-only (native
-             * half replay); the widen/op/narrow recipe covers the rest */
+            /* the half FRINT keys keep the helper; the widen/op/narrow
+             * recipe covers the rest */
             unsigned hkey = (U << 6) | (((insn >> 23) & 1) << 5) |
                             ((insn >> 12) & 0x1f);
             if (hkey == 0x18 || hkey == 0x38 || hkey == 0x58 ||
@@ -1377,7 +1375,7 @@ int be_vop_ok(unsigned vclass, u32 insn) {
         case VC_F2: {
             /* FMUL/FDIV/FADD/FSUB/FNMUL inline; FMAX/FMIN/FMAXNM/FMINNM (opc
              * 4-7) keep the interpreter helper — maxss/minss get ARM's NaN
-             * propagation and +0/-0 ordering wrong (matches the a64 backend). */
+             * propagation and +0/-0 ordering wrong. */
             unsigned f2opc = (insn >> 12) & 0xf;
             return !(f2opc >= 4 && f2opc <= 7);
         }
@@ -2908,7 +2906,7 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
         }
         /* VC_H3 (half FMADD) is declined by be_vop_ok on x86 (keeps the
          * interpreter helper) -- see the note there -- so it never reaches
-         * here. The a64 backend computes it natively in double. */
+         * here. */
         case VC_FCVT: {                          /* S<->D: plain casts */
             int to_dbl = ((insn >> 15) & 0x3f) == 0x5;
             if (to_dbl) {

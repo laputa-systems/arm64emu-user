@@ -83,10 +83,10 @@ src/
   exception.c                        Pending-exception recorder (SVC/abort/undef/BRK -> run loop)
   loop.c                             Run loop + exception dispatch + signal delivery point + the thread call-out safepoint (stop_gen) + EL0's view of the ID registers (the kernel's MRS emulation)
   predecode.c predecode.h            Decoded-instruction cache: direct-threaded fast path over ~200 hot forms; PD_GENERIC falls back to exec_a64 (the default engine)
-  jit/                               Optional --jit translator (AArch64 and x86-64 hosts):
+  jit/                               Optional --jit translator (x86-64 hosts):
     jit.h jit_priv.h                 Public API + internals shared by the runtime and host backends
     ir.h frontend.c                  Per-block decode -> linear IR -> liveness / flag fusion
-    backend_a64.c backend_x86_64.c   Register-allocating single-pass emitters
+    backend_x86_64.c                 Register-allocating single-pass emitter
     jit.c                            Code cache, block chaining, invalidation, W^X/memfd fallback
   elf.c                              ELF64 loader, PT_INTERP, initial stack/auxv/HWCAP, sigtramp page
   path.c                             Rootfs containment resolver: the walk, plus the pin that hands each syscall a parent-directory fd + final component instead of a path string the host would re-resolve (no concurrent rename can redirect it); bind table (mount/umount/pivot_root; process-shared, private per faked mount namespace), tmpfs backing dirs, /proc & /dev special cases
@@ -198,7 +198,6 @@ JIT debugging environment variables:
 * `A64_JIT_PDMAX=N`: forces predecode ops with id > N through the interpreter helper. This is the bisection knob: sweep N to pin a codegen bug down to one instruction class.
 * `A64_JIT_SLOWMEM`: forces every inline memory access down its slow helper branch, isolating fast-path memory codegen bugs.
 * `A64_JIT_NOFUSE`: disables instruction / D-TLB-probe fusion (all backends).
-* `A64_JIT_NOFP16`: disables FP16 native codegen on the AArch64 backend (falls back to helper).
 * `A64_JIT_NOVRA`: disables the V-register cache/allocator.
 * `A64_JIT_SSE=2`: forces SSE2-baseline capability answers on x86-64 hosts (test lower-ISA codegen paths).
 
