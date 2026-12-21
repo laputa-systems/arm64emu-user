@@ -963,7 +963,7 @@ task of the invoking user, guest or not. Every syscall that names another task
 by id therefore checks it against the PID registry first (`proctab_has_task`,
 `src/proctab.c`) — `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo`,
 `rt_tgsigqueueinfo`,
-`getpriority`/`setpriority`, the `sched_*setparam`/`*scheduler`/`*affinity`/
+`getpriority`/`setpriority`, `ioprio_get`/`ioprio_set`, the `sched_*setparam`/`*scheduler`/`*affinity`/
 `rr_get_interval` family, `getpgid`/`setpgid`/`getsid`, and `capget`'s header
 pid. A host task outside the guest answers **`ESRCH`**, the same non-existence
 the `/proc` view reports for it, rather than `EPERM`, which would confirm it is
@@ -1040,7 +1040,11 @@ signalling the matching guest processes one at a time, keeping the kernel's own
 rules: `-1` skips the caller's thread group, a group send includes it, and the
 result is 0 if any target took the signal, else the last error. `nice`'s
 `PRIO_PGRP`/`PRIO_USER` are answered the same way (every guest process runs under
-the one host uid, so `PRIO_USER` of the guest's own uid *is* the whole guest).
+the one host uid, so `PRIO_USER` of the guest's own uid *is* the whole guest),
+and so are `ioprio_get`/`ioprio_set`'s `IOPRIO_WHO_PGRP`/`IOPRIO_WHO_USER`. A
+group's I/O priority is the best of its members' (`ioprio_best`: the lowest
+value, a member with no class counting as best-effort level 4), and a group set
+stops at the first member the host refuses (`tests/fixtures/ioprio.c`).
 
 `tests/fixtures/sigcontain.c` checks both halves. `qemu-user` is the
 counter-example rather than the oracle here: it passes every id through, so it
