@@ -147,6 +147,43 @@ static int mnt_view(struct Machine *m, const char *guest, char *out) {
     return 1;
 }
 
+/* The passthrough zones' rows of the guest mount table, IDs 2.. in this order;
+ * the binds follow them. */
+static const struct {
+    const char *src, *dir, *type, *opts, *sopts;
+} mnt_pseudo[] = {
+    { "proc",   "/proc",    "proc",
+      "rw,nosuid,nodev,noexec,relatime", "rw" },
+    { "devpts", "/dev/pts", "devpts",
+      "rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=666",
+      "rw,gid=5,mode=620,ptmxmode=666" },
+    { "tmpfs",  "/dev/shm", "tmpfs",  "rw,nosuid,nodev", "rw" },
+};
+#define MNT_NPSEUDO (sizeof mnt_pseudo / sizeof mnt_pseudo[0])
+
+static int canon_under(const char *canon, const char *dir, size_t dl) {
+    return !strncmp(canon, dir, dl) && (canon[dl] == 0 || canon[dl] == '/');
+}
+
+int procfs_mount_id(struct Machine *m, const char *canon) {
+    int id = 1;
+    size_t best = 1;
+    if (!croot_active(m))
+        for (size_t i = 0; i < MNT_NPSEUDO; i++) {
+            if (m->no_dev && !strncmp(mnt_pseudo[i].dir, "/dev", 4)) continue;
+            size_t dl = strlen(mnt_pseudo[i].dir);
+            if (dl > best && canon_under(canon, mnt_pseudo[i].dir, dl)) {
+                id = (int)i + 2;
+                best = dl;
+            }
+        }
+    int b = bind_slot_of_canon(canon);
+    char bg[PATH_MAX], bh[PATH_MAX];
+    if (b >= 0 && bind_get(b, bg, bh, NULL) && strlen(bg) >= best)
+        id = (int)MNT_NPSEUDO + 2 + b;
+    return id;
+}
+
 /* The guest mount table: the rootfs plus the passthrough zones path.c binds
  * (/proc, /dev/pts, /dev/shm). The devpts and shm rows are omitted under
  * --no-dev, when that passthrough is disabled. Fixed mount IDs; the root's
@@ -160,16 +197,6 @@ static void put_mounts(int fd, struct Machine *m, int fmt) {
         maj = major(st.st_dev);
         min = minor(st.st_dev);
     }
-    static const struct {
-        const char *src, *dir, *type, *opts, *sopts;
-    } pseudo[] = {
-        { "proc",   "/proc",    "proc",
-          "rw,nosuid,nodev,noexec,relatime", "rw" },
-        { "devpts", "/dev/pts", "devpts",
-          "rw,nosuid,noexec,relatime,gid=5,mode=620,ptmxmode=666",
-          "rw,gid=5,mode=620,ptmxmode=666" },
-        { "tmpfs",  "/dev/shm", "tmpfs",  "rw,nosuid,nodev", "rw" },
-    };
     /* -bind mounts follow the pseudo rows. Source is the host directory (as the
      * user supplied it); the kernel doesn't tag /proc/mounts entries as "bind",
      * so they read as ordinary mounts, ro or rw per the mount.
@@ -179,17 +206,17 @@ static void put_mounts(int fd, struct Machine *m, int fmt) {
      * bubblewrap looks its sandbox mounts up here by the path it just got from
      * readlink(/proc/self/fd/N) -- and mounts outside the current root are
      * dropped, as the kernel drops what is unreachable in the namespace. */
-    size_t np = sizeof pseudo / sizeof pseudo[0];
+    size_t np = MNT_NPSEUDO;
     int chrooted = croot_active(m);
     if (fmt == MNT_MOUNTINFO) {
         dprintf(fd, "1 1 %u:%u / / rw,relatime - %s /dev/root rw\n",
                 maj, min, fstype);
         for (size_t i = 0; i < np; i++) {
-            if (m->no_dev && !strncmp(pseudo[i].dir, "/dev", 4)) continue;
+            if (m->no_dev && !strncmp(mnt_pseudo[i].dir, "/dev", 4)) continue;
             if (chrooted) continue;   /* not reachable from the current root */
             dprintf(fd, "%zu 1 0:%zu / %s %s - %s %s %s\n",
-                    i + 2, i + 5, pseudo[i].dir, pseudo[i].opts,
-                    pseudo[i].type, pseudo[i].src, pseudo[i].sopts);
+                    i + 2, i + 5, mnt_pseudo[i].dir, mnt_pseudo[i].opts,
+                    mnt_pseudo[i].type, mnt_pseudo[i].src, mnt_pseudo[i].sopts);
         }
         for (int i = 0, nb = bind_count(); i < nb; i++) {
             char bg[PATH_MAX], bh[PATH_MAX], bv[PATH_MAX]; int bro;
@@ -212,10 +239,10 @@ static void put_mounts(int fd, struct Machine *m, int fmt) {
          * are all local filesystems). */
         dprintf(fd, "device /dev/root mounted on / with fstype %s\n", fstype);
         for (size_t i = 0; i < np; i++) {
-            if (m->no_dev && !strncmp(pseudo[i].dir, "/dev", 4)) continue;
+            if (m->no_dev && !strncmp(mnt_pseudo[i].dir, "/dev", 4)) continue;
             if (chrooted) continue;
             dprintf(fd, "device %s mounted on %s with fstype %s\n",
-                    pseudo[i].src, pseudo[i].dir, pseudo[i].type);
+                    mnt_pseudo[i].src, mnt_pseudo[i].dir, mnt_pseudo[i].type);
         }
         for (int i = 0, nb = bind_count(); i < nb; i++) {
             char bg[PATH_MAX], bh[PATH_MAX], bv[PATH_MAX];
@@ -226,10 +253,10 @@ static void put_mounts(int fd, struct Machine *m, int fmt) {
     } else {
         dprintf(fd, "/dev/root / %s rw,relatime 0 0\n", fstype);
         for (size_t i = 0; i < np; i++) {
-            if (m->no_dev && !strncmp(pseudo[i].dir, "/dev", 4)) continue;
+            if (m->no_dev && !strncmp(mnt_pseudo[i].dir, "/dev", 4)) continue;
             if (chrooted) continue;
-            dprintf(fd, "%s %s %s %s 0 0\n", pseudo[i].src, pseudo[i].dir,
-                    pseudo[i].type, pseudo[i].opts);
+            dprintf(fd, "%s %s %s %s 0 0\n", mnt_pseudo[i].src, mnt_pseudo[i].dir,
+                    mnt_pseudo[i].type, mnt_pseudo[i].opts);
         }
         for (int i = 0, nb = bind_count(); i < nb; i++) {
             char bg[PATH_MAX], bh[PATH_MAX], bv[PATH_MAX]; int bro;
