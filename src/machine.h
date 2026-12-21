@@ -1130,6 +1130,12 @@ void exec_close_image(int fd);
  * multicall binary made of hardlinks (uutils' coreutils) checks that the last
  * component of /proc/self/exe is the utility it was run as. */
 #define PATH_STOP_AT_L2S   4
+/* PATH_PARENTAT: the final component is a name the call makes, renames or
+ * removes, which the kernel reaches by walking to its parent only
+ * (filename_parentat). It is not followed even with a trailing slash, and the
+ * slash is no directory test here: PathPin.slash hands it to the call, which
+ * answers it the way its own syscall does. */
+#define PATH_PARENTAT    256
 /* openat2's RESOLVE_* rules (sys_file.c). PATH_BENEATH answers EXDEV to any
  * step out of the starting directory: an absolute path or symlink, a ".." above
  * it, a magic link. PATH_IN_ROOT makes the starting directory the root that
@@ -1179,6 +1185,7 @@ typedef struct {
     int  lowfd;
     char host[PATH_MAX];   /* the host path, as path_resolve produced it */
     char base[256];        /* storage behind `name` when pinned */
+    int  slash;            /* the guest path ended in '/' */
 } PathPin;
 
 /* Resolve and pin in one step -- what a syscall handler wants. Takes the
