@@ -2771,7 +2771,8 @@ identity. Design (all gated on `m->fake_id`; plain host passthrough when off):
   (libcap probes with a bogus version and a NULL data pointer purely to read
   that), and the header's pid is honoured, so a pid naming no process is
   `ESRCH`. The capability
-  *bounding set* (`prctl(PR_CAPBSET_READ/DROP)`) and `PR_SET/GET_KEEPCAPS`
+  *bounding set* (`prctl(PR_CAPBSET_READ/DROP)`), the *ambient set*
+  (`prctl(PR_CAP_AMBIENT)`) and `PR_SET/GET_KEEPCAPS`
   are real host-kernel state independent of the fake identity, so those are
   passed straight through to the host `prctl()` instead (`sys_proc.c`).
 

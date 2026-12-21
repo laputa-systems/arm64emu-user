@@ -37,6 +37,9 @@
 #ifndef PR_GET_NO_NEW_PRIVS
 #define PR_GET_NO_NEW_PRIVS 39
 #endif
+#ifndef PR_CAP_AMBIENT
+#define PR_CAP_AMBIENT 47
+#endif
 
 /* States of the de_thread rendezvous (m->dethread_state); the protocol they
  * belong to is documented at dethread_begin, below. Up here because clone()'s
@@ -4472,6 +4475,14 @@ SYSDEF(prctl) {
         case PR_CAPBSET_READ:
         case PR_CAPBSET_DROP: {
             long r = prctl(op, (unsigned long)a1);
+            return r < 0 ? host_err() : (u64)r;
+        }
+        /* The ambient set is host-process state like the bounding set; the
+         * kernel validates op and capability, and IS_SET/RAISE/LOWER need
+         * arg4 and arg5 zero, CLEAR_ALL arg3..arg5 (cap_task_prctl). */
+        case PR_CAP_AMBIENT: {
+            long r = prctl(PR_CAP_AMBIENT, (unsigned long)a1, (unsigned long)a2,
+                           (unsigned long)a3, (unsigned long)a4);
             return r < 0 ? host_err() : (u64)r;
         }
         case PR_GET_KEEPCAPS: {
