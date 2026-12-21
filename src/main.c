@@ -16,8 +16,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sched.h>
 #include <sys/ioctl.h>
+#include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -251,9 +255,10 @@ static void help(void) {
                         "emulator sessions within same rootfs."},
         {"    --no-dev", "Disable the synthesized /dev."},
         {"    --no-proc", "Disable the synthesized /proc."},
-        {"    --kernel-paths", "Experimental. The rootfs is \"/\" of a kernel-backed "
-                        "mount namespace: hand guest paths outside /proc and "
-                        "/dev to the host kernel instead of resolving them."},
+        {"    --kernel-paths", "Experimental. Make the rootfs \"/\" of a user and "
+                        "mount namespace (each --bind a real mount; needs "
+                        "unprivileged user namespaces) and hand guest paths "
+                        "outside /proc and /dev to the host kernel."},
         {"-b, --bind SRC:DST[:ro]", "Expose host directory SRC at guest path "
                         "DST (repeatable). Append :ro for a read-only mount. "
                         "Host paths may not contain ':'."},
@@ -592,6 +597,123 @@ static void add_bind(struct Machine *m, const char *spec) {
     }
 }
 
+/* --bind specs in order, registered once the rootfs is known: under
+ * --kernel-paths they become real mounts in the emulator's own namespace. */
+static const char *bind_specs[BIND_MAX];
+static int n_bind_specs;
+
+static void queue_bind(const char *spec) {
+    if (n_bind_specs == BIND_MAX) {
+        fprintf(stderr, "arm64chroot: too many --bind mounts (max %d)\n", BIND_MAX);
+        exit(2);
+    }
+    bind_specs[n_bind_specs++] = spec;
+}
+
+static int write_file(const char *path, const char *text) {
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return -errno;
+    ssize_t n = write(fd, text, strlen(text));
+    int e = n < 0 ? errno : 0;
+    close(fd);
+    return n < 0 ? -e : 0;
+}
+
+/* Create the mount point for a bind of src at dst: a directory for a
+ * directory, an empty file for anything else, parents as needed. */
+static int make_mount_point(const char *dst, int dir) {
+    char p[PATH_MAX];
+    if (strlen(dst) + 1 > sizeof p) return -ENAMETOOLONG;
+    strcpy(p, dst);
+    for (char *s = p + 1; *s; s++) {
+        if (*s != '/') continue;
+        *s = 0;
+        if (mkdir(p, 0755) < 0 && errno != EEXIST) return -errno;
+        *s = '/';
+    }
+    if (dir) return mkdir(p, 0755) < 0 && errno != EEXIST ? -errno : 0;
+    int fd = open(p, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (fd < 0) return -errno;
+    close(fd);
+    return 0;
+}
+
+static int bind_into(const char *src, const char *root, const char *dst, int ro) {
+    char target[PATH_MAX];
+    struct stat st;
+    if (snprintf(target, sizeof target, "%s%s", root, dst) >= (int)sizeof target)
+        return -ENAMETOOLONG;
+    if (stat(src, &st) < 0) return -errno;
+    int dir = S_ISDIR(st.st_mode);
+    if (stat(target, &st) < 0) {
+        int r = make_mount_point(target, dir);
+        if (r < 0) return r;
+    }
+    if (mount(src, target, NULL, MS_BIND | MS_REC, NULL) < 0) return -errno;
+    if (ro && mount(NULL, target, NULL, MS_REMOUNT | MS_BIND | MS_RDONLY, NULL) < 0)
+        return -errno;
+    return 0;
+}
+
+/* --kernel-paths with a rootfs other than "/": make the rootfs "/" of a user
+ * and mount namespace of the emulator's own, with each --bind a real bind
+ * mount and the host's /proc and /dev under it, so the kernel resolves guest
+ * paths. Exits with a message naming the host setting when the host refuses
+ * an unprivileged user namespace. */
+static void kpath_enter_ns(struct Machine *m) {
+    char hcwd[PATH_MAX], uidmap[64], gidmap[64];
+    if (!getcwd(hcwd, sizeof hcwd)) hcwd[0] = 0;
+    snprintf(uidmap, sizeof uidmap, "%u %u 1\n", (unsigned)getuid(), (unsigned)getuid());
+    snprintf(gidmap, sizeof gidmap, "%u %u 1\n", (unsigned)getgid(), (unsigned)getgid());
+    const char *step = "unshare";
+    int r = unshare(CLONE_NEWUSER | CLONE_NEWNS) < 0 ? -errno : 0;
+    if (!r) { step = "setgroups"; r = write_file("/proc/self/setgroups", "deny\n"); }
+    if (!r) { step = "uid_map"; r = write_file("/proc/self/uid_map", uidmap); }
+    if (!r) { step = "gid_map"; r = write_file("/proc/self/gid_map", gidmap); }
+    if (r) {
+        fprintf(stderr, "arm64chroot: --kernel-paths: no unprivileged user namespace "
+                        "(%s: %s); the host must allow one (Ubuntu: "
+                        "kernel.apparmor_restrict_unprivileged_userns=0; a container: "
+                        "seccomp and AppArmor unconfined)\n", step, strerror(-r));
+        exit(126);
+    }
+    const char *root = m->rootfs;
+    step = "mount";
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) < 0 ||
+        mount(root, root, NULL, MS_BIND | MS_REC, NULL) < 0) r = -errno;
+    if (!r && (r = bind_into("/proc", root, "/proc", 0)) == 0)
+        r = bind_into("/dev", root, "/dev", 0);
+    for (int k = 0; !r && k < n_bind_specs; k++) {
+        char buf[2 * PATH_MAX], host[PATH_MAX];
+        if (strlen(bind_specs[k]) + 1 > sizeof buf) { r = -ENAMETOOLONG; break; }
+        strcpy(buf, bind_specs[k]);
+        char *colon = strchr(buf, ':');
+        if (!colon || colon == buf) { r = -EINVAL; break; }
+        *colon = 0;
+        char *dst = colon + 1;
+        int ro = 0;
+        size_t dl = strlen(dst);
+        if (dl >= 3 && !strcmp(dst + dl - 3, ":ro")) { ro = 1; dst[dl - 3] = 0; }
+        else if (dl >= 3 && !strcmp(dst + dl - 3, ":rw")) dst[dl - 3] = 0;
+        if (dst[0] != '/' || !realpath(buf, host)) { r = -EINVAL; break; }
+        step = bind_specs[k];
+        r = bind_into(host, root, dst, ro);
+    }
+    if (!r) {
+        step = "pivot_root";
+        if (chdir(root) < 0 || syscall(SYS_pivot_root, ".", ".") < 0 ||
+            umount2(".", MNT_DETACH) < 0 || chdir("/") < 0) r = -errno;
+    }
+    if (r) {
+        fprintf(stderr, "arm64chroot: --kernel-paths: %s: %s\n", step, strerror(-r));
+        exit(126);
+    }
+    size_t rl = strlen(root);
+    if (!strncmp(hcwd, root, rl) && (hcwd[rl] == '/' || hcwd[rl] == 0))
+        if (chdir(hcwd[rl] ? hcwd + rl : "/") < 0) { /* stays at "/" */ }
+    m->rootfs[0] = 0;
+}
+
 /* ---- fork safety: the emulator's lock hierarchy, written down once --------
  *
  * fork(2) duplicates the calling thread alone, so a mutex a *sibling* held at
@@ -801,7 +923,7 @@ int main(int argc, char **argv)
             else if (!strcmp(n, "share-abstract-sockets")) { if (val) opt_no_value(arg); m->share_abstract = 1; }
             else if (!strcmp(n, "keep-fds"))     { if (val) opt_no_value(arg); m->keep_fds = 1; }
             else if (!strcmp(n, "host-keyring")) { if (val) opt_no_value(arg); m->host_keyring = 1; }
-            else if (!strcmp(n, "bind"))   add_bind(m, long_value("--bind", val, argv, argc, &i));
+            else if (!strcmp(n, "bind"))   queue_bind(long_value("--bind", val, argv, argc, &i));
             else if (!strcmp(n, "env"))    push_env(&extra_env, &n_extra, long_value("--env", val, argv, argc, &i));
             else if (!strcmp(n, "argv0"))  argv0 = long_value("--argv0", val, argv, argc, &i);
             else if (!strcmp(n, "work-dir")) work_dir = long_value("--work-dir", val, argv, argc, &i);
@@ -814,7 +936,7 @@ int main(int argc, char **argv)
                 else if (c == 'v') version();
                 else if (c == 'd') { g_trace = 1; g_debug_hooks = 1; }
                 else if (c == 'j') g_jit = 1;
-                else if (c == 'b') { add_bind(m, short_value("--bind", p, argv, argc, &i)); break; }
+                else if (c == 'b') { queue_bind(short_value("--bind", p, argv, argc, &i)); break; }
                 else if (c == 'E') { push_env(&extra_env, &n_extra, short_value("--env", p, argv, argc, &i)); break; }
                 else if (c == '0') { argv0 = short_value("--argv0", p, argv, argc, &i); break; }
                 else if (c == 'w') { work_dir = short_value("--work-dir", p, argv, argc, &i); break; }
@@ -864,11 +986,8 @@ int main(int argc, char **argv)
         return 126;
     }
     if (!strcmp(m->rootfs, "/")) m->rootfs[0] = 0;   /* rootfs "/": no prefix */
-    if (m->kernel_paths && m->rootfs[0]) {
-        fprintf(stderr, "arm64chroot: --kernel-paths needs the rootfs to be \"/\": "
-                        "run it as the root of a mount namespace (bwrap --bind ROOTFS /)\n");
-        return 2;
-    }
+    if (m->kernel_paths && m->rootfs[0]) kpath_enter_ns(m);
+    else for (int k = 0; k < n_bind_specs; k++) add_bind(m, bind_specs[k]);
 
     /* Per-rootfs tag spliced into guest abstract AF_UNIX socket names to isolate
      * them from the host and from other rootfs instances (sys_net.c). Same
