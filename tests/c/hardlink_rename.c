@@ -1,22 +1,15 @@
 /* SAME-HOST-ONLY: builds fixtures in the host's scratch directory ($TMPDIR,
- * or /tmp) and leans on that filesystem's behavior; a replay host (Android:
- * f2fs, old kernel) legitimately answers differently. Which directory is not
+ * or /tmp) and leans on that filesystem's behavior; a replay host
+ * (another filesystem or kernel) legitimately answers differently. Which directory is not
  * the reason -- the caller hands both worlds the same one -- the filesystem
  * under it is.
  * NEEDS-HOST-LINK */
-/* -link2symlink: renaming an emulated hardlink out of its directory.
+/* Renaming a hardlink group's names across and within directories, with
+ * renameat2 and (argv[1] "exchange") RENAME_EXCHANGE.
  *
- * The scheme points every "hardlink" name at a hidden backing file through a
- * symlink whose target is a bare same-directory basename, so moving a name to
- * another directory used to leave it dangling AND strand its reference — the
- * backing kept a link count nothing could release, so it was never reclaimed.
- *
- * This test is meaningful only under an emulator built with
- * -DA64_LINK2SYMLINK -DA64_L2S_FORCE and run with --link2symlink, which is
- * how run_tests.sh drives it (the android-sim variant). Under any other
- * emulator, and under qemu, link(2) is a real hardlink and every check below
- * still holds — st_nlink is the one thing that legitimately differs, so it is
- * reported only where the two agree.
+ * Every name must keep reaching its data after the move and every directory
+ * must stay reclaimable. st_nlink is reported only where the emulator and the
+ * oracle must agree.
  *
  * Every check prints PASS/FAIL with a name, so the failing case is named
  * rather than inferred from a digest.
@@ -103,7 +96,7 @@ int main(int argc, char **argv) {
     /* "exchange" selects the RENAME_EXCHANGE cases; see exchange_cases. */
     if (argc > 1 && !strcmp(argv[1], "exchange")) return exchange_cases();
     char base[64];
-    scratch_template(base, sizeof base, "l2s");
+    scratch_template(base, sizeof base, "hlr");
     if (!mkdtemp(base)) { perror("mkdtemp"); return 1; }
     char a[80], b[80], p[128], q[128], r[128];
     snprintf(a, sizeof a, "%s/a", base);
@@ -177,7 +170,7 @@ int main(int argc, char **argv) {
     ck("plain dirs reclaimable", dir_reclaimable(a) && dir_reclaimable(b));
 
     rmdir(base);
-    printf("l2s_rename: %d failed\n", fails);
+    printf("hardlink_rename: %d failed\n", fails);
     return fails != 0;
 }
 
@@ -195,7 +188,7 @@ int main(int argc, char **argv) {
  * directory, which it hands them as TMPDIR. */
 static int exchange_cases(void) {
     char base[64];
-    scratch_template(base, sizeof base, "l2sx");
+    scratch_template(base, sizeof base, "hlx");
     if (!mkdtemp(base)) { perror("mkdtemp"); return 1; }
     char a[80], b[80], p[128], q[128], q2[128], r[128];
     snprintf(a, sizeof a, "%s/a", base);
@@ -235,6 +228,6 @@ static int exchange_cases(void) {
     ck("same-dir exchange reclaimable", dir_reclaimable(a));
 
     rmdir(base);
-    printf("l2s_exchange: %d failed\n", fails);
+    printf("hardlink_exchange: %d failed\n", fails);
     return fails != 0;
 }

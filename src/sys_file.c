@@ -1383,9 +1383,7 @@ SYSDEF(pwrite64) {
  * offset rides in pos_l (a3) and pos_from_hilo() drops pos_h (a4), matching
  * pwrite64 above; the RWF_* flag bits are arch-generic, so a5 passes straight
  * through. offset == -1 means "use the current file position" (as with
- * readv/writev), which the host wrapper honors. Bionic (Termux) is LP64 and
- * historically didn't declare the wrapper, so issue the raw syscall there with
- * the offset in a single register and pos_h = 0. */
+ * readv/writev), which the host wrapper honors. */
 SYSDEF(preadv2) {
     { s64 pr; if (procfs_pre_read(c, (int)a0, (s64)a3, &pr)) return (u64)pr; }   /* -1 = current pos, as here */
     struct iovec iov[XFER_IOV];

@@ -155,9 +155,7 @@ int emu_loop(CPU *c) {
          * the pending exception below is delivered. Cheap: once per run-loop
          * round trip, not per instruction, and savemask 0 keeps it a pure
          * register save (the handler unblocks SIGBUS itself before unwinding).
-         * On arm32 Bionic bus_setjmp is our own save, not libc sigsetjmp,
-         * which parks a mangled value in the live sp -- fatal under this
-         * loop's async-signal traffic (mmu.h has the story). Deliberately
+         * Deliberately
          * does NOT cover syscall dispatch further down: a handler may hold
          * locks that an unwind out to here would strand -- the syscall layer
          * brackets its own guest-memory touches instead (BUS_ARM_COPY). */

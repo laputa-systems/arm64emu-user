@@ -1,32 +1,23 @@
 /* SAME-HOST-ONLY: builds fixtures in the host's scratch directory ($TMPDIR,
- * or /tmp) and leans on that filesystem's behavior (xattrs, inotify); a replay
- * host (Android: f2fs, old kernel) legitimately answers differently. Which
- * directory is not the reason -- the caller hands both worlds the same one --
- * the filesystem under it is.
+ * or /tmp) and leans on that filesystem's behavior (xattrs, inotify); a
+ * replay host (another filesystem or kernel) legitimately answers
+ * differently. Which directory is not the reason -- the caller hands both
+ * worlds the same one -- the filesystem under it is.
  * NEEDS-HOST-LINK */
-/* -link2symlink: every OTHER call that is told not to follow the last name.
+/* Calls told not to follow the last name, on a hardlink group.
  *
- * The scheme makes each name of a hardlink group a symlink to a hidden
- * backing file. The resolver hides that from anything that follows the final
- * component -- so ordinary open, stat, chmod and truncate reach the data --
- * but a caller that explicitly says "do not follow this" was left holding the
- * stand-in symlink, and every one of these calls then worked on the wrong
- * inode while returning success:
+ * On a real hardlink "do not follow" is a no-op, because there is nothing to
+ * follow; each of these must reach the file and succeed:
  *
- *   open O_NOFOLLOW    ELOOP, where a real hardlink opens the file
- *   utimensat NOFOLLOW stamped the symlink; the file's mtime never moved
- *   fchownat NOFOLLOW  chowned the symlink, so the file kept its set-user-ID
- *   l*xattr            user.* on a symlink is EPERM, so nothing was stored
- *   inotify DONT_FOLLOW watched the symlink, which never changes
- *   execveat NOFOLLOW  ELOOP, where a real hardlink runs
+ *   open O_NOFOLLOW     opens the file
+ *   utimensat NOFOLLOW  stamps the file's mtime
+ *   fchownat NOFOLLOW   chowns the file (and clears its set-user-ID)
+ *   l*xattr             stores user.* on the file
+ *   inotify DONT_FOLLOW watches the file
+ *   execveat NOFOLLOW   runs the file
  *
- * Each check below is written so the two worlds must print the same thing: the
- * oracle has real hardlinks, where "do not follow" is a no-op because there is
- * nothing there to follow, and that is the answer the emulated group owes.
- *
- * Meaningful under an emulator built with -DA64_LINK2SYMLINK -DA64_L2S_FORCE
- * and run with --link2symlink (the android-sim variant), which is how
- * run_tests.sh drives it.
+ * Each check is written so the emulator and the oracle must print the same
+ * thing.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -84,7 +75,7 @@ static char *slurp(const char *p) {
 }
 
 int main(void) {
-    scratch_template(dir, sizeof dir, "l2snf");
+    scratch_template(dir, sizeof dir, "hlnf");
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
     snprintf(f, sizeof f, "%s/f", dir);
     snprintf(h, sizeof h, "%s/h", dir);
@@ -199,6 +190,6 @@ int main(void) {
     unlink(plain);
     /* rmdir only succeeds once the hidden backing is gone too. */
     ck("directory reclaimable", rmdir(dir) == 0);
-    printf("l2s_nofollow: %d failed\n", fails);
+    printf("hardlink_nofollow: %d failed\n", fails);
     return fails != 0;
 }

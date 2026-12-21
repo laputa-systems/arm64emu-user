@@ -286,6 +286,41 @@ done
 NEEDS_ORACLE=
 rm -f /tmp/t.bin
 
+# ---- renameat2 RENAME_EXCHANGE over hardlink groups ----
+# The C loop above runs hardlink_rename only in its default mode. The "exchange"
+# mode runs here, with rootfs "/", because renameat2 flags are
+# filesystem-dependent: the C loop puts qemu on the host /tmp (tmpfs, which
+# supports RENAME_EXCHANGE) and the emulator on the rootfs /tmp, which on a
+# stacked filesystem like ecryptfs answers EINVAL. Both sides here are handed
+# the same scratch directory ($A64_SCRATCH), so the comparison is about the
+# emulator, not the filesystem. It asks the host filesystem, so a recorded
+# oracle's answers (from another host) cannot be compared with it.
+xchg_skip=
+if [ "$ORACLE_KIND" = recorded ]; then
+    xchg_skip="same-host-only; the recorded oracle ran elsewhere"
+elif [ ! -w "$A64_SCRATCH" ]; then
+    xchg_skip="no writable scratch directory on this host"
+elif [ "$A64_HOST_HARDLINK" = 0 ]; then
+    xchg_skip="the host refuses link(2)"
+fi
+if [ -x tests/c/hardlink_rename_static.bin ]; then
+    label="c/hardlink_rename exchange"
+    if [ -n "$xchg_skip" ]; then
+        skip=$((skip+1)); echo "SKIP $label ($xchg_skip)"
+    elif ! rec_have tests/c/hardlink_rename_static.bin exchange; then
+        skip=$((skip+1)); echo "SKIP $label (not in the test pack)"
+    else
+        out_q=$(TMPDIR="$A64_SCRATCH" oracle_run tests/c/hardlink_rename_static.bin exchange 2>/dev/null); rc_q=$?
+        out_e=$(timeout -k 5 60 "$EMU" -E TMPDIR="$A64_SCRATCH" / tests/c/hardlink_rename_static.bin exchange 2>/dev/null); rc_e=$?
+        if [ "$out_q" = "$out_e" ] && [ "$rc_q" = "$rc_e" ]; then
+            pass=$((pass+1)); echo "PASS $label"
+        else
+            fail=$((fail+1)); echo "FAIL $label (qemu rc=$rc_q, ours rc=$rc_e)"
+            diff <(echo "$out_q") <(echo "$out_e") | head -8 | sed 's/^/     /'
+        fi
+    fi
+fi
+
 # ---- System V shm: file-backed fallback tier ----
 # The shm tests already ran memfd-backed vs the qemu oracle in the C loop above.
 # Re-run them with A64_SHM_FORCE_FILE=1 so the broker backs each segment with a

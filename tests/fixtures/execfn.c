@@ -12,9 +12,8 @@
  * coreutils (Ubuntu 26.04's) takes its utility from argv[0] only when
  * basename(AT_EXECFN) equals basename(argv[0]), and otherwise from AT_EXECFN:
  * run as /usr/bin/ls, which leads to /usr/lib/cargo/bin/coreutils/ls, it was
- * told the name of a file in the l2s directory and answered "Security
- * violation: Requested utility `.l2s.coreutils.dpkg-new0001` does not match
- * executable name". /proc/self/exe is the RESOLVED file, as it always was.
+ * told the name of the file the symlink chain ended at, and answered
+ * "Security violation: Requested utility ... does not match executable name". /proc/self/exe is the RESOLVED file, as it always was.
  *
  * What is asked, from a child of this program (a marker in its environment
  * stops it re-running the harness, and an alarm ends a runaway): a symlink,
