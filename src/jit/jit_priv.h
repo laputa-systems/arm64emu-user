@@ -101,6 +101,10 @@ typedef struct JitEnv {
                                  * byte-shift masks; no RIP-relative pools) */
     u32 slowmem;                /* A64_JIT_SLOWMEM: every mem op takes the
                                  * helper path (fast-path codegen bisection) */
+    u32 probedup;               /* A64_JIT_PROBE_DUP=1|2|3: probe_measure modes */
+    u64 memops;                 /* A64_JIT_COUNTMEM: D-TLB probes executed */
+    u64 icount_seen;
+    u32 countmem;
     /* Sticky union of the FP modes (FPMODE_*) this thread's guest has asked
      * for; what it costs the inline FP surface is ir.h's vop_fpcr_blocked.
      * Sticky rather than tracking the live bits because clearing them back

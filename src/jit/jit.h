@@ -76,6 +76,7 @@ void jit_fork_child(void);
 
 /* Guest thread exit: unregister and release this thread's JIT resources. */
 void jit_thread_exit(void);
+void jit_memops_flush(void);
 
 /* Is `pc` a host address inside this thread's translated-code cache? The
  * bus-error recovery (mem.c) declines to unwind such a fault: guest registers

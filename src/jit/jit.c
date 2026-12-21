@@ -478,6 +478,10 @@ static int jit_env_init(JitEnv *env, CPU *c) {
     env->helper_stv = (void *)jit_stv;
     env->dtlb = jit_dtlb_base();
     env->slowmem = getenv("A64_JIT_SLOWMEM") != NULL;
+    const char *pd = getenv("A64_JIT_PROBE_DUP");
+    env->probedup = pd ? (u32)atoi(pd) : 0;
+    env->countmem = getenv("A64_JIT_COUNTMEM") != NULL;
+    env->icount_seen = c->icount;
     EMU_LOCK(&g_jstat_mu, EMU_LK_JSTAT);
     if (__atomic_load_n(&g_jit_stats, __ATOMIC_RELAXED) < 0) {
         const char *s = getenv("A64_JIT_STATS");
@@ -827,6 +831,7 @@ void jit_invalidate_range(u64 addr, u64 len) {
 void jit_execve_flush(void) {
     if (!jit_on()) return;
     JitEnv *env = &g_jit_env;
+    jit_memops_flush();
     if (env->active) jit_flush_all(env);
     __atomic_add_fetch(&g_jit_inval_gen, 1, __ATOMIC_RELEASE);
     env->inval_gen_seen = __atomic_load_n(&g_jit_inval_gen, __ATOMIC_ACQUIRE);
@@ -854,7 +859,22 @@ void jit_fork_child(void) {
     }
 }
 
+void jit_memops_flush(void) {
+    JitEnv *env = &g_jit_env;
+    const char *path = getenv("A64_JIT_COUNTMEM");
+    if (!env->active || !env->countmem || !path || path[0] != '/') return;
+    char line[128];
+    int n = snprintf(line, sizeof line, "%d %d probes=%llu icount=%llu\n", (int)getpid(),
+                     (int)syscall(SYS_gettid), (unsigned long long)env->memops,
+                     (unsigned long long)(env->c->icount - env->icount_seen));
+    int fd = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+    if (fd >= 0) { if (write(fd, line, (size_t)n) < 0) {} close(fd); }
+    env->memops = 0;
+    env->icount_seen = env->c->icount;
+}
+
 void jit_thread_exit(void) {
+    jit_memops_flush();
     free(t_ir);
     t_ir = NULL;
     JitEnv *env = &g_jit_env;
