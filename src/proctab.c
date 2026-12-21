@@ -468,14 +468,9 @@ static int proctab_open_shared(const char *rootfs_key, size_t size) {
  * this runs in proctab_init, before any guest fork/thread, so the daemon fork is
  * single-threaded-safe and the table mapping is inherited by every guest. */
 
-/* memfd carrying the table. Bionic only declares the wrapper on newer API
- * levels; the raw syscall is on the Android 8 allow-list (cf. sys_procfs.c). */
+/* memfd carrying the table. */
 static int proctab_memfd(void) {
-#if defined(__BIONIC__) && defined(SYS_memfd_create)
-    return (int)syscall(SYS_memfd_create, "a64proctab", 1 /* MFD_CLOEXEC */);
-#else
     return memfd_create("a64proctab", MFD_CLOEXEC);
-#endif
 }
 
 /* Abstract rendezvous address for the unified IPC broker (proctab + System V

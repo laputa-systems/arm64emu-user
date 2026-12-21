@@ -3592,19 +3592,7 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
     sig_reset_for_exec(m);   /* handlers -> default, host catchers removed */
     sprof_phase("as_reset");
 
-    /* The path the image is SHOWN under -- /proc/self/exe, the mapping names --
-     * is where a kernel's walk ended, which for a hardlink is the hardlink's
-     * own name. A name of the emulated-hardlink scheme is a symlink to the
-     * host, so the walk above followed it to the hidden backing file; a second
-     * walk that stops at the member gives the name it was reached by. uutils'
-     * coreutils needs it: every applet is a hardlink of one binary, and it
-     * refuses to run unless the last component of /proc/self/exe is the
-     * utility it was asked to be. Display only: the image was opened above. */
-    char shown[PATH_MAX], shown_host[PATH_MAX];
-    if (!m->link2symlink ||
-        path_resolve(m, G_AT_FDCWD, pathbuf, PATH_STOP_AT_L2S, shown_host, shown) < 0)
-        snprintf(shown, sizeof shown, "%s", canon);
-    int r = load_elf(m, imgfd, ifd, shown, gpath, argv, envp);
+    int r = load_elf(m, imgfd, ifd, canon, gpath, argv, envp);
     exec_close_image(imgfd);
     if (ifd >= 0) exec_close_image(ifd);
     free_execvecs(argv, envp);
@@ -3627,7 +3615,7 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
         fprintf(stderr, "arm64chroot: execve reload of %s failed (%d)\n", pathbuf, r);
         guest_terminate_by_signal(c, SIGSEGV);
     }
-    sprof_image_ready(shown);
+    sprof_image_ready(canon);
     exec_close_cloexec(m);   /* CLOEXEC fds die here, as on a real execve */
     /* A new image generation, and the counter the run loop watches moves with
      * it: any thread still holding the old one is now out of date and leaves. */
@@ -3726,12 +3714,6 @@ SYSDEF(execveat) {
             struct stat st;
             int isl = fstatat(pin.dfd, pin.name, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
                       S_ISLNK(st.st_mode);
-            /* Unless it is one of the emulated-hardlink scheme's names, which
-             * is a symlink only to the host: the guest named a regular file
-             * and a host with real hardlinks would have executed it. The exec
-             * itself goes on naming `canon`, whose resolution follows the link
-             * to the same backing. */
-            if (isl && l2s_deref_pin(c->m, &pin)) isl = 0;
             path_unpin(&pin);
             if (isl) return (u64)(s64)-ELOOP;   /* kernel: refuse a final symlink */
         }

@@ -117,15 +117,9 @@ void tlb_flush_all(void);
  * save/restore that keeps a real stack pointer in sp at every instruction;
  * everywhere else they are libc sigsetjmp/siglongjmp with savemask 0. */
 struct CPU;
-#if defined(__arm__) && defined(__BIONIC__)
-typedef struct { u64 raw[14]; } BusJmpBuf;  /* r4-r11, sp, lr, fpscr, d8-d15 */
-int bus_setjmp(BusJmpBuf *jb);
-void bus_longjmp(BusJmpBuf *jb, int val) __attribute__((noreturn));
-#else
 typedef sigjmp_buf BusJmpBuf;
 #define bus_setjmp(jb)       sigsetjmp(*(jb), 0)
 #define bus_longjmp(jb, val) siglongjmp(*(jb), val)
-#endif
 extern __thread BusJmpBuf g_bus_jb;        /* engine bracket (loop.c) */
 extern __thread BusJmpBuf g_bus_copy_jb;   /* syscall-copy bracket (below) */
 extern __thread int g_bus_armed;

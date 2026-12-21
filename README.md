@@ -9,10 +9,6 @@ Android OS. Being loaded through JNI there is no need even for a single
 `execve()` call, so it falls through SELinux barrier. It can even ignore
 `noexec` mount option and absence of executable bit in file access mode.
 
-Specifically for Android there also link2symlink option for emulating
-hard links where they are restricted by SELinux, approach similar to used by
-[proot](https://github.com/termux/proot).
-
 Emulator has 2 modes:
 
 * Interpreter: very slow, doesn't use translation to host machine code and
@@ -67,10 +63,6 @@ arm64chroot [options] <rootfs> <program> [args...]
                           or ioctl, including calls a libc probes for and falls
                           back from (default: report each once on stderr and
                           answer with an error); same as A64_STRICT=1
-  -l, --link2symlink      Emulate hardlinks with tracked symlinks where the host
-                          forbids link() (Android/SELinux -> EXDEV); also reads
-                          and keeps the hardlink groups a rootfs installed
-                          through proot (proot-distro) holds
       --shared-proc       Key the shared guest-PID registry by rootfs so `ps`/`top`
                           see guest processes across emulator invocations
       --no-dev            Disable the built-in /dev device-node passthrough; /dev
@@ -340,8 +332,7 @@ pkg install clang make
 make CC=clang
 ```
 
-The emulator is engineered to survive Android's app seccomp configuration
-and includes `--link2symlink` to workaround hardlink restriction.
+The emulator is engineered to survive Android's app seccomp configuration.
 
 ## Design
 
