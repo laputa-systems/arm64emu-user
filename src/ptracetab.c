@@ -805,6 +805,17 @@ static int pt_service_loop_run(CPU *c, PtLink *e, u32 seen, u8 *si) {
  * and comes back as the tracer left it -- rewritten by PTRACE_SETSIGINFO, and
  * by ptrace_signal's own rule when the tracer resumed us with a signal other
  * than the one it names: SI_USER, from the tracer. */
+/* Who waits for this thread's next stop to be published: the thread a
+ * followed clone made (ptrace_report_thread_clone). */
+static __thread volatile u32 *pt_on_publish;
+static void pt_published(void) {
+    volatile u32 *w = pt_on_publish;
+    if (!w) return;
+    pt_on_publish = NULL;
+    __atomic_store_n(w, 1, __ATOMIC_RELEASE);
+    fx_wake(w);
+}
+
 static int pt_stop(CPU *c, int stop_sig, int event, int syscall_stop, u8 *si) {
     PtLink *e = g_self_link;
     if (!e) return stop_sig;
@@ -848,6 +859,7 @@ static int pt_stop(CPU *c, int stop_sig, int event, int syscall_stop, u8 *si) {
         pt_notify_stop(tracer, CLD_STOPPED, code);
     } else
         pt_notify_stop(tracer, CLD_TRAPPED, stop_sig);
+    pt_published();
     int ns = pt_service_loop(c, e, seen, si);
     if (ns == PT_RETRAP) return ns;
     /* What the stop did not answer -- an INTERRUPT or a trap_notify that
@@ -1294,6 +1306,12 @@ void ptrace_report_event(CPU *c, int event, u64 msg) {
     if (!g_ptrace_active || !g_self_link) return;
     g_self_link->eventmsg = msg;
     pt_event_stop(c, event);
+}
+
+void ptrace_report_thread_clone(CPU *c, u64 tid, volatile u32 *published) {
+    pt_on_publish = published;
+    ptrace_report_event(c, G_PTRACE_EVENT_CLONE, tid);
+    pt_published();
 }
 
 /* ---- followed fork: the child's link, made by the parent ----
