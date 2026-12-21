@@ -1,0 +1,86 @@
+name: corpus
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      xsh_stride:
+        description: Run every Nth XSH test
+        default: "10"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: corpus-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CORPUS: /home/runner/work/_temp/corpus
+  XSH_STRIDE: ${{ inputs.xsh_stride || '10' }}
+
+jobs:
+  native-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned corpus
+        run: sh bench/corpus/fetch.sh "$CORPUS"
+      - name: Build crabc-rs tests (Alpine aarch64, static musl)
+        run: |
+          docker run --rm -v "$CORPUS:$CORPUS" -v "$PWD/bench/corpus:/scripts:ro" \
+            alpine:3.22 sh /scripts/crabc-build.sh "$CORPUS"
+          sudo chown -R "$(id -u):$(id -g)" "$CORPUS"
+      - name: XSH (native)
+        run: sh bench/corpus/xsh.sh native "$CORPUS" out/native "$XSH_STRIDE"
+      - name: crabc-rs (native)
+        if: always()
+        run: sh bench/corpus/crabc.sh native "$CORPUS" out/native
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crabc-bin
+          path: /home/runner/work/_temp/corpus/crabc-bin
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-results
+          path: out/native
+
+  chroot-x86_64:
+    needs: native-arm64
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make -j"$(nproc)"
+      - name: Fetch pinned corpus and rootfs
+        run: |
+          sh bench/corpus/fetch.sh "$CORPUS"
+          sh bench/corpus/rootfs.sh "$RUNNER_TEMP/rootfs"
+      - uses: actions/download-artifact@v4
+        with:
+          name: crabc-bin
+          path: /home/runner/work/_temp/corpus/crabc-bin
+      - run: chmod +x "$CORPUS"/crabc-bin/*
+      - name: XSH (arm64chroot --strict)
+        run: sh bench/corpus/xsh.sh chroot "$CORPUS" out/chroot "$XSH_STRIDE" "$RUNNER_TEMP/rootfs" "$PWD/arm64chroot"
+      - name: crabc-rs (arm64chroot --strict)
+        if: always()
+        run: sh bench/corpus/crabc.sh chroot "$CORPUS" out/chroot "$RUNNER_TEMP/rootfs" "$PWD/arm64chroot"
+      - uses: actions/download-artifact@v4
+        if: always()
+        with:
+          name: native-results
+          path: out/native
+      - name: Compare
+        if: always()
+        run: sh bench/corpus/compare.sh out/native out/chroot >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chroot-results
+          path: out/chroot
