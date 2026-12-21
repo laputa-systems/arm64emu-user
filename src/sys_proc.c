@@ -4895,6 +4895,61 @@ SYSDEF(setpriority) {
     return done ? 0 : (u64)err;
 }
 
+/* ioprio_get/ioprio_set: the same which/who addressing as the nice(2) family
+ * (IOPRIO_WHO_* is PRIO_* + 1), answered over the guest's own processes the
+ * same way. The host checks the priority itself, so a group set stops at the
+ * first error, as the kernel's walk does. A group's priority is the best its
+ * members have: the lowest value, a member with none (class 0) counting as
+ * best-effort level 4 (ioprio_best). */
+#define G_IOPRIO_CLASS_SHIFT 13
+#define G_IOPRIO_DEFAULT ((2 << G_IOPRIO_CLASS_SHIFT) | 4)
+
+SYSDEF(ioprio_get) {
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    int which = (int)a0 - 1;
+    s32 one;
+    int g = prio_target(c, which, (u32)a1, &one);
+    if (g < 0) return (u64)(s64)g;
+    if (!g) {
+        long r = syscall(SYS_ioprio_get, 1, (int)one);
+        return r < 0 ? host_err() : (u64)r;
+    }
+    long best = -ESRCH;
+    s32 self = (s32)getpid();
+    for (int i = -1, n = proctab_slots(); i < n; i++) {
+        s32 t = i < 0 ? self : proctab_pid_at(i);
+        if (t <= 0 || (i >= 0 && t == self)) continue;
+        if (!prio_in_group(which, (u32)a1, t)) continue;
+        long r = syscall(SYS_ioprio_get, 1, (int)t);
+        if (r < 0) continue;
+        if (best == -ESRCH) { best = r; continue; }
+        long a = (best >> G_IOPRIO_CLASS_SHIFT) ? best : G_IOPRIO_DEFAULT;
+        long b = (r >> G_IOPRIO_CLASS_SHIFT) ? r : G_IOPRIO_DEFAULT;
+        best = a < b ? a : b;
+    }
+    return (u64)(s64)best;
+}
+
+SYSDEF(ioprio_set) {
+    (void)a3; (void)a4; (void)a5;
+    int which = (int)a0 - 1, prio = (int)a2;
+    s32 one;
+    int g = prio_target(c, which, (u32)a1, &one);
+    if (g < 0) return (u64)(s64)g;
+    if (!g)
+        return syscall(SYS_ioprio_set, 1, (int)one, prio) < 0 ? host_err() : 0;
+    int done = 0;
+    s32 self = (s32)getpid();
+    for (int i = -1, n = proctab_slots(); i < n; i++) {
+        s32 t = i < 0 ? self : proctab_pid_at(i);
+        if (t <= 0 || (i >= 0 && t == self)) continue;
+        if (!prio_in_group(which, (u32)a1, t)) continue;
+        if (syscall(SYS_ioprio_set, 1, (int)t, prio) == 0) { done = 1; continue; }
+        if (errno != ESRCH) return host_err();
+    }
+    return done ? 0 : (u64)(s64)-ESRCH;
+}
+
 SYSDEF(sched_yield) { (void)c;(void)a0;(void)a1;(void)a2;(void)a3;(void)a4;(void)a5; sched_yield(); return 0; }
 
 /* The scheduler family names its target task by tid, and 0 means "me". Guest

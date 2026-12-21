@@ -260,6 +260,8 @@ static const struct { u16 nr; u8 t[6]; u8 rt; } argdefs[] = {
     { G_NR_setfsgid,  { AT_INT }, 0 },
     { G_NR_getpriority, { AT_INT, AT_INT }, 0 },
     { G_NR_setpriority, { AT_INT, AT_INT, AT_INT }, 0 },
+    { G_NR_ioprio_get, { AT_INT, AT_INT }, 0 },
+    { G_NR_ioprio_set, { AT_INT, AT_INT, AT_HEX }, 0 },
     { G_NR_sched_getparam, { AT_INT, AT_PTR }, 0 },
     { G_NR_sched_setparam, { AT_INT, AT_PTR }, 0 },
     { G_NR_sched_setscheduler, { AT_INT, AT_INT, AT_PTR }, 0 },

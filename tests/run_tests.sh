@@ -3020,6 +3020,7 @@ check_fixture execorder $'nonelf_big=e2big\nnonelf_small=enoexec\nscript_big=e2b
 # guest's limit entirely (it answers 0/0/1/0/0 here). The bands were measured
 # against a real kernel with this same program built for the host.
 check_fixture stackrlimit $'tiny=1\nsmall=1\ndefault=1\nlarge=1\nscales=1\ndone'
+check_fixture ioprio $'set self be7: 0\nget self: 0x4007\nget self by pid: 0x4007\nset child idle: 0\nget child: 0x6000\nbad class: -22\nbad which get: -22\nbad which set: -22\nno such pid get: -3\nno such pid set: -3\nset pgrp be5: 0\nchild after pgrp set: 0x4005\nself after pgrp set: 0x4005\nget pgrp, child idle: 0x4005\nget pgrp, child be1: 0x4001\nget pgrp none: -3\nset pgrp none: -3\nget other user: -3\nset other user: -3\nreaped child get: -3\ndone'
 # A stack grows down to meet a fault in the hole below it (mem.c,
 # as_stack_grow): the main stack from the kernel's initial size to whatever
 # RLIMIT_STACK is at the fault, and a MAP_GROWSDOWN mapping within the guard

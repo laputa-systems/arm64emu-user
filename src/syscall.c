@@ -62,7 +62,7 @@ SYSDEF(prctl); SYSDEF(getgroups); SYSDEF(setgroups); SYSDEF(umask);
 SYSDEF(setuid); SYSDEF(setgid); SYSDEF(setresuid); SYSDEF(setresgid);
 SYSDEF(getresuid); SYSDEF(getresgid); SYSDEF(setreuid); SYSDEF(setregid);
 SYSDEF(setfsuid); SYSDEF(setfsgid);
-SYSDEF(getpriority); SYSDEF(setpriority); SYSDEF(sched_yield);
+SYSDEF(getpriority); SYSDEF(setpriority); SYSDEF(ioprio_get); SYSDEF(ioprio_set); SYSDEF(sched_yield);
 SYSDEF(sched_getparam); SYSDEF(sched_setparam);
 SYSDEF(sched_setscheduler); SYSDEF(sched_getscheduler);
 SYSDEF(sched_getaffinity); SYSDEF(sched_setaffinity);
@@ -271,6 +271,8 @@ static const struct {
     { G_NR_setfsgid, sys_setfsgid, "setfsgid" },
     { G_NR_getpriority, sys_getpriority, "getpriority" },
     { G_NR_setpriority, sys_setpriority, "setpriority" },
+    { G_NR_ioprio_get, sys_ioprio_get, "ioprio_get" },
+    { G_NR_ioprio_set, sys_ioprio_set, "ioprio_set" },
     { G_NR_sched_yield, sys_sched_yield, "sched_yield" },
     { G_NR_sched_getparam, sys_sched_getparam, "sched_getparam" },
     { G_NR_sched_setparam, sys_sched_setparam, "sched_setparam" },
