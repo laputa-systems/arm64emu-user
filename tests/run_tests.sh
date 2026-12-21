@@ -826,6 +826,14 @@ if [ -x "$ALPINE/bin/busybox" ]; then
     if head -c5 /proc/version >/dev/null 2>&1; then
     check_devproc "no-proc bind /proc"  "Linux" --no-proc --bind /proc:/proc "$ALPINE" /bin/busybox sh -c 'head -c5 /proc/version'
     else skip=$((skip+1)); echo "SKIP devproc: no-proc bind /proc (host denies /proc/version)"; fi
+    # A64_PROFILE=<path>: one line per image, the exec'd-from image first.
+    pf=$(mktemp)
+    A64_PROFILE="$pf" "$EMU" "$ALPINE" /bin/busybox sh -c 'exec /bin/busybox true' >/dev/null 2>&1
+    got=$(sed -n 's/.* why=\([a-z]*\) image=\([^ ]*\) wall_ms=[0-9.]* .* load_ms=[0-9.]* jit_ms=[0-9.]* jit_blocks=[0-9]* syscall_ms=[0-9.]* syscalls=[0-9]* rest_ms=-*[0-9.]* .*phases=.*elf_load:[0-9.]*$/\1 \2/p' "$pf")
+    want=$'execve /bin/busybox\nexit /bin/busybox'
+    if [ "$got" = "$want" ]; then pass=$((pass+1)); echo "PASS profile: per-image lines"
+    else fail=$((fail+1)); echo "FAIL profile: per-image lines (got '$got')"; head -3 "$pf" | sed 's/^/     /'; fi
+    rm -f "$pf"
 fi
 
 # ---- -w/--work-dir initial working directory (self-checking; qemu-user has no

@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 int main(int argc, char **argv) {
@@ -26,6 +27,10 @@ int main(int argc, char **argv) {
         /* The measurement is of the child alone, so its own output must not
          * land in ours: the caller reads this program's stdout for a number. */
         if (!freopen("/dev/null", "w", stdout)) _exit(127);
+        /* A host with transparent huge pages on can back one touched byte
+         * of a large mapping with 2 MB, so the peak moves in 2 MB steps that
+         * have nothing to do with the emulator. Inherited across exec. */
+        prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0);
         execv(argv[1], &argv[1]);
         _exit(127);
     }

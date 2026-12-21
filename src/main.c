@@ -22,6 +22,7 @@
 #include <unistd.h>
 
 #include "machine.h"
+#include "startprof.h"
 #include "thread.h"
 #include "jit.h"
 #include "guest_abi.h"
@@ -295,6 +296,9 @@ static void help(void) {
     static const struct help_def env_diag[] = {
         {"A64_STRICT=1", "Same as --strict, for wrappers that cannot pass "
                         "options."},
+        {"A64_PROFILE", "Print one line per process image at exit or execve: "
+                        "load, JIT, syscall and remaining time, CPU time and "
+                        "load phases; =/path appends the lines to a file."},
         {"A64_JIT_STATS", "Rank instruction words still run via the exec_a64 "
                         "helper, =/path dumps the ranking to a file at exit."},
         {"A64_JIT_DUMP=PREFIX", "Write each translated block into a sparse "
@@ -660,6 +664,7 @@ static void emu_atfork_child(void) {
     netlink_locks_reinit();
     procfs_locks_reinit();
     jit_locks_reinit();
+    sprof_fork_child();
 }
 static void emu_atfork_init(void) {
     pthread_atfork(emu_atfork_prepare, emu_atfork_parent, emu_atfork_child);
@@ -764,6 +769,8 @@ int main(int argc, char **argv)
 
     u32 fake_uid = 0, fake_gid = 0;
 
+    sprof_init();
+
     /* Create the process-shared bind table before any --bind registration below
      * and before the first fork, so every guest process maps the same mounts. */
     bindtab_init();
@@ -825,6 +832,7 @@ int main(int argc, char **argv)
         const char *s = getenv("A64_STRICT");
         if (s && !strcmp(s, "1")) m->strict = 1;
     }
+    sprof_phase("options");
 
     /* -jit yields to per-instruction debug facilities and to hosts without a
      * code generator; the interpreter is always the correct fallback. */
@@ -1054,6 +1062,7 @@ int main(int argc, char **argv)
      * relative programs behave exactly as an in-guest execve would. */
     if (argv0) gargv[0] = (char *)argv0;
     ExecVec av = { gargv, 0 }, ev = { genv, 0 };
+    sprof_phase("host_setup");
     u64 r = do_execve(&m->cpu, prog, av, ev);
     if ((s64)r < 0) {
         fprintf(stderr, "arm64chroot: cannot execute %s: %s\n", prog,

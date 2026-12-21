@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 
 #include "sys.h"
+#include "startprof.h"
 #include "strace.h"
 #include "ptrace.h"
 
@@ -602,7 +603,7 @@ s64 syscall_wait_begin_ns(s64 ns) {
     return (u64)ns > g_tls.sc_waited_ns ? ns - (s64)g_tls.sc_waited_ns : 0;
 }
 
-void syscall_dispatch(CPU *c) {
+static void syscall_dispatch_impl(CPU *c) {
     static int initialized;
     if (!initialized) { table_init(); initialized = 1; }
 
@@ -761,4 +762,12 @@ void syscall_dispatch(CPU *c) {
      * sigreturn restores the result the guest then observes. */
     if (UNLIKELY(scskip == 2))
         sig_deliver_seccomp_trap(c, sctrap, (s32)nr);
+}
+
+void syscall_dispatch(CPU *c) {
+    if (!g_sprof) { syscall_dispatch_impl(c); return; }
+    u32 gen = sprof_gen();
+    u64 t = sprof_now();
+    syscall_dispatch_impl(c);
+    sprof_add_syscall(sprof_now() - t, gen);
 }

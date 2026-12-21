@@ -2819,7 +2819,7 @@ void proctab_register_at(int rsv, s32 pid, const char *cmd, u32 len,
         else if (cur == PT_RESERVED) { slot = g_own_slot; reserved = 1; }
     }
     if (slot < 0)
-        for (int i = 0; i < g_tab_n; i++)
+        for (int i = 0, n = slots_used(); i < n; i++)
             if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) { slot = i; break; }
     /* A searched-out slot is claimed as -pid, not pid: negative matches no scan
      * (they all want a positive pid, and the free-slot CAS wants 0), so the
@@ -2960,7 +2960,7 @@ void proctab_set_cwd(s32 pid, const char *cwd) {
     if (!g_tab || pid <= 0) return;
     u32 cwd_len = cwd ? (u32)strlen(cwd) : 0;
     if (cwd_len > PROCTAB_PATH) cwd_len = PROCTAB_PATH;
-    for (int i = 0; i < g_tab_n; i++) {
+    for (int i = 0, n = slots_used(); i < n; i++) {
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) != pid) continue;
         struct ProcEnt *e = &g_tab[i];
         __atomic_fetch_add(&e->seq, 1, __ATOMIC_RELAXED);   /* odd: write begins */
@@ -2985,7 +2985,7 @@ void proctab_set_cwd(s32 pid, const char *cwd) {
 void proctab_unregister(s32 pid) {
     if (!g_tab || pid <= 0) return;
     if (pid == (s32)getpid()) { g_own_slot = -1; g_mem_ent = NULL; }
-    for (int i = 0; i < g_tab_n; i++)
+    for (int i = 0, n = slots_used(); i < n; i++)
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) {
             __atomic_store_n(&g_tab[i].exited, 1, __ATOMIC_RELEASE);
             return;
@@ -3000,7 +3000,7 @@ void proctab_unregister(s32 pid) {
  * pids out cyclically. Memory alone: the capture handler reaps too. */
 void proctab_reaped(s32 pid) {
     if (!g_tab || pid <= 0) return;
-    for (int i = 0; i < g_tab_n; i++) {
+    for (int i = 0, n = slots_used(); i < n; i++) {
         s32 p = pid;
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) != pid) continue;
         u32 was = __atomic_load_n(&g_tab[i].ruid, __ATOMIC_ACQUIRE);
@@ -3069,7 +3069,7 @@ static char task_state(s32 pid) {
 
 int proctab_zombie(s32 pid) {
     if (!g_tab || pid <= 0) return 0;
-    for (int i = 0; i < g_tab_n; i++)
+    for (int i = 0, n = slots_used(); i < n; i++)
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) {
             if (!slot_current(&g_tab[i], pid)) return 0;
             if (__atomic_load_n(&g_tab[i].exited, __ATOMIC_ACQUIRE)) return 1;
@@ -3121,7 +3121,7 @@ static int slot_current(struct ProcEnt *e, s32 pid) {
  * the starttime's (slot_current). */
 int proctab_has(s32 pid) {
     if (!g_tab || pid <= 0) return 0;
-    for (int i = 0; i < g_tab_n; i++)
+    for (int i = 0, n = slots_used(); i < n; i++)
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid)
             return slot_current(&g_tab[i], pid);
     return 0;
@@ -3257,7 +3257,7 @@ int proctab_pgrp_visible(s32 pgid) {
 int proctab_get(s32 pid, struct ProcSnap *out) {
     if (!g_tab || pid <= 0) return 0;
     int slot = -1;
-    for (int i = 0; i < g_tab_n; i++)
+    for (int i = 0, n = slots_used(); i < n; i++)
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) { slot = i; break; }
     if (slot < 0) return 0;
     struct ProcEnt *e = &g_tab[slot];
@@ -3316,7 +3316,7 @@ int proctab_cmdline(s32 pid, char *out, u32 *len) {
 
 static struct ProcEnt *entry_of(s32 pid) {
     if (!g_tab || pid <= 0) return NULL;
-    for (int i = 0; i < g_tab_n; i++)
+    for (int i = 0, n = slots_used(); i < n; i++)
         if (__atomic_load_n(&g_tab[i].pid, __ATOMIC_ACQUIRE) == pid) return &g_tab[i];
     return NULL;
 }

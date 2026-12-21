@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "sys.h"
+#include "startprof.h"
 #include "sys_netlink.h"
 #include "jit.h"
 #include "ptrace.h"
@@ -88,6 +89,7 @@ static __attribute__((noreturn)) void process_exit(CPU *c) {
     proctab_unregister((s32)getpid());
     ptrace_wake_waiters();      /* wake a parent polling in wait4 */
     jit_stats_flush();
+    sprof_report("exit");
     _exit(code);                /* terminates the whole process (all threads) */
 }
 
@@ -3262,6 +3264,7 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
     char canon[PATH_MAX];
     char pathbuf[PATH_MAX];
 
+    sprof_exec_enter();
     snprintf(pathbuf, sizeof pathbuf, "%s", gpath);
 
     /* Taken once the image is open and not before (see the loop); NULL until
@@ -3509,12 +3512,14 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
      * process_exit and killed the fresh image while wait4 still reported a
      * clean exit 0 (armv7 device, mtexec case 1) -- and could likewise
      * overwrite a decrement that landed between the save and the restore. */
+    sprof_exec_boundary();
     as_destroy(&m->as);
     as_reinit_live(&m->as);
     memset(&g_tls.pend_exc, 0, sizeof g_tls.pend_exc);
     g_tls.clear_child_tid = 0;
     g_tls.tagged_addr_ctrl = 0;   /* flush_tagged_addr_state: execve clears it */
     sig_reset_for_exec(m);   /* handlers -> default, host catchers removed */
+    sprof_phase("as_reset");
 
     /* The path the image is SHOWN under -- /proc/self/exe, the mapping names --
      * is where a kernel's walk ended, which for a hardlink is the hardlink's
@@ -3551,6 +3556,7 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
         fprintf(stderr, "arm64chroot: execve reload of %s failed (%d)\n", pathbuf, r);
         guest_terminate_by_signal(c, SIGSEGV);
     }
+    sprof_image_ready(shown);
     exec_close_cloexec(m);   /* CLOEXEC fds die here, as on a real execve */
     /* A new image generation, and the counter the run loop watches moves with
      * it: any thread still holding the old one is now out of date and leaves. */

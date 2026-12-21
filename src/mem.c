@@ -468,7 +468,8 @@ void mem_locks_init(void) {
  * that word alone (other threads sample it lock-free at any instant). */
 static void as_fields_init(AddrSpace *as) {
     as->l1 = calloc(L1_SIZE, sizeof *as->l1);
-    if (!as->l1) { perror("arm64chroot: calloc"); exit(127); }
+    as->l1map = calloc(L1_SIZE / 64, sizeof *as->l1map);
+    if (!as->l1 || !as->l1map) { perror("arm64chroot: calloc"); exit(127); }
     as->regions = NULL;
     as->nregions = as->cap_regions = 0;
     as->retired = NULL;
@@ -575,12 +576,14 @@ static void pte_put_one(AddrSpace *as, u64 va, u8 *host, u32 prot) {
             perror("arm64chroot: calloc"); exit(127);
         }
         as->npgtables++;   /* VmPTE. The two transitions are both here. */
+        as->l1map[L1_IDX(va) >> 6] |= 1ULL << (L1_IDX(va) & 63);
     }
     pte_put(*slot, L2_IDX(va), host ? ((uintptr_t)host | prot) : 0);
     if (!(*slot)->used) {
         if (as->l2spare) free(*slot); else as->l2spare = *slot;
         *slot = NULL;
         as->npgtables--;
+        as->l1map[L1_IDX(va) >> 6] &= ~(1ULL << (L1_IDX(va) & 63));
     }
 }
 
@@ -2461,7 +2464,10 @@ void as_destroy(AddrSpace *as) {
     for (int i = 0; i < as->nretired; i++)
         munmap(as->retired[i].addr, as->retired[i].len);
     free(as->retired);
-    for (size_t i = 0; i < L1_SIZE; i++) free(as->l1[i]);
+    for (size_t w = 0; w < L1_SIZE / 64; w++)
+        for (u64 bits = as->l1map[w]; bits; bits &= bits - 1)
+            free(as->l1[w * 64 + (size_t)__builtin_ctzll(bits)]);
+    free(as->l1map);
     free(as->l1);
     free(as->l2spare);
     as->l2spare = NULL;
@@ -2471,6 +2477,7 @@ void as_destroy(AddrSpace *as) {
      * the memset that used to sit here zeroed it, and a dying sibling's host
      * tail reading that 0 tore the process down mid-exec. */
     as->l1 = NULL;
+    as->l1map = NULL;
     as->regions = NULL;
     as->nregions = as->cap_regions = 0;
     as->retired = NULL;

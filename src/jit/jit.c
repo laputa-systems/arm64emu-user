@@ -43,6 +43,7 @@
 #include <unistd.h>
 
 #include "machine.h"
+#include "startprof.h"
 #include "predecode.h"
 #include "jit_priv.h"
 #include "ir.h"
@@ -949,7 +950,9 @@ void jit_run(CPU *c) {
         }
         JBlock *b = jit_lookup(env, c->pc);
         if (!b) {
+            u64 pt = UNLIKELY(g_sprof) ? sprof_now() : 0;
             b = jit_translate(env, c, c->pc);
+            if (UNLIKELY(g_sprof) && b) sprof_add_jit(sprof_now() - pt);
             if (UNLIKELY(env->flush_count != flush_seen)) {
                 flush_seen = env->flush_count;
                 prev = NULL;

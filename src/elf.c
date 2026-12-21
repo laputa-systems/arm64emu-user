@@ -15,6 +15,7 @@
 #include <sys/stat.h>
 
 #include "machine.h"
+#include "startprof.h"
 #include "guest_abi.h"
 #include "sys.h"          /* mmap_min_addr */
 
@@ -188,6 +189,7 @@ static int load_one(struct Machine *m, int fd, u64 fixed_base, LoadInfo *out,
     }
     free(pageprot);
     as_set_region_path(&m->as, base + lo, base + hi, gpath);
+    sprof_phase("segments");
 
     for (int i = 0; i < eh.e_phnum; i++)
         if (ph[i].p_type == PT_GNU_STACK) out->exec_stack = (ph[i].p_flags & PF_X) != 0;

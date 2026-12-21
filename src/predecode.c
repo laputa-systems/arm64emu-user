@@ -9,6 +9,7 @@
  * leniently) is left as PD_GENERIC, which re-dispatches into exec_a64 — so
  * behavior for those stays byte-identical by construction. */
 #include "machine.h"
+#include "startprof.h"
 #include "thread.h"
 #include "predecode.h"
 
@@ -454,6 +455,7 @@ static void fill_dp_reg(PDEnt *e, u32 insn) {
 }
 
 void pd_fill(PDEnt *e, u32 insn) {
+    if (UNLIKELY(g_sprof)) sprof_pd_fill();
     e->insn = insn;
     e->op = PD_GENERIC;
     e->rd = (u8)(insn & 31);
