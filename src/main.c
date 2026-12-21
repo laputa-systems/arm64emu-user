@@ -242,6 +242,11 @@ static void help(void) {
                         "interpreter elsewhere."},
         {"    --no-predecode", "Disable the decoded-instruction cache "
                         "(diagnostic, slower)."},
+        {"    --strict", "Stop the guest process with exit status 70 at the "
+                        "first unsupported syscall, prctl option or ioctl, "
+                        "including the calls a libc probes for and falls back "
+                        "from. Without it each is reported once on stderr and "
+                        "answered with an error. Same as A64_STRICT=1."},
         {"-l, --link2symlink", "Emulate hardlinks with tracked symlinks where "
                         "the host forbids link() (Android OS); also reads and "
                         "keeps the hardlink groups a rootfs installed through "
@@ -288,6 +293,8 @@ static void help(void) {
                         "shm segment files when memfd_create is unavailable."},
     };
     static const struct help_def env_diag[] = {
+        {"A64_STRICT=1", "Same as --strict, for wrappers that cannot pass "
+                        "options."},
         {"A64_JIT_STATS", "Rank instruction words still run via the exec_a64 "
                         "helper, =/path dumps the ranking to a file at exit."},
         {"A64_JIT_DUMP=PREFIX", "Write each translated block into a sparse "
@@ -782,6 +789,7 @@ int main(int argc, char **argv)
             else if (!strcmp(n, "debug"))        { if (val) opt_no_value(arg); g_trace = 1; g_debug_hooks = 1; }
             else if (!strcmp(n, "jit"))          { if (val) opt_no_value(arg); g_jit = 1; }
             else if (!strcmp(n, "no-predecode")) { if (val) opt_no_value(arg); g_predecode = 0; }
+            else if (!strcmp(n, "strict"))       { if (val) opt_no_value(arg); m->strict = 1; }
             else if (!strcmp(n, "link2symlink")) { if (val) opt_no_value(arg); m->link2symlink = 1; }
             else if (!strcmp(n, "shared-proc"))  { if (val) opt_no_value(arg); m->shared_proc = 1; }
             else if (!strcmp(n, "no-dev"))       { if (val) opt_no_value(arg); m->no_dev = 1; }
@@ -813,6 +821,10 @@ int main(int argc, char **argv)
         }
     }
     if (argc - i < 2) usage();
+    {
+        const char *s = getenv("A64_STRICT");
+        if (s && !strcmp(s, "1")) m->strict = 1;
+    }
 
     /* -jit yields to per-instruction debug facilities and to hosts without a
      * code generator; the interpreter is always the correct fallback. */

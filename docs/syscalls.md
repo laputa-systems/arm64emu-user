@@ -16,11 +16,19 @@ typedef u64 (*sysfn)(CPU *c, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5);
 
 Handlers are grouped by area: `sys_file.c`, `sys_mm.c`, `sys_ipc.c`, `sys_proc.c`,
 `sys_sig.c`, `sys_time.c`, `sys_net.c`, `sys_misc.c`. An unregistered number returns `-ENOSYS`
-with a one-shot stderr warning naming it — invaluable during bring-up.
+through `emu_unsupported()` (`syscall.c`), which prints one
+`arm64chroot: unsupported syscall N (name) at pc=…` line per number per process.
+Handlers route what they do not implement through the same call: a `prctl`
+option (`-EINVAL`) and an ioctl command with no table entry (`-ENOTTY`). Under
+`--strict` (or `A64_STRICT=1`) the first such report ends the guest process
+with exit status 70, so a qualification run cannot read an emulator gap as the
+guest's own behavior.
 
 **Designed-ENOSYS set.** Some numbers (`rseq`, `clone3`, `openat2`,
 `io_uring_*`, `statmount`, `close_range`, …) return `-ENOSYS` *silently*: libc
 probes them and falls back, so ENOSYS is the correct emulated answer, not a stub.
+`--strict` reports and stops on these too: a guest that probes and falls back
+runs a path its native run did not.
 
 The `--strace` flag prints one line per syscall in a qemu-compatible format; it is
 the primary bring-up instrument (diff against `qemu-aarch64 -strace`). `--strace-full`

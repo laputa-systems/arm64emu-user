@@ -6,6 +6,7 @@
  * -ENOSYS set that libcs probe and fall back from). */
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <time.h>
 #include <sys/stat.h>
 
@@ -345,6 +346,45 @@ static const struct {
 static sysfn table[G_NR_MAX];
 static const char *names[G_NR_MAX];
 
+/* Which (kind, id) pairs this process has reported. The kind is one of a few
+ * string literals, compared by address. Lock-free, because a guest thread may
+ * fork while a sibling reports: a slot is claimed by index, its id written
+ * before its kind is published. A reader that misses a slot still being
+ * written prints the line a second time; a full table prints every time.
+ * Neither drops a report. */
+#define UNSUPPORTED_SLOTS 256
+static const char *unsupported_kind[UNSUPPORTED_SLOTS];
+static u64 unsupported_id[UNSUPPORTED_SLOTS];
+static unsigned unsupported_n;
+
+u64 emu_unsupported(CPU *c, const char *kind, u64 id, const char *name, s64 err) {
+    int strict = c->m->strict, fresh = 1;
+    unsigned n = __atomic_load_n(&unsupported_n, __ATOMIC_ACQUIRE);
+    if (n > UNSUPPORTED_SLOTS) n = UNSUPPORTED_SLOTS;
+    for (unsigned i = 0; i < n; i++)
+        if (__atomic_load_n(&unsupported_kind[i], __ATOMIC_ACQUIRE) == kind &&
+            unsupported_id[i] == id) { fresh = 0; break; }
+    if (fresh) {
+        unsigned slot = __atomic_fetch_add(&unsupported_n, 1, __ATOMIC_ACQ_REL);
+        if (slot < UNSUPPORTED_SLOTS) {
+            unsupported_id[slot] = id;
+            __atomic_store_n(&unsupported_kind[slot], kind, __ATOMIC_RELEASE);
+        }
+    }
+    if (fresh || strict) {
+        fprintf(stderr, "arm64chroot: unsupported %s %llu (0x%llx)%s%s%s at pc=0x%llx%s\n",
+                kind, (unsigned long long)id, (unsigned long long)id,
+                name ? " (" : "", name ? name : "", name ? ")" : "",
+                (unsigned long long)c->pc, strict ? "; --strict: exiting" : "");
+        fflush(stderr);
+    }
+    if (strict) {
+        sys_exit_group(c, A64_EXIT_UNSUPPORTED, 0, 0, 0, 0, 0);
+        _exit(A64_EXIT_UNSUPPORTED);
+    }
+    return (u64)err;
+}
+
 /* Syscalls whose correct emulated behavior IS a silent -ENOSYS: calls libcs
  * probe for and gracefully fall back from, plus everything not meaningfully
  * emulatable in a user-mode chroot (privileged, host-global, or introspection
@@ -644,23 +684,18 @@ void syscall_dispatch(CPU *c) {
         g_tls.uaccess = 0;
         as_tlb_block_end();
     } else {
+        /* The designed-ENOSYS set is answered quietly, as a kernel without
+         * the call would; --strict reports and stops on it like any other
+         * unimplemented number, since a guest that probes and falls back is
+         * then running a path the native run did not take. */
         int quiet = 0;
         for (size_t i = 0; i < sizeof quiet_enosys / sizeof quiet_enosys[0]; i++)
             if (quiet_enosys[i] == nr) { quiet = 1; break; }
-        if (!quiet) {
-            /* One line per syscall number per process. The test and the mark
-             * are one atomic step: guest threads share this table, and a plain
-             * read-modify-write of it is a data race -- two threads printing
-             * the same line is the harmless outcome, one losing the other's
-             * mark is the one that makes the trace repeat forever. */
-            static char warned[G_NR_MAX];
-            if (nr < G_NR_MAX &&
-                !__atomic_test_and_set(&warned[nr], __ATOMIC_RELAXED)) {
-                fprintf(stderr, "arm64chroot: unimplemented syscall %llu at pc=0x%llx\n",
-                        (unsigned long long)nr, (unsigned long long)c->pc);
-            }
-        }
-        ret = (u64)(s64)-ENOSYS;
+        if (quiet && !m->strict)
+            ret = (u64)(s64)-ENOSYS;
+        else
+            ret = emu_unsupported(c, "syscall", nr,
+                                  nr < G_NR_MAX ? names[nr] : NULL, -ENOSYS);
     }
 
     /* ptrace syscall-exit stop: publish the result in x0 so the tracer's

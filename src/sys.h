@@ -41,6 +41,17 @@ typedef u64 (*sysfn)(CPU *c, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5);
  * is both wrong and untraceable. */
 static inline u64 host_err(void) { return (u64)(s64)(-errno); }
 
+/* Exit status of a guest process that --strict stopped (emu_unsupported). */
+#define A64_EXIT_UNSUPPORTED 70
+
+/* Report a feature the emulator does not implement: `kind` names the family
+ * ("syscall", "prctl option", "ioctl"), `id` the number within it and `name`
+ * its name when known (NULL otherwise). One stderr line per kind and id per
+ * process. Returns `err` (a negative errno) as the guest's answer, or, under
+ * --strict, never returns: the guest process exits A64_EXIT_UNSUPPORTED, so a
+ * qualification run cannot mistake an emulator gap for the guest's behavior. */
+u64 emu_unsupported(CPU *c, const char *kind, u64 id, const char *name, s64 err);
+
 /* CLOCK_MONOTONIC now, in nanoseconds -- the clock the kernel's own timeouts
  * run on (poll_select_set_timeout uses ktime_get_ts64): recvmmsg's deadline,
  * the remainder ppoll/pselect6 write back, the restart accounting. */

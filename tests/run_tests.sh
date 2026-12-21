@@ -749,6 +749,48 @@ else
     skip_build "fixtures/bindlong"
 fi
 
+# ---- unsupported features are reported, and --strict stops on them
+# (self-checking: qemu has no such mode). Each reached feature prints one
+# "unsupported" line on stderr per process however often it is called, and is
+# answered with the kernel's errno for an absent feature; under --strict or
+# A64_STRICT=1 the process exits 70 at the first one. The designed-ENOSYS set
+# stays quiet unless strict. ----
+if [ ! -x tests/fixtures/unsupported.bin ] && [ -n "$AGCC" ]; then
+    "$AGCC" -static -O2 -o tests/fixtures/unsupported.bin \
+        tests/fixtures/unsupported.c $A64_TESTLIBS 2>/dev/null || true
+fi
+if [ -x tests/fixtures/unsupported.bin ]; then
+    check_unsup() {   # check_unsup <label> <want-rc> <want-stdout> <want-lines> <strict-env> <emu args...>
+        local label="$1" wrc="$2" wout="$3" wlines="$4" senv="$5"; shift 5
+        local errf out rc lines
+        errf=$(mktemp)
+        out=$(A64_STRICT="$senv" timeout -k 5 60 "$EMU" "$@" 2>"$errf"); rc=$?
+        lines=$(grep -c 'arm64chroot: unsupported' "$errf")
+        if [ "$rc" = "$wrc" ] && [ "$out" = "$wout" ] && [ "$lines" = "$wlines" ]; then
+            pass=$((pass+1)); echo "PASS unsupported: $label"
+        else
+            fail=$((fail+1))
+            echo "FAIL unsupported: $label (rc=$rc want $wrc, lines=$lines want $wlines)"
+            printf '%s\n' "$out" | head -4 | sed 's/^/     /'
+            head -4 "$errf" | sed 's/^/     /'
+        fi
+        rm -f "$errf"
+    }
+    UB=tests/fixtures/unsupported.bin
+    check_unsup "syscall reported once"  0  $'syscall=-1 errno=38\nsyscall=-1 errno=38\nafter' 1 "" / "$UB" syscall
+    check_unsup "prctl reported once"    0  $'prctl=-1 errno=22\nprctl=-1 errno=22\nafter' 1 "" / "$UB" prctl
+    check_unsup "ioctl reported once"    0  $'ioctl=-1 errno=25\nioctl=-1 errno=25\nafter' 1 "" / "$UB" ioctl
+    check_unsup "designed ENOSYS quiet"  0  $'quiet=-1 errno=38\nquiet=-1 errno=38\nafter' 0 "" / "$UB" quiet
+    check_unsup "strict syscall"         70 "" 1 "" --strict / "$UB" syscall
+    check_unsup "strict prctl"           70 "" 1 "" --strict / "$UB" prctl
+    check_unsup "strict ioctl"           70 "" 1 "" --strict / "$UB" ioctl
+    check_unsup "strict designed ENOSYS" 70 "" 1 "" --strict / "$UB" quiet
+    check_unsup "A64_STRICT=1"           70 "" 1 1 / "$UB" syscall
+    fx_rm "$UB"
+else
+    skip_build "fixtures/unsupported"
+fi
+
 # ---- /dev node listing + --no-dev / --no-proc (self-checking; qemu has no
 # passthrough or synthesis concept). The passthrough /dev nodes now show up in
 # `ls /dev` (getdents dev_inject_dents); --no-dev / --no-proc disable each

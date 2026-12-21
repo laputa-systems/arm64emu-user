@@ -63,6 +63,10 @@ arm64chroot [options] <rootfs> <program> [args...]
                           x86-64 / i686 / ARM32 hosts; falls back to the
                           interpreter elsewhere)
       --no-predecode      Disable the decoded-instruction cache (diagnostic; slower)
+      --strict            Exit 70 at the first unsupported syscall, prctl option
+                          or ioctl, including calls a libc probes for and falls
+                          back from (default: report each once on stderr and
+                          answer with an error); same as A64_STRICT=1
   -l, --link2symlink      Emulate hardlinks with tracked symlinks where the host
                           forbids link() (Android/SELinux -> EXDEV); also reads
                           and keeps the hardlink groups a rootfs installed

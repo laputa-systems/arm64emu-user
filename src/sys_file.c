@@ -3970,15 +3970,7 @@ SYSDEF(ioctl) {
     const IoctlEnt *e = NULL;
     for (size_t i = 0; i < sizeof ioctl_tab / sizeof ioctl_tab[0]; i++)
         if (ioctl_tab[i].cmd == cmd) { e = &ioctl_tab[i]; break; }
-    if (!e) {
-        static u32 warned[32];
-        static int nwarned;
-        for (int i = 0; i < nwarned; i++)
-            if (warned[i] == cmd) return (u64)(s64)-ENOTTY;
-        if (nwarned < 32) warned[nwarned++] = cmd;
-        fprintf(stderr, "arm64chroot: unhandled ioctl 0x%x\n", cmd);
-        return (u64)(s64)-ENOTTY;
-    }
+    if (!e) return emu_unsupported(c, "ioctl", cmd, NULL, -ENOTTY);
     if (e->size == 0) {
         /* The argument is the guest's 64-bit word, and a 32-bit host takes 32.
          * A word that does not fit is one none of these commands takes for a

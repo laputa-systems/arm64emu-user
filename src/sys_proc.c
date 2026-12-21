@@ -4532,7 +4532,7 @@ SYSDEF(prctl) {
             if (a1 || a2 || a3 || a4) return (u64)(s64)-EINVAL;
             return g_tls.tagged_addr_ctrl;
         default:
-            return (u64)(s64)-EINVAL;
+            return emu_unsupported(c, "prctl option", (u64)(u32)op, NULL, -EINVAL);
     }
 }
 
