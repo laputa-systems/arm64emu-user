@@ -345,6 +345,43 @@ to the same Android Oreo allow-list audit as the rest of the tree; `make
 test-seccomp` gates it. On AArch64 hosts every emitted or patched range is
 flushed with `__builtin___clear_cache` (both views when dual-mapped).
 
+## Persistent translation cache (experiment, x86-64 hosts)
+
+`A64_PCACHE=<absolute dir>` (with `--jit`) reuses translated blocks across processes.
+Off by default; `A64_PCACHE_STATS=1` prints hit, miss and size counts at exit;
+`A64_PCACHE_VERIFY=1` translates every hit afresh at a different cache position
+and aborts unless the relocated cached bytes equal them.
+
+Only blocks inside the program image and its interpreter are cached. A block
+is a function of its pc, the guest words it was decoded from, the thread's FP-mode
+set, the host capabilities and codegen knobs, and the emulator build, plus its
+position in the code cache. Position enters in two places only: the rel32 to the
+epilogue thunk and the exit id (block index and chain slot) each exit stub
+returns. The backend records those sites (`JitEnv.reloc`); everything else
+(helpers, the D-TLB, `CPU*`) comes through `JitEnv` registers. Blocks are stored
+unchained and chained afresh.
+
+- **Files.** `<dir>/<build+host key>-<image>/<hash>.seg`: immutable segments, each a
+  header, a pc hash table and checksummed entries holding the words, code,
+  relocation sites and fault fixups. Writers publish by rename; at exit a process
+  writes the blocks it translated, and merges and deduplicates when four or more
+  segments exist.
+- **Key.** A hash of the emulator executable's content, `be_codegen_caps()` (CPU
+  features and fuse/VRA knobs), `A64_JIT_PDMAX/SLOWMEM/SSE`, and the format. The image
+  is the guest path and size, which only partitions: a hit also needs the live
+  guest words to equal the stored ones (and the FP-mode set), so a rebuilt or
+  patched binary misses instead of running stale code.
+- **Trust.** The directory and segments must be owned by the effective uid and not
+  group- or other-writable, and are opened without following symlinks. Entries are
+  copied out of the mapping, bounded and checksummed before use. The checksum
+  catches corruption, not forgery: whoever can write the cache can run code as the
+  emulator, so keep it out of anything the guest can write. Failures fall back to
+  translation (a rejected segment is counted; a bad directory disables the cache
+  with a message).
+- **Not covered.** Code outside the program image and interpreter (dlopen,
+  `ld.so`-loaded libraries), eviction of obsolete partitions, fsync (a torn file
+  fails its checksum).
+
 ## Testing
 
 - `make test-jit` first runs `tests/run_consist.sh` (random-input FP

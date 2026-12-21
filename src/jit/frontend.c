@@ -1757,6 +1757,7 @@ u32 jit_fe_block(CPU *c, u64 pc, IRBlock *ir, u32 max_insns) {
         }
         if ((insn & 0xffffffe0u) == 0xd50b7520u) {   /* IC IVAU, Xt */
             ir_put(ir, IRO_CALL1, 1 /* IC variant */, 0, 0, 0, 0, p, insn);
+            ir->src[guest_n] = insn;
             guest_n++;
             ir_put(ir, IRO_JMP, 0, 0, 0, 0, 0, p + 4, 0);
             break;
@@ -1765,6 +1766,7 @@ u32 jit_fe_block(CPU *c, u64 pc, IRBlock *ir, u32 max_insns) {
         pd_fill(&ent, insn);
         if (UNLIKELY(fe_gated(ent.op))) ent.op = PD_GENERIC;
         int r = fe_insn(ir, &ent, p);
+        ir->src[guest_n] = insn;
         guest_n++;
         p += 4;
         if (r == FE_END) break;

@@ -315,6 +315,12 @@ path depend on their success.
 - Evaluate interpreter-first/tiered promotion and file-backed ELF mapping
   independently. Use phase-1 instrumentation and profile actual XSH
   process lengths; no assumption that all startup time is translation.
+- **Persistent cache prototype (`A64_PCACHE`, x86-64, [jit.md](jit.md#persistent-translation-cache-experiment-x86-64-hosts)).**
+  Reusing relocated host code removes about 85% of translation: on `xsh --startup`
+  a warm run costs 0.55 times the CPU of `--jit` without it and about the
+  interpreter's, a cold run 1.3 times. Caching only the decoded IR could save
+  at most the 14% spent in the frontend. Still open: a gate on the fleet's real
+  suites, eviction, and code outside the program image.
 
 ### P2 / phase 4 — optimize and dogfood
 

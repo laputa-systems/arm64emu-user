@@ -161,7 +161,22 @@ typedef struct JitEnv {
 #define JIT_THRASH_SLOTS 64
 #define JIT_THRASH_LIMIT 32
     struct { u64 page; u32 count; } thrash[JIT_THRASH_SLOTS];
+
+    /* Relocation sites of the block being emitted, collected for the
+     * persistent translation cache (pcache.c) while reloc_on is set: each is
+     * (byte offset from the block's code << 2) | JREL_*. reloc_ovf means the
+     * block outgrew the table and cannot be cached. */
+#define JIT_RELOC_MAX 2048
+    u32 reloc_on;
+    u32 nreloc;
+    u32 reloc_ovf;
+    u32 reloc[JIT_RELOC_MAX];
 } JitEnv;
+
+/* A rel32 to the shared epilogue thunk, or the imm32 exit id (block index << 1
+ * | chain slot) of exit slot 0 or 1. Everything else in an x86-64 block is
+ * position independent: helpers and the D-TLB come through JitEnv. */
+enum { JREL_EPI = 0, JREL_EID0 = 1, JREL_EID1 = 2 };
 
 /* The AArch64 backend reaches these structs from generated code with
  * immediate-offset forms whose ranges are not checked at emission time:
@@ -212,6 +227,8 @@ int  be_vop_ok(unsigned vclass, u32 insn);
 void be_flush_icache(const u8 *rx, const u8 *rw, size_t len);
 /* Record one inline memory access for bus-fault recovery (see JFixup). */
 void be_fixup_add(JitEnv *env, u32 fast_off, u32 slow_off);
+/* Host capabilities and codegen knobs that change the emitted bytes. */
+u64  be_codegen_caps(void);
 
 /* ---- helpers called from generated code (jit.c) ---- */
 

@@ -147,6 +147,14 @@ static void shift_cl(Emit *e, int w, int n, int rm) {
     e8(e, (u8)(0xC0 | (n << 3) | (rm & 7)));
 }
 
+static void reloc_last4(BE *be, u32 kind) {
+    JitEnv *env = be->env;
+    if (!env->reloc_on || be->e->overflow) return;
+    if (env->nreloc >= JIT_RELOC_MAX) { env->reloc_ovf = 1; return; }
+    u32 off = (u32)(be->e->rx - be->b->code) - 4;
+    env->reloc[env->nreloc++] = (off << 2) | kind;
+}
+
 static void jmp_to(Emit *e, const u8 *target) {
     s64 rel = target - (e->rx + 5);
     e8(e, 0xE9);
@@ -526,7 +534,9 @@ static void exit_stub(BE *be, int slot, u64 target_pc, int stub_kind,
     st64(e, RAX, R14, OFF_PC);
     u32 eid = ((u32)(b - be->env->arena) << 1) | (u32)slot;
     mov_ri(e, 0, RAX, eid);
+    reloc_last4(be, slot ? JREL_EID1 : JREL_EID0);
     jmp_to(e, be->env->epilogue_rx);
+    reloc_last4(be, JREL_EPI);
 }
 
 /* Non-chainable exit: eid = EXIT_NONE (c->pc already correct). */
@@ -534,6 +544,7 @@ static void exit_plain(BE *be, u32 icnt) {
     icount_add(be, icnt);
     mov_ri(be->e, 0, RAX, JIT_EXIT_NONE);
     jmp_to(be->e, be->env->epilogue_rx);
+    reloc_last4(be, JREL_EPI);
 }
 
 /* ---- thunks ---- */
@@ -4080,6 +4091,7 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
             fwd_here(e, miss);
             mov_ri(e, 0, RAX, JIT_EXIT_NONE);
             jmp_to(e, be->env->epilogue_rx);
+            reloc_last4(be, JREL_EPI);
             break;
         }
         case IRO_LD: case IRO_ST: {
@@ -4144,6 +4156,13 @@ void be_unpatch_chain(JitEnv *env, JBlock *b, int slot) {
 
 void be_flush_icache(const u8 *rx, const u8 *rw, size_t len) {
     (void)rx; (void)rw; (void)len;
+}
+
+u64 be_codegen_caps(void) {
+    return (u64)cpu_has_sse41() | (u64)cpu_has_ssse3() << 1 |
+           (u64)cpu_has_sse42() << 2 | (u64)cpu_has_f16c() << 3 |
+           (u64)cpu_has_fma() << 4 | (u64)fuse_enabled() << 5 |
+           (u64)vra_enabled() << 6;
 }
 
 #endif /* __x86_64__ */
