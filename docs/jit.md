@@ -340,8 +340,7 @@ the same pages; the descriptor is closed as soon as both are mapped — guest fd
 neither works — `memfd_create` may itself be seccomp-blocked
 on old Android, which the process-lifetime SIGSYS net turns into `-ENOSYS` —
 `--jit` warns once and the interpreter runs. Any new raw syscall here is subject
-to the same Android Oreo allow-list audit as the rest of the tree; `make
-test-seccomp` gates it. On AArch64 hosts every emitted or patched range is
+to the same Android Oreo allow-list audit as the rest of the tree. On AArch64 hosts every emitted or patched range is
 flushed with `__builtin___clear_cache` (both views when dual-mapped).
 
 ## Testing
@@ -349,8 +348,8 @@ flushed with `__builtin___clear_cache` (both views when dual-mapped).
 - `make test-jit` first runs `tests/run_consist.sh` (random-input FP
   consistency, jit vs. interpreter on the same host — the FP corner semantics
   are host-C by design and have no qemu oracle), then the entire differential
-  suite (bit-exact vs. `qemu-aarch64`) with `--jit` on — the same wrapper
-  trick as `make test-seccomp`. `tests/asm/round3.S` and `tests/asm/round4.S`
+  suite (bit-exact vs. `qemu-aarch64`) with `--jit` on, through a wrapper
+  script. `tests/asm/round3.S` and `tests/asm/round4.S`
   are the targeted vectors for everything inlined in rounds 3–4 (addressing
   forms, bitfields, DC ZVA, LSE min/max, the vector classes, scalar SIMD,
   the ADC/SBC family through every x86 flag state, and fused-run page

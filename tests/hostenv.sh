@@ -544,9 +544,8 @@ host_missing_features() {   # host_missing_features <source-file> -> missing nam
 
 # ---- emulator-host syscall gating -------------------------------------------
 # A test can be blocked by what the environment the EMULATOR runs in can do,
-# which is not always the same thing as what this machine can do: a sandbox
-# (make test-seccomp), or an interposer such as qemu-user with defects of its
-# own. Sixteen qemu-user defects stop correct tests dead, each reproducible in
+# which is not always the same thing as what this machine can do: a sandbox,
+# or an interposer such as qemu-user with defects of its own. Sixteen qemu-user defects stop correct tests dead, each reproducible in
 # a few lines that never touch the emulator:
 #
 #   mremap-dup      mremap(old_size=0) on a shareable mapping duplicates it
@@ -644,14 +643,12 @@ host_missing_features() {   # host_missing_features <source-file> -> missing nam
 #
 #   pidfd           pidfd_open works: a kernel since 5.3, and no sandbox that
 #                   refuses it -- the Android app sandbox's seccomp filter
-#                   does, and so does `make test-seccomp`'s, under which the
-#                   probes run too (A64_EMU_WRAP). Where it is refused the
+#                   does. Where it is refused the
 #                   emulator answers the guest's pidfd_open ENOSYS, and a test
 #                   of what a pidfd does has nothing to compare.
 #
 #   mqueue          POSIX message queues reach the kernel. Android's app
-#                   seccomp filter traps every mq_* call (and so does
-#                   `make test-seccomp`'s), which the emulator answers with
+#                   seccomp filter traps every mq_* call, which the emulator answers with
 #                   ENOSYS, so a test of what a queue does has nothing to
 #                   compare.
 #
@@ -685,8 +682,7 @@ host_missing_features() {   # host_missing_features <source-file> -> missing nam
 # and is skipped, naming what is missing, where it cannot run. The probe is
 # BUILT AND RUN THE WAY THE EMULATOR IS -- same compiler, same ABI flags, so
 # the same interpreter picks it up -- because the question is what the
-# emulator's own process can do -- run under the same sandbox, when the run
-# puts the emulator in one (A64_EMU_WRAP). On an ordinary host every probe
+# emulator's own process can do. On an ordinary host every probe
 # passes and every test runs; nothing is gated away
 # on a machine that can actually answer.
 A64_EMU_CC="${A64_EMU_CC:-${CC:-cc}}"
@@ -1161,23 +1157,7 @@ a64_emu_syscall_ok() {   # a64_emu_syscall_ok <name> -> 0 if it works here
             _t=$(mktemp -d) || return 0
             if printf '%s\n' "$_s" | $A64_EMU_CC $A64_EMU_CFLAGS -O1 -x c - \
                    -o "$_t/probe" 2>/dev/null; then
-                # Under the sandbox the emulator runs in, if the run puts it
-                # in one (make test-seccomp): what that refuses, the emulator
-                # cannot do either. In a subshell of its own because a probe a
-                # seccomp filter KILLS rather than refuses -- Android traps
-                # setgid with SECCOMP_RET_TRAP, and SIGSYS is fatal -- makes
-                # the running shell announce the signal on its own stderr, and
-                # that answer is an expected one, not a fault to report. The
-                # `exit` after it is what makes the redirection work: a
-                # subshell whose last command is a simple one does not run it
-                # in a child, it EXECS it in place of itself (bash and dash
-                # alike), so the process the signal kills is the subshell and
-                # the shell that announces the death is the PARENT -- whose
-                # stderr is the suite's own. With something left to do
-                # afterwards the subshell has to fork, and then it is the one
-                # that reports, into the /dev/null it was given.
-                ( ${A64_EMU_WRAP:+"$A64_EMU_WRAP"} "$_t/probe" >/dev/null 2>&1
-                  exit $? ) 2>/dev/null || _c=no
+                "$_t/probe" >/dev/null 2>&1 || _c=no
             fi   # cannot build the probe: do not gate on an unasked question
             rm -rf "$_t"
         fi

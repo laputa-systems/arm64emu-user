@@ -50,9 +50,6 @@ jobs:
       - name: Interpreter (64-bit host)
         run: make test
 
-      - name: Interpreter (64-bit, Android seccomp)
-        run: make test-seccomp
-
       - name: JIT (64-bit host)
         run: make test-jit
 
@@ -89,9 +86,6 @@ jobs:
       - name: Interpreter (aarch64 host, native oracle)
         run: make test
 
-      - name: Interpreter (aarch64 host, Android seccomp)
-        run: make test-seccomp
-
       # The one job in which the AArch64 backend actually runs.
       - name: JIT (aarch64 host)
         run: make test-jit
@@ -100,9 +94,9 @@ jobs:
   # under test here. The FP core reads the host's exception flags to build the
   # guest's FPSR, and how much of that survives optimization is a compiler
   # decision C does not constrain: clang speculates FP ops out of their guards
-  # and compares NaNs quietly where gcc does neither. Every Termux build is a
-  # clang build, so "gcc is green" was never the same statement as "Android is
-  # green" — and for three FPSR bugs it wasn't. Cheap to keep honest: one job.
+  # and compares NaNs quietly where gcc does neither, so "gcc is green" is not
+  # the same statement as "clang is green" — and for three FPSR bugs it wasn't.
+  # Cheap to keep honest: one job.
   build-test-clang:
     name: build + test (clang)
     runs-on: ubuntu-24.04

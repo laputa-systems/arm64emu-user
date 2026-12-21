@@ -62,10 +62,9 @@ all four targets.
   Any new raw `syscall(SYS_*)` must appear in the Oreo (8.0) app seccomp
   allow-list or be `__BIONIC__`-gated to a safe alternative (precedent: the
   keyring family, which is `-ENOSYS` everywhere unless `--host-keyring` asks
-  for the passthrough, and unconditionally so on Bionic). The rule is checked by `make
-  test-seccomp`, which runs the whole differential suite with the emulator under
-  a trap filter for the Oreo-blocked set — run by the committed CI on both the
-  x86_64 and the arm64 host (see [android-termux.md](android-termux.md)).
+  for the passthrough, and unconditionally so on Bionic). The suite's
+  seccomp-mimic rows run the emulator under a trap filter for the Oreo-blocked
+  set (see [android-termux.md](android-termux.md)).
 - **A signal handler must never be a thread's first access to a `__thread`
   variable.** On Bionic the toolchain lowers `__thread` to *emulated TLS*:
   every access goes through `__emutls_get_address`, and the first one a
