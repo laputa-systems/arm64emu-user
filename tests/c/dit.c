@@ -2,7 +2,8 @@
  * and MSR DIT, #imm, reads back at bit 24, survives a signal handler's
  * return, and is advertised in AT_HWCAP. XSH's crypto code sets it after
  * testing only for AES, PMULL and SHA2, so a CPU model without it kills XSH
- * with SIGILL. */
+ * with SIGILL.
+ * REQUIRES: dit (a native oracle must implement FEAT_DIT as well) */
 #include <signal.h>
 #include <stdio.h>
 #include <sys/auxv.h>
