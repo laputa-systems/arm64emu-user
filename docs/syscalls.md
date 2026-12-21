@@ -117,6 +117,15 @@ is not the oracle for most, so the expected block is a native run's):
   host kernel answers with its own errnos in its own order: a clock with no
   setter is `EINVAL` before its timespec is read, and an unprivileged caller
   gets `EPERM`. All five were `ENOSYS` or `ENOTTY` (`tests/fixtures/settime.c`).
+- POSIX message queues (`mq_open`, `mq_unlink`, `mq_timedsend`,
+  `mq_timedreceive`, `mq_notify`, `mq_getsetattr`) are host descriptors and
+  forward to the host's raw syscalls; `mq_notify` takes `SIGEV_NONE` and
+  `SIGEV_SIGNAL` and reports `SIGEV_THREAD` as unsupported. `vmsplice` stages
+  the guest's buffers in a private mapping, so a write to a buffer after it was
+  spliced is not seen by the reader. `remap_file_pages` answers the kernel's
+  `EINVAL` checks and reports rebinding a shared mapping as unsupported.
+  `chroot` checks the caller's privilege after the lookup, and `SIOCGIFNAME`
+  for an index of 0 or less is `ENODEV` (`tests/fixtures/posixmq.c`).
 - The termios2 ioctls — `TCGETS2`, `TCSETS2`, `TCSETSW2`, `TCSETSF2` — are in
   the `ioctl` table beside `TCGETS`/`TCSETS*`, as the 44-byte `struct termios2`
   (the 36-byte termios plus `c_ispeed`/`c_ospeed`, the same layout on every

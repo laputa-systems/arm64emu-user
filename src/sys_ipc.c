@@ -23,6 +23,8 @@
  * the shmid, and lets fork/execve/exit keep the broker's attach count (nattch)
  * correct: fork bumps each inherited attach, execve/exit drop them all. The list
  * is thread-shared and mutated under as_lock (shared with mmap/munmap). */
+#include <signal.h>
+#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -517,4 +519,120 @@ void shm_detach_all(struct Machine *m) {
     for (int i = 0; i < m->shm_att_count; i++)
         shmbroker_dt(m, m->shm_att[i].shmid);
     m->shm_att_count = 0;
+}
+
+/* ---- POSIX message queues ----
+ * A queue descriptor is a host descriptor (guest fd == host fd), so these are
+ * forwarded to the host's raw syscalls: libc wrappers strip the name's leading
+ * '/', which the guest's libc has already done. struct mq_attr, timespec and
+ * the sigevent are the same LP64 layout on both sides, and O_CREAT is 0100 on
+ * both. */
+#define G_MQ_ATTR_SZ 64
+#define HARD_MSGSIZEMAX (16u << 20)
+
+SYSDEF(mq_open) {
+    char name[PATH_MAX];
+    long n = copy_str_from_guest(c, name, a0, sizeof name);
+    if (n < 0) return (u64)(s64)n;
+    int oflag = (int)a1;
+    u8 attr[G_MQ_ATTR_SZ];
+    if ((oflag & O_CREAT) && a3 && copy_from_guest(c, attr, a3, sizeof attr) < 0)
+        return (u64)(s64)-EFAULT;
+    long r = syscall(SYS_mq_open, name, oflags_g2h(oflag), (mode_t)a2,
+                     (oflag & O_CREAT) && a3 ? attr : NULL);
+    if (r >= 0 && !fd_within_limit(c, (int)r)) return (u64)(s64)-EMFILE;
+    return r < 0 ? host_err() : (u64)r;
+}
+
+SYSDEF(mq_unlink) {
+    char name[PATH_MAX];
+    long n = copy_str_from_guest(c, name, a0, sizeof name);
+    if (n < 0) return (u64)(s64)n;
+    long r = syscall(SYS_mq_unlink, name);
+    return r < 0 ? host_err() : 0;
+}
+
+static int mq_timeout_in(CPU *c, u64 va, struct timespec *ts) {
+    s64 g[2];
+    if (copy_from_guest(c, g, va, sizeof g) < 0) return -EFAULT;
+    ts->tv_sec = (time_t)g[0];
+    ts->tv_nsec = (long)g[1];
+    return 0;
+}
+
+/* The message is copied only after the kernel's own checks would pass it, so a
+ * guest buffer that cannot be read reaches the host as NULL and faults in the
+ * kernel's order (after EBADF and EMSGSIZE). */
+SYSDEF(mq_timedsend) {
+    struct timespec ts, *tp = NULL;
+    if (a4) {
+        if (mq_timeout_in(c, a4, &ts) < 0) return (u64)(s64)-EFAULT;
+        tp = &ts;
+    }
+    size_t len = (size_t)a2;
+    char *buf = NULL;
+    if (len && len <= HARD_MSGSIZEMAX) {
+        buf = malloc(len);
+        if (!buf) return (u64)(s64)-ENOMEM;
+        if (copy_from_guest(c, buf, a1, len) < 0) { free(buf); buf = NULL; }
+    }
+    long r = syscall(SYS_mq_timedsend, (int)a0, buf, len, (unsigned)a3, tp);
+    int e = errno;
+    free(buf);
+    errno = e;
+    return r < 0 ? host_err() : 0;
+}
+
+SYSDEF(mq_timedreceive) {
+    struct timespec ts, *tp = NULL;
+    if (a4) {
+        if (mq_timeout_in(c, a4, &ts) < 0) return (u64)(s64)-EFAULT;
+        tp = &ts;
+    }
+    size_t len = (size_t)a2 < HARD_MSGSIZEMAX ? (size_t)a2 : HARD_MSGSIZEMAX;
+    char *buf = len ? malloc(len) : NULL;
+    if (len && !buf) return (u64)(s64)-ENOMEM;
+    unsigned prio = 0;
+    long r = syscall(SYS_mq_timedreceive, (int)a0, buf, (size_t)a2 < len ? (size_t)a2 : len,
+                     a3 ? &prio : NULL, tp);
+    if (r < 0) {
+        int e = errno;
+        free(buf);
+        errno = e;
+        return host_err();
+    }
+    int bad = (r > 0 && copy_to_guest(c, a1, buf, (u64)r) < 0) ||
+              (a3 && copy_to_guest(c, a3, &prio, sizeof prio) < 0);
+    free(buf);
+    return bad ? (u64)(s64)-EFAULT : (u64)r;
+}
+
+SYSDEF(mq_notify) {
+    if (!a1) {
+        long r = syscall(SYS_mq_notify, (int)a0, NULL);
+        return r < 0 ? host_err() : 0;
+    }
+    GSigevent g;
+    if (copy_from_guest(c, &g, a1, sizeof g) < 0) return (u64)(s64)-EFAULT;
+    if (g.sigev_notify != G_SIGEV_NONE &&
+        (g.sigev_notify != G_SIGEV_SIGNAL || g.sigev_signo == 32 || g.sigev_signo == 33))
+        return emu_unsupported(c, "mq_notify sigev_notify", (u64)(u32)g.sigev_notify,
+                               g.sigev_notify == G_SIGEV_SIGNAL ? "libc-internal signal" : NULL,
+                               -EINVAL);
+    struct sigevent sev;
+    memset(&sev, 0, sizeof sev);
+    sev.sigev_notify = (int)g.sigev_notify;
+    sev.sigev_signo = (int)g.sigev_signo;
+    sev.sigev_value.sival_ptr = (void *)(uintptr_t)g.sigev_value;
+    long r = syscall(SYS_mq_notify, (int)a0, &sev);
+    return r < 0 ? host_err() : 0;
+}
+
+SYSDEF(mq_getsetattr) {
+    u8 nw[G_MQ_ATTR_SZ], old[G_MQ_ATTR_SZ];
+    if (a1 && copy_from_guest(c, nw, a1, sizeof nw) < 0) return (u64)(s64)-EFAULT;
+    long r = syscall(SYS_mq_getsetattr, (int)a0, a1 ? nw : NULL, a2 ? old : NULL);
+    if (r < 0) return host_err();
+    if (a2 && copy_to_guest(c, a2, old, sizeof old) < 0) return (u64)(s64)-EFAULT;
+    return 0;
 }

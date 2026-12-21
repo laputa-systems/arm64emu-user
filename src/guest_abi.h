@@ -182,6 +182,11 @@
 #define G_NR_gettid            178
 #define G_NR_sysinfo           179
 #define G_NR_mq_open           180
+#define G_NR_mq_unlink         181
+#define G_NR_mq_timedsend      182
+#define G_NR_mq_timedreceive   183
+#define G_NR_mq_notify         184
+#define G_NR_mq_getsetattr     185
 #define G_NR_msgget            186
 #define G_NR_msgctl            187
 #define G_NR_msgrcv            188

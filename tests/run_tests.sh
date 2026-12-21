@@ -2877,6 +2877,12 @@ check_fixture ioctlorder $'pipe_tcsets=-1 errno=25\npipe_tiocswinsz=-1 errno=25\
 # untouched), tee(2) between pipes, and the pty exclusive-mode ioctls.
 # Self-checking: qemu-user answers several of the clock rows itself. The
 # expected output is a real kernel's.
+# POSIX message queues through the raw syscalls (attributes, priority order,
+# full and empty queues, deadlines, notification registration, unlink), the
+# invalid-index SIOCGIFNAME, chroot's lookup errors ahead of EPERM,
+# remap_file_pages on a private mapping and vmsplice both ways. Self-checking;
+# the expected output is a real kernel's.
+check_fixture posixmq $'open=0\nopen_excl=-1 errno=17\nopen_missing=-1 errno=2\ngetattr=0\nattr: flags_nonblock=1 maxmsg=2 msgsize=16 curmsgs=0\nsend_lo=0\nsend_hi=0\nsend_full=-1 errno=11\nsend_big=-1 errno=90\nsend_prio=-1 errno=22\nsend_bad_ptr=-1 errno=14\nrecv_small=-1 errno=90\nrecv1=4\nrecv1: high prio=9\nrecv2=3\nrecv2: low\nrecv_empty=-1 errno=11\nsetattr_block=0\nold_nonblock=1\nrecv_deadline=-1 errno=110\nrecv_badns=-1 errno=22\nnotify_none=0\nnotify_busy=-1 errno=16\nnotify_clear=0\nnotify_bad=-1 errno=14\nsend_badfd=-1 errno=9\nunlink=0\nunlink_again=-1 errno=2\nifname_0=-1 errno=19\nifname_-1=-1 errno=19\nifname_99999=-1 errno=19\nchroot_missing=-1 errno=2\nchroot_file=-1 errno=20\nchroot_dir=-1 errno=1\nremap_private_anon=-1 errno=22\nremap_prot=-1 errno=22\nvmsplice_to_pipe=8\nvmsplice_from_pipe=7\nfrom_pipe: vm|splic\nvmsplice_not_pipe=-1 errno=9\ndone'
 check_fixture settime $'realtime=-1 errno=1\nrealtime_bad_nsec=-1 errno=22\nrealtime_negative=-1 errno=22\nrealtime_null=-1 errno=14\nmonotonic=-1 errno=22\nmonotonic_null=-1 errno=22\nboottime=-1 errno=22\nprocess_cputime=-1 errno=22\nthread_cputime=-1 errno=22\nunknown_clock_99=-1 errno=22\nsettimeofday=-1 errno=1\nsettimeofday_bad_usec=-1 errno=22\nsettimeofday_tz=-1 errno=1\nsettimeofday_bad_tz=-1 errno=1\nsettimeofday_null_null=-1 errno=1\nrealtime_untouched=1\ntee: w=7 t=7 a=teedata/7 b=teedata/7\ntee_from_non-pipe=-1 errno=22\ntiocexcl=0\ntiocgexcl=0\nexcl_state=1\ntiocnxcl=0\nexcl_state_after=0\ntiocexcl_non-tty=-1 errno=25\ndone'
 # AT_EXECFN and comm: the path execve was GIVEN, not the one it resolved to.
 # Through a symlink, a relative path or a script a kernel keeps the name as

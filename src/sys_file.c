@@ -4422,11 +4422,11 @@ static int mnt_operand(CPU *c, u64 va, unsigned rflags, PathPin *pin,
  * current namespace (honoring any existing chroot, so nesting composes) to a
  * canonical namespace-absolute path stored in m->chroot_base; subsequent
  * absolute paths, "..", and absolute symlinks re-root there (path.c). Gated on
- * fake-root, matching the kernel's CAP_SYS_CHROOT. Per POSIX, cwd is NOT changed
+ * fake-root, matching the kernel's CAP_SYS_CHROOT, which it checks after the
+ * lookup (ENOENT and ENOTDIR come first). Per POSIX, cwd is NOT changed
  * (the classic footgun: programs do chroot(x); chdir("/")). */
 SYSDEF(chroot) {
     struct Machine *m = c->m;
-    if (!fake_root(m)) return (u64)(s64)-EPERM;
     PathPin pin;
     char canon[PATH_MAX];
     int r = mnt_operand(c, a0, 0, &pin, canon, NULL);
@@ -4437,6 +4437,7 @@ SYSDEF(chroot) {
     path_unpin(&pin);
     if (sr < 0) return e;
     if (!S_ISDIR(st.st_mode)) return (u64)(s64)-ENOTDIR;
+    if (!fake_root(m)) return (u64)(s64)-EPERM;
     croot_set(m, canon);
     return 0;
 }
@@ -5959,6 +5960,68 @@ SYSDEF(tee) {
     n = tee((int)a0, (int)a1, len, (unsigned)a3);
 #endif
     return n < 0 ? host_err() : (u64)n;
+}
+
+/* vmsplice(fd, iov, nr_segs, flags): the guest's buffers are not host
+ * memory, so they are staged in a private anonymous mapping and the host's
+ * vmsplice runs on that. Toward a pipe the kernel takes references to the
+ * staged pages, which outlive the munmap, so a guest write to its buffer
+ * after the call is not seen by the reader as it can be natively; from a pipe
+ * the bytes are copied back out. The kernel picks the direction by the
+ * descriptor's mode. */
+#define VMSPLICE_STAGE_MAX ((size_t)1 << 20)
+SYSDEF(vmsplice) {
+    u64 nseg = a2;
+    if (nseg > 1024 /*UIO_MAXIOV*/) return (u64)(s64)-EINVAL;
+    int fl = fcntl((int)a0, F_GETFL);
+    if (fl < 0) return host_err();
+    int to_pipe = (fl & O_ACCMODE) != O_RDONLY;
+    if (to_pipe && mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;
+    struct { u64 base, len; } gv[64];
+    size_t total = 0;
+    for (u64 i = 0; i < nseg && i < 64; i++) {
+        if (copy_from_guest(c, &gv[i], a1 + i * 16, 16) < 0) return (u64)(s64)-EFAULT;
+        if ((s64)gv[i].len < 0) return (u64)(s64)-EINVAL;
+        total += gv[i].len;
+    }
+    if (nseg > 64) return emu_unsupported(c, "vmsplice iovec count", nseg, NULL, -EINVAL);
+    if (total > VMSPLICE_STAGE_MAX) total = VMSPLICE_STAGE_MAX;
+    if (total == 0) {
+        long r = syscall(SYS_vmsplice, (int)a0, NULL, 0, (unsigned)a3);
+        return r < 0 ? host_err() : (u64)r;
+    }
+    long hps = sysconf(_SC_PAGESIZE);
+    size_t maplen = (total + (size_t)hps - 1) & ~((size_t)hps - 1);
+    u8 *stage = mmap(NULL, maplen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stage == MAP_FAILED) return (u64)(s64)-ENOMEM;
+    size_t have = 0;
+    if (to_pipe) {
+        for (u64 i = 0; i < nseg && have < total; i++) {
+            size_t n = gv[i].len < total - have ? gv[i].len : total - have;
+            if (n && copy_from_guest(c, stage + have, gv[i].base, n) < 0) break;
+            have += n;
+        }
+        if (have == 0) { munmap(stage, maplen); return (u64)(s64)-EFAULT; }
+    } else {
+        have = total;
+    }
+    struct iovec hv = { stage, have };
+    long r = syscall(SYS_vmsplice, (int)a0, &hv, 1, (unsigned)a3);
+    int e = errno;
+    u64 ret = r < 0 ? (u64)(s64)-e : (u64)r;
+    if (!to_pipe && r > 0) {
+        size_t off = 0;
+        for (u64 i = 0; i < nseg && off < (size_t)r; i++) {
+            size_t n = gv[i].len < (size_t)r - off ? gv[i].len : (size_t)r - off;
+            if (n && copy_to_guest(c, gv[i].base, stage + off, n) < 0) {
+                ret = off ? (u64)off : (u64)(s64)-EFAULT;
+                break;
+            }
+            off += n;
+        }
+    }
+    munmap(stage, maplen);
+    return ret;
 }
 
 SYSDEF(copy_file_range) {

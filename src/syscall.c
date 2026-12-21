@@ -28,7 +28,7 @@ SYSDEF(utimensat); SYSDEF(fsync); SYSDEF(fdatasync); SYSDEF(sendfile);
 SYSDEF(sync); SYSDEF(syncfs); SYSDEF(readahead);
 SYSDEF(mount); SYSDEF(pivot_root); SYSDEF(seccomp); SYSDEF(umount2);
 SYSDEF(fallocate); SYSDEF(statfs); SYSDEF(fstatfs); SYSDEF(truncate);
-SYSDEF(statx); SYSDEF(ppoll); SYSDEF(pselect6); SYSDEF(splice); SYSDEF(tee);
+SYSDEF(statx); SYSDEF(ppoll); SYSDEF(pselect6); SYSDEF(splice); SYSDEF(tee); SYSDEF(vmsplice);
 SYSDEF(copy_file_range); SYSDEF(flock); SYSDEF(faccessat2);
 SYSDEF(sync_file_range); SYSDEF(eventfd2);
 SYSDEF(inotify_init1); SYSDEF(inotify_add_watch); SYSDEF(inotify_rm_watch);
@@ -45,7 +45,9 @@ SYSDEF(mlock); SYSDEF(mlock2); SYSDEF(munlock); SYSDEF(mlockall);
 SYSDEF(shmget); SYSDEF(shmat); SYSDEF(shmdt); SYSDEF(shmctl);
 SYSDEF(semget); SYSDEF(semop); SYSDEF(semtimedop); SYSDEF(semctl);
 SYSDEF(msgget); SYSDEF(msgsnd); SYSDEF(msgrcv); SYSDEF(msgctl);
-SYSDEF(munlockall);
+SYSDEF(munlockall); SYSDEF(remap_file_pages);
+SYSDEF(mq_open); SYSDEF(mq_unlink); SYSDEF(mq_timedsend); SYSDEF(mq_timedreceive);
+SYSDEF(mq_notify); SYSDEF(mq_getsetattr);
 
 /* sys_proc.c */
 SYSDEF(exit); SYSDEF(exit_group); SYSDEF(getpid); SYSDEF(getppid);
@@ -157,6 +159,7 @@ static const struct {
     { G_NR_pselect6, sys_pselect6, "pselect6" },
     { G_NR_splice, sys_splice, "splice" },
     { G_NR_tee, sys_tee, "tee" },
+    { G_NR_vmsplice, sys_vmsplice, "vmsplice" },
     { G_NR_copy_file_range, sys_copy_file_range, "copy_file_range" },
     { G_NR_readlinkat, sys_readlinkat, "readlinkat" },
     { G_NR_newfstatat, sys_newfstatat, "newfstatat" },
@@ -216,6 +219,13 @@ static const struct {
     { G_NR_munlock, sys_munlock, "munlock" },
     { G_NR_mlockall, sys_mlockall, "mlockall" },
     { G_NR_munlockall, sys_munlockall, "munlockall" },
+    { G_NR_remap_file_pages, sys_remap_file_pages, "remap_file_pages" },
+    { G_NR_mq_open, sys_mq_open, "mq_open" },
+    { G_NR_mq_unlink, sys_mq_unlink, "mq_unlink" },
+    { G_NR_mq_timedsend, sys_mq_timedsend, "mq_timedsend" },
+    { G_NR_mq_timedreceive, sys_mq_timedreceive, "mq_timedreceive" },
+    { G_NR_mq_notify, sys_mq_notify, "mq_notify" },
+    { G_NR_mq_getsetattr, sys_mq_getsetattr, "mq_getsetattr" },
 
     { G_NR_exit, sys_exit, "exit" },
     { G_NR_exit_group, sys_exit_group, "exit_group" },
@@ -420,7 +430,7 @@ static const u16 quiet_enosys[] = {
     G_NR_map_shadow_stack, G_NR_lsm_get_self_attr, G_NR_lsm_set_self_attr,
     G_NR_lsm_list_modules,
     /* NUMA / memory placement */
-    G_NR_remap_file_pages, G_NR_mbind, G_NR_get_mempolicy, G_NR_set_mempolicy,
+    G_NR_mbind, G_NR_get_mempolicy, G_NR_set_mempolicy,
     G_NR_set_mempolicy_home_node,
 };
 
@@ -452,14 +462,13 @@ static const struct { u16 nr; const char *name; } sysname_extra[] = {
     { G_NR_lsm_set_self_attr, "lsm_set_self_attr" },
     { G_NR_map_shadow_stack, "map_shadow_stack" }, { G_NR_mbind, "mbind" },
     { G_NR_memfd_secret, "memfd_secret" }, { G_NR_mount_setattr, "mount_setattr" },
-    { G_NR_move_mount, "move_mount" }, { G_NR_mq_open, "mq_open" },
+    { G_NR_move_mount, "move_mount" },
     { G_NR_mseal, "mseal" },
     { G_NR_name_to_handle_at, "name_to_handle_at" }, { G_NR_openat2, "openat2" },
     { G_NR_open_tree, "open_tree" },
     { G_NR_pkey_mprotect, "pkey_mprotect" }, { G_NR_process_madvise, "process_madvise" },
     { G_NR_process_mrelease, "process_mrelease" },
     { G_NR_quotactl, "quotactl" }, { G_NR_reboot, "reboot" },
-    { G_NR_remap_file_pages, "remap_file_pages" },
     { G_NR_restart_syscall, "restart_syscall" }, { G_NR_rseq, "rseq" },
     { G_NR_sched_getattr, "sched_getattr" }, { G_NR_sched_setattr, "sched_setattr" },
     { G_NR_setdomainname, "setdomainname" }, { G_NR_set_mempolicy, "set_mempolicy" },
@@ -467,7 +476,7 @@ static const struct { u16 nr; const char *name; } sysname_extra[] = {
     { G_NR_statmount, "statmount" },
     { G_NR_swapoff, "swapoff" }, { G_NR_swapon, "swapon" },
     { G_NR_userfaultfd, "userfaultfd" },
-    { G_NR_vhangup, "vhangup" }, { G_NR_vmsplice, "vmsplice" },
+    { G_NR_vhangup, "vhangup" },
 };
 
 static void table_init(void) {
