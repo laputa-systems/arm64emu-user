@@ -12,3 +12,4 @@ SHA256_ALPINE_MINIROOTFS=ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e9
 # XSH tests that sync whole filesystems: their time is the host's dirty-page
 # backlog, not the program under test.
 XSH_EXCLUDE='test-uu-sync\.xsh::test_uu_sync_sync_(default|fs)|gnu_misc_sync'
+ALPINE_IMAGE=alpine:3.22@sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f

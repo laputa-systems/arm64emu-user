@@ -26,24 +26,21 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 150
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Fetch pinned corpus
         run: sh bench/corpus/fetch.sh "$CORPUS"
       - name: Build crabc-rs tests (Alpine aarch64, static musl)
-        run: |
-          docker run --rm -v "$CORPUS:$CORPUS" -v "$PWD/bench/corpus:/scripts:ro" \
-            alpine:3.22 sh /scripts/crabc-build.sh "$CORPUS"
-          sudo chown -R "$(id -u):$(id -g)" "$CORPUS"
+        run: sh bench/corpus/crabc-docker.sh "$CORPUS"
       - name: XSH (native)
         run: sh bench/corpus/xsh.sh native "$CORPUS" out/native "$XSH_STRIDE"
       - name: crabc-rs (native)
         if: always()
         run: sh bench/corpus/crabc.sh native "$CORPUS" out/native
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: crabc-bin
           path: /home/runner/work/_temp/corpus/crabc-bin
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: native-results
@@ -54,24 +51,23 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
       - name: Build
-        run: make -j"$(nproc)"
-      - name: Fetch pinned corpus and rootfs
-        run: |
-          sh bench/corpus/fetch.sh "$CORPUS"
-          sh bench/corpus/rootfs.sh "$RUNNER_TEMP/rootfs"
-      - uses: actions/download-artifact@v4
+        run: make -j4
+      - name: Fetch pinned corpus
+        run: sh bench/corpus/fetch.sh "$CORPUS"
+      - name: Fetch pinned rootfs
+        run: sh bench/corpus/rootfs.sh "$RUNNER_TEMP/rootfs"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: crabc-bin
           path: /home/runner/work/_temp/corpus/crabc-bin
-      - run: chmod +x "$CORPUS"/crabc-bin/*
       - name: XSH (arm64chroot --strict)
         run: sh bench/corpus/xsh.sh chroot "$CORPUS" out/chroot "$XSH_STRIDE" "$RUNNER_TEMP/rootfs" "$PWD/arm64chroot"
       - name: crabc-rs (arm64chroot --strict)
         if: always()
         run: sh bench/corpus/crabc.sh chroot "$CORPUS" out/chroot "$RUNNER_TEMP/rootfs" "$PWD/arm64chroot"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: always()
         with:
           name: native-results
@@ -79,7 +75,7 @@ jobs:
       - name: Compare
         if: always()
         run: sh bench/corpus/compare.sh out/native out/chroot >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: chroot-results
