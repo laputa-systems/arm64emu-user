@@ -354,6 +354,7 @@
 #define G_HWCAP_ASIMDDP (1u << 20)  /* FEAT_DotProd: SDOT/UDOT */
 #define G_HWCAP_SHA512  (1u << 21)
 #define G_HWCAP_ASIMDFHM (1u << 23) /* FEAT_FHM: FMLAL/FMLSL */
+#define G_HWCAP_DIT     (1u << 24)  /* FEAT_DIT: PSTATE.DIT (sysreg.c) */
 #define G_HWCAP_ILRCPC  (1u << 26)  /* FEAT_LRCPC2: LDAPUR/STLUR */
 #define G_HWCAP_FLAGM   (1u << 27)  /* FEAT_FLAGM: CFINV/RMIF/SETF8/16 */
 #define G_HWCAP2_FLAGM2 (1u << 7)   /* FEAT_FLAGM2: AXFLAG/XAFLAG */

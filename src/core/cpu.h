@@ -13,6 +13,7 @@ struct Machine;
 #define PS_Z (1u << 30)
 #define PS_C (1u << 29)
 #define PS_V (1u << 28)
+#define PS_DIT (1u << 24)
 
 /* DAIF mask bits (as in PSTATE/SPSR bits [9:6]). */
 #define PS_D (1u << 9)
@@ -44,6 +45,7 @@ typedef struct CPU {
     u32 daif;         /* uses PS_D/A/I/F bit positions */
     u8  el;           /* current exception level 0..3 (we implement 0,1; minimal 2) */
     u8  sp_sel;       /* SPSel: 0 => SP_EL0, 1 => SP_ELx */
+    u8  dit;          /* PSTATE.DIT (FEAT_DIT); timing is not modelled */
 
     /* Banked stack pointers SP_EL0..SP_EL3 */
     u64 sp_el[4];

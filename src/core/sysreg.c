@@ -41,7 +41,7 @@ static u64 timer_count(CPU *c, bool virt) {
  * at EL0: EL1's own registers, TLB and address-translation maintenance,
  * set/way and invalidate-only cache operations, SPSel/PAN/UAO, SYSL, the
  * debug registers, the counter and timers CNTKCTL_EL1 keeps from it, and the
- * registers of features this CPU does not implement (DIT, SSBS, TCO, RNDR,
+ * registers of features this CPU does not implement (SSBS, TCO, RNDR,
  * ...). The ID registers (op1 0, CRn 0) too: EL0 sees them only as the kernel
  * chooses to present them, by emulating the MRS it traps. */
 static bool el0_allowed(CPU *c, unsigned L, unsigned op0, unsigned op1,
@@ -51,6 +51,7 @@ static bool el0_allowed(CPU *c, unsigned L, unsigned op0, unsigned op1,
     case 0:                                  /* MSR (immediate) */
         if (L || CRn != 4 || Rt != 31) return false;
         if (op1 == 0 && CRm == 0 && op2 <= 2) return true;  /* CFINV, XAFLAG, AXFLAG */
+        if (op1 == 3 && op2 == 2) return true;              /* DIT */
         if (op1 == 3 && (op2 == 6 || op2 == 7))             /* DAIFSet, DAIFClr */
             return (sctlr & SCTLR_UMA) != 0;
         return false;
@@ -65,6 +66,7 @@ static bool el0_allowed(CPU *c, unsigned L, unsigned op0, unsigned op1,
     }
     switch (KEY(3, op1, CRn, CRm, op2)) {
     case KEY(3,3,4,2,0):                     /* NZCV */
+    case KEY(3,3,4,2,5):                     /* DIT */
     case KEY(3,3,4,4,0):                     /* FPCR */
     case KEY(3,3,4,4,1):                     /* FPSR */
     case KEY(3,3,13,0,2):                    /* TPIDR_EL0 */
@@ -103,6 +105,8 @@ static void msr_immediate(CPU *c, u32 insn) {
     } else if (op1 == 0 && crm == 0 && op2 == 2) {  /* AXFLAG (FEAT_FLAGM2): x86-style CF/ZF */
         unsigned zf = !!(c->nzcv & PS_Z), cf = !!(c->nzcv & PS_C), vf = !!(c->nzcv & PS_V);
         c->nzcv = ((zf || vf) ? PS_Z : 0) | ((cf && !vf) ? PS_C : 0);
+    } else if (op1 == 3 && op2 == 2) {          /* DIT */
+        c->dit = crm & 1;
     } else if (op1 == 3 && op2 == 6) {          /* DAIFSet */
         c->daif |= (u32)(crm & 0xf) << 6;
     } else if (op1 == 3 && op2 == 7) {          /* DAIFClr */
@@ -111,7 +115,7 @@ static void msr_immediate(CPU *c, u32 insn) {
                     crm, (unsigned long long)c->cur_insn_pc);
         c->daif &= ~((u32)(crm & 0xf) << 6);
     }
-    /* PAN/UAO/DIT/etc: ignored */
+    /* PAN/UAO/etc: ignored */
 }
 
 static void sys_op(CPU *c, u32 insn, unsigned op1, unsigned CRn, unsigned CRm,
@@ -144,7 +148,7 @@ static u64 mrs_value(CPU *c, unsigned key) {
         case KEY(3,0,0,0,6): v = 0; break;                   /* REVIDR_EL1 */
         case KEY(3,3,0,0,1): v = 0x8444c004; break;          /* CTR_EL0 */
         case KEY(3,3,0,0,7): v = 4; break;                   /* DCZID_EL0: BS=4 (64B), DZP=0 */
-        case KEY(3,0,0,4,0): v = 0x110011; break;            /* ID_AA64PFR0_EL1: EL0/EL1=AArch64 only (no A32/T32 decoder), FP[19:16]=1 & AdvSIMD[23:20]=1 (FEAT_FP16, half-precision arith implemented in exec_fpsimd.c) */
+        case KEY(3,0,0,4,0): v = 0x1000000110011ULL; break;  /* ID_AA64PFR0_EL1: EL0/EL1=AArch64 only (no A32/T32 decoder), FP[19:16]=1 & AdvSIMD[23:20]=1 (FEAT_FP16, half-precision arith implemented in exec_fpsimd.c), DIT[51:48]=1 */
         case KEY(3,0,0,4,1): v = 0; break;                   /* ID_AA64PFR1_EL1 */
         case KEY(3,0,0,5,0): v = 0x10305106; break;          /* ID_AA64DFR0_EL1 (QEMU cortex-a57) */
         case KEY(3,0,0,5,1): v = 0; break;                   /* ID_AA64DFR1_EL1 */
@@ -182,6 +186,7 @@ static u64 mrs_value(CPU *c, unsigned key) {
         case KEY(3,0,4,2,0): v = c->sp_sel; break;           /* SPSel */
         case KEY(3,3,4,2,0): v = c->nzcv & 0xf0000000; break;/* NZCV */
         case KEY(3,3,4,2,1): v = c->daif & (PS_D|PS_A|PS_I|PS_F); break; /* DAIF */
+        case KEY(3,3,4,2,5): v = c->dit ? PS_DIT : 0; break;  /* DIT */
         case KEY(3,3,4,4,0): v = c->fpcr; break;             /* FPCR */
         case KEY(3,3,4,4,1):                                 /* FPSR */
             if (fpsr_sync) fpsr_sync(c);                     /* fold pending flags */
@@ -252,6 +257,7 @@ static void do_msr(CPU *c, unsigned key, unsigned Rt) {
         case KEY(3,0,4,2,0): c->sp_sel = v & 1; break;                 /* SPSel */
         case KEY(3,3,4,2,0): c->nzcv = (u32)(v & 0xf0000000); break;   /* NZCV */
         case KEY(3,3,4,2,1): c->daif = (u32)(v & (PS_D|PS_A|PS_I|PS_F)); break; /* DAIF */
+        case KEY(3,3,4,2,5): c->dit = (v & PS_DIT) != 0; break;        /* DIT */
         case KEY(3,3,4,4,0): c->fpcr = (u32)v; break;                  /* FPCR */
         case KEY(3,3,4,4,1):                                           /* FPSR */
             if (fpsr_sync) fpsr_sync(c);   /* discard pending host/soft flags */
