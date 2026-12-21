@@ -21,6 +21,33 @@ permissions:
   contents: read
 
 jobs:
+  # --kernel-paths needs the emulator to be the root of a mount namespace it
+  # can create unprivileged. Records whether this runner allows that as it
+  # ships, and with the AppArmor userns restriction lifted.
+  userns-probe:
+    name: userns probe (x86_64 host)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Refresh the package index
+        run: sudo apt-get update
+
+      - name: Install bubblewrap
+        run: sudo apt-get install -y --no-install-recommends bubblewrap
+
+      - name: Probe as the runner ships
+        run: |
+          sysctl kernel.apparmor_restrict_unprivileged_userns || true
+          if unshare -Urm sh -c 'mount -t tmpfs t /mnt'; then echo "shipped: unshare+mount ok"; else echo "shipped: unshare+mount FAILED"; fi
+          if bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc --dev /dev --tmpfs /mnt true; then echo "shipped: bwrap ok"; else echo "shipped: bwrap FAILED"; fi
+
+      - name: Probe with the AppArmor userns restriction lifted
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          unshare -Urm sh -c 'mount -t tmpfs t /mnt'
+          bwrap --unshare-user --unshare-pid --ro-bind / / --proc /proc --dev /dev --tmpfs /mnt true
+          echo "lifted: unshare+mount and bwrap ok"
+
   build-test:
     name: build + test (x86_64 host)
     runs-on: ubuntu-24.04
