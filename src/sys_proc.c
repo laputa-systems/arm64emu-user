@@ -4537,6 +4537,17 @@ SYSDEF(prctl) {
         case G_PR_GET_TAGGED_ADDR_CTRL:
             if (a1 || a2 || a3 || a4) return (u64)(s64)-EINVAL;
             return g_tls.tagged_addr_ctrl;
+        /* Yama's exception to ptrace_scope (yama_task_prctl). Guest ptrace is
+         * the emulator's own (ptracetab.c), which no ptrace_scope restricts,
+         * so there is nothing to record: the answer is a Yama kernel's, 0 for
+         * clearing and for PR_SET_PTRACER_ANY, and otherwise 0 only when the
+         * argument, read as a pid_t, names a task (a zombie still does). */
+        case G_PR_SET_PTRACER: {
+            if (a1 == 0 || a1 == G_PR_SET_PTRACER_ANY) return 0;
+            pid_t pid = (pid_t)(s32)a1;
+            if (pid <= 0 || (kill(pid, 0) < 0 && errno == ESRCH)) return (u64)(s64)-EINVAL;
+            return 0;
+        }
         default:
             return emu_unsupported(c, "prctl option", (u64)(u32)op, NULL, -EINVAL);
     }
