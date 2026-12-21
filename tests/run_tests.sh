@@ -3020,7 +3020,7 @@ check_fixture execorder $'nonelf_big=e2big\nnonelf_small=enoexec\nscript_big=e2b
 # guest's limit entirely (it answers 0/0/1/0/0 here). The bands were measured
 # against a real kernel with this same program built for the host.
 check_fixture stackrlimit $'tiny=1\nsmall=1\ndefault=1\nlarge=1\nscales=1\ndone'
-check_fixture sigdisp $'forked: ign=0000000000001000 cgt=0000000000004000\ninstalled: ign=0000000000001800 cgt=0000000000000201\nafter resethand: ign=0000000000001800 cgt=0000000000000200\nafter exec: ign=0000000000001800 cgt=0000000000000000\nexit=0\ndone'
+check_fixture procsigdisp $'forked: ign=0000000000001000 cgt=0000000000004000\ninstalled: ign=0000000000001800 cgt=0000000000000201\nafter resethand: ign=0000000000001800 cgt=0000000000000200\nafter exec: ign=0000000000001800 cgt=0000000000000000\nexit=0\ndone'
 # A stack grows down to meet a fault in the hole below it (mem.c,
 # as_stack_grow): the main stack from the kernel's initial size to whatever
 # RLIMIT_STACK is at the fault, and a MAP_GROWSDOWN mapping within the guard

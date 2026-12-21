@@ -1,86 +1,174 @@
-/* Another process's signal dispositions in its /proc/<pid>/status: SigIgn
- * and SigCgt name what that process ignores and catches. Under the emulator the
- * host's lines describe the emulator's own catchers, which catch nearly
- * everything; these are the guest's. Rows: a fork child before it has run
- * (what fork copied), after it installs and ignores, after an SA_RESETHAND
- * handler has run once, and after it execs (handlers reset, ignored stays).
- * Recorded natively. */
+/* Signal dispositions under CLONE_VM threads (src/signal.c). Two invariants
+ * that only a second guest thread can break, and that a bare kernel keeps for
+ * free -- so this is a fixture with the kernel's own answer written down, not a
+ * differential test: run the same program on the host and it prints the block
+ * below.
+ *
+ * held=  A host disposition is process-wide, but "has the guest blocked this
+ *        signal" used to be asked of the calling thread alone. A thread that
+ *        unblocked SIGTERM therefore put the host disposition back to SIG_DFL
+ *        while a sibling still had it blocked, and the next SIGTERM killed the
+ *        process where the kernel would have held it pending for that sibling.
+ *        The failure is the process dying here, so a regression prints nothing
+ *        at all.
+ *
+ * tuple= A disposition is four words installed together. rt_sigaction wrote
+ *        them straight into the shared table while a sibling could be reading
+ *        the same entry to deliver a signal, and the delivery reads SA_ONSTACK
+ *        at the top and the handler address at the bottom -- with a signal
+ *        frame built in between, which is a wide window. Caught mid-swap, the
+ *        handler of one disposition ran on the stack chosen by the other. Each
+ *        handler here knows which stack it belongs on, so it can say so. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <pthread.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
-#include <sys/wait.h>
 
-static int rdy[2], go[2];
+/* ---- held= ---- */
 
-static void field(pid_t k, const char *label) {
-    char path[64], buf[4096];
-    snprintf(path, sizeof path, "/proc/%d/status", (int)k);
-    FILE *f = fopen(path, "r");
-    if (!f) { printf("%s: open failed\n", label); return; }
-    char ign[32] = "?", cgt[32] = "?";
-    while (fgets(buf, sizeof buf, f)) {
-        if (!strncmp(buf, "SigIgn:", 7)) sscanf(buf + 7, "%31s", ign);
-        if (!strncmp(buf, "SigCgt:", 7)) sscanf(buf + 7, "%31s", cgt);
-    }
-    fclose(f);
-    printf("%s: ign=%s cgt=%s\n", label, ign, cgt);
+static sem_t ready, go, done;
+static pid_t sib_tid;
+static int   sib_pending = -1;
+
+static void napms(long ms) {
+    struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+    nanosleep(&ts, NULL);
 }
 
-static void on(int s) { (void)s; }
+static void *sibling(void *arg) {
+    sigset_t s;
 
-static void ready(void) { char b = 1; if (write(rdy[1], &b, 1) != 1) _exit(9); }
-static void wait_go(void) { char b; while (read(go[0], &b, 1) < 0) ; }
-static void wait_ready(void) { char b; while (read(rdy[0], &b, 1) < 0) ; }
-static void send_go(void) { char b = 1; if (write(go[1], &b, 1) != 1) exit(9); }
+    (void)arg;
+    sib_tid = (pid_t)syscall(SYS_gettid);
+    sigemptyset(&s);
+    sigaddset(&s, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &s, NULL);   /* held, not applied */
+    sem_post(&ready);
+    sem_wait(&go);
 
-int main(int argc, char **argv) {
-    if (argc > 2) {   /* the exec'd image: rdy and go are its argv */
-        rdy[1] = atoi(argv[1]);
-        go[0] = atoi(argv[2]);
-        ready();
-        wait_go();
-        _exit(0);
+    /* The signal was sent to this thread while it had SIGTERM blocked: it must
+     * be pending here, and the process must still be alive to say so. */
+    for (int i = 0; i < 400 && sib_pending != 1; i++) {
+        sigset_t p;
+        sigemptyset(&p);
+        if (sigpending(&p) == 0 && sigismember(&p, SIGTERM)) sib_pending = 1;
+        else napms(5);
     }
-    if (pipe(rdy) || pipe(go)) return 1;
-    signal(SIGTERM, on);
-    signal(SIGPIPE, SIG_IGN);
-    pid_t k = fork();
-    if (k == 0) {
-        wait_go();
-        struct sigaction sa;
-        memset(&sa, 0, sizeof sa);
-        sa.sa_handler = on;
-        sigaction(SIGUSR1, &sa, NULL);
-        sa.sa_flags = SA_RESETHAND;
-        sigaction(SIGHUP, &sa, NULL);
-        signal(SIGUSR2, SIG_IGN);
-        signal(SIGTERM, SIG_DFL);
-        ready();
-        wait_go();
-        raise(SIGHUP);
-        ready();
-        wait_go();
-        char a1[16], a2[16];
-        snprintf(a1, sizeof a1, "%d", rdy[1]);
-        snprintf(a2, sizeof a2, "%d", go[0]);
-        execl("/proc/self/exe", argv[0], a1, a2, (char *)NULL);
-        _exit(127);
+    if (sib_pending != 1) sib_pending = 0;
+    sem_post(&done);
+    return NULL;
+}
+
+/* ---- tuple= ---- */
+
+static volatile sig_atomic_t torn;
+static char *alt_lo, *alt_hi;
+static volatile sig_atomic_t stop_swapping;
+
+/* Installed with SA_ONSTACK: must run on the alternate stack. */
+static void on_alt(int s, siginfo_t *si, void *u) {
+    char here;
+    (void)s; (void)si; (void)u;
+    if (&here < alt_lo || &here >= alt_hi) torn = 1;
+}
+
+/* Installed without it: must not. */
+static void off_alt(int s, siginfo_t *si, void *u) {
+    char here;
+    (void)s; (void)si; (void)u;
+    if (&here >= alt_lo && &here < alt_hi) torn = 2;
+}
+
+static void *swapper(void *arg) {
+    struct sigaction a, b;
+
+    (void)arg;
+    memset(&a, 0, sizeof a);
+    a.sa_sigaction = on_alt;
+    a.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    memset(&b, 0, sizeof b);
+    b.sa_sigaction = off_alt;
+    b.sa_flags = SA_SIGINFO;
+    while (!stop_swapping) {
+        sigaction(SIGUSR1, &a, NULL);
+        sigaction(SIGUSR1, &b, NULL);
     }
-    field(k, "forked");
-    send_go();
-    wait_ready();
-    field(k, "installed");
-    send_go();
-    wait_ready();
-    field(k, "after resethand");
-    send_go();
-    wait_ready();
-    field(k, "after exec");
-    send_go();
-    int st;
-    waitpid(k, &st, 0);
-    printf("exit=%d\ndone\n", WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+    return NULL;
+}
+
+static const char *tuple_race(void) {
+    static char out[32];
+    struct sigaction a;
+    pthread_t sw;
+    stack_t ss;
+    size_t altsz = 4 * SIGSTKSZ;
+
+    alt_lo = mmap(NULL, altsz, PROT_READ | PROT_WRITE,
+                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (alt_lo == MAP_FAILED) return "nomap";
+    alt_hi = alt_lo + altsz;
+    ss.ss_sp = alt_lo;
+    ss.ss_size = altsz;
+    ss.ss_flags = 0;
+    if (sigaltstack(&ss, NULL) != 0) return "noaltstack";
+
+    /* One of the two must already be installed before the first raise, or the
+     * window before the swapper's first sigaction is a SIG_DFL SIGUSR1. */
+    memset(&a, 0, sizeof a);
+    a.sa_sigaction = on_alt;
+    a.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigaction(SIGUSR1, &a, NULL);
+    if (pthread_create(&sw, NULL, swapper, NULL) != 0) return "nothread";
+    for (int i = 0; i < 60000 && !torn; i++)
+        raise(SIGUSR1);
+    stop_swapping = 1;
+    pthread_join(sw, NULL);
+    if (!torn) return "ok";
+    snprintf(out, sizeof out, "torn%d", (int)torn);
+    return out;
+}
+
+int main(void) {
+    pthread_t sib;
+
+    setvbuf(stdout, NULL, _IONBF, 0);   /* a death mid-run must not eat what
+                                           was already printed */
+    sem_init(&ready, 0, 0);
+    sem_init(&go, 0, 0);
+    sem_init(&done, 0, 0);
+    if (pthread_create(&sib, NULL, sibling, NULL) != 0) {
+        printf("held=nothread\ntuple=skip\n");
+        return 1;
+    }
+    sem_wait(&ready);
+
+    /* This thread does not block SIGTERM -- it only touches its own mask, which
+     * is what re-mirrors the disposition. musl's raise() does exactly this
+     * around every signal it sends (block all, send, restore). */
+    sigset_t s;
+    sigemptyset(&s);
+    sigaddset(&s, SIGTERM);
+    pthread_sigmask(SIG_BLOCK, &s, NULL);
+    pthread_sigmask(SIG_UNBLOCK, &s, NULL);
+
+    /* Directed at the sibling, which has it blocked. */
+    if (syscall(SYS_tgkill, getpid(), sib_tid, SIGTERM) != 0) {
+        printf("held=nosig\ntuple=skip\n");
+        return 1;
+    }
+    napms(50);
+    sem_post(&go);
+    sem_wait(&done);
+    pthread_join(sib, NULL);
+    printf("held=%s\n", sib_pending == 1 ? "pending" : "lost");
+
+    printf("tuple=%s\n", tuple_race());
     return 0;
 }
