@@ -1,3 +1,32 @@
+# arm64emu-user (laputa-systems fork)
+
+Read the [Fleet Creed](https://github.com/laputa-systems/stuff/blob/main/docs/charter.md)
+(**Own the stack. Kill needless machinery. Prove it where it runs.**) and the
+[project charter](docs/charter.md) before design or priority decisions. Current
+scope, sequence and acceptance gates are in the [roadmap](docs/roadmap.md).
+
+## Fork rules
+
+These rules take precedence over the upstream guidance below where they differ.
+
+- Work on feature branches and merge through pull requests inside
+  `laputa-systems/arm64emu-user`, on green CI at the exact head commit.
+  Pushing those branches is allowed.
+- Commit messages use Conventional Commits (`type(scope): subject`), with the
+  upstream scopes (`syscall`, `jit`, `proc`, ...) as the scope.
+- Never open issues, pull requests, comments or discussions on
+  `sylirre/arm64emu-user`. Draft upstream reports under
+  `docs/upstream-drafts/`; posting one needs the owner's consent for that post.
+- Keep the upstream `LICENSE` and `NOTICE`. The fork's files are Apache-2.0.
+- Never register the emulator with binfmt_misc. Invoke it by name.
+- Unsupported syscalls, sub-operations and ioctls must be visible. Never
+  answer one with a plausible errno and no report.
+- A regression test that fails on the base comes before each fix.
+- Heavy builds, suites and benchmarks on shared fleet hosts go through that
+  host's admission control.
+
+---
+
 # ARM64Chroot
 
 Guidelines for AI agents when working with this codebase.
