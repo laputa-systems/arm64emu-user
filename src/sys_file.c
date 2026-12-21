@@ -5614,9 +5614,14 @@ SYSDEF(statx) {
         path_unpin(&pin);
     }
     if (r < 0) return host_err();
-    u32 smask;
-    memcpy(&smask, buf, 4);                               /* stx_mask */
-    if ((smask & (G_STATX_MNT_ID | G_STATX_MNT_ID_UNIQUE)) && mcanon[0]) {
+    if (mcanon[0]) {
+        /* Linux answers the mount on every statx, whatever was asked, as the
+         * unique ID when that was requested; the fstat fallback has none. */
+        u32 smask;
+        memcpy(&smask, buf, 4);                           /* stx_mask */
+        smask &= ~(G_STATX_MNT_ID | G_STATX_MNT_ID_UNIQUE);
+        smask |= ((unsigned)a3 & G_STATX_MNT_ID_UNIQUE) ? G_STATX_MNT_ID_UNIQUE : G_STATX_MNT_ID;
+        memcpy(buf, &smask, 4);
         u64 mid = (u64)procfs_mount_id(c->m, mcanon);
         memcpy(buf + 144, &mid, 8);                       /* stx_mnt_id */
     }
