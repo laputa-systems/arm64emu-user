@@ -1,7 +1,8 @@
 /* POSIX message queues through the raw syscalls, the invalid-index
  * SIOCGIFNAME, an unprivileged chroot of a missing path, remap_file_pages on
  * private and anonymous mappings, and vmsplice both ways. Self-checking; the
- * expected output is a real kernel's, taken natively as uid 1000. */
+ * expected output is a real kernel's, taken natively as uid 1000.
+ * NEEDS-HOST-SYSCALL: mqueue */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
