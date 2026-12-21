@@ -570,6 +570,18 @@ typedef struct {
 #define G_O_NOFOLLOW  0100000
 #define G_O_DIRECT     0200000
 #define G_O_LARGEFILE 0400000
+#define G_O_CREAT      0100
+#define G_O_TRUNC      01000
+#define G_O_CLOEXEC    02000000
+#define G_O_PATH       010000000
+#define G_O_TMPFILE    020000000      /* __O_TMPFILE, without O_DIRECTORY */
+#define G_O_VALID      037777703      /* VALID_OPEN_FLAGS */
+#define G_RESOLVE_NO_XDEV       0x01  /* openat2 struct open_how.resolve */
+#define G_RESOLVE_NO_MAGICLINKS 0x02
+#define G_RESOLVE_NO_SYMLINKS   0x04
+#define G_RESOLVE_BENEATH       0x08
+#define G_RESOLVE_IN_ROOT       0x10
+#define G_RESOLVE_CACHED        0x20
 #define G_PIDFD_NONBLOCK 04000     /* pidfd_open: O_NONBLOCK, the same everywhere */
 
 #define G_AT_FDCWD             (-100)
