@@ -48,6 +48,7 @@
  * sys_misc.c). Machine is per-process memory, so the private forms apply. */
 #define FUTEX_WAIT_PRIVATE 128
 #define FUTEX_WAKE_PRIVATE 129
+#define GUEST_THREAD_HOST_STACK ((size_t)8 << 20)
 
 static void futex_wake_addr(CPU *c, u64 va);
 
@@ -1980,6 +1981,14 @@ SYSDEF(clone) {
         pthread_attr_t at;
         pthread_attr_init(&at);
         pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        /* A guest thread runs the whole emulator -- syscall handlers with
+         * several PATH_MAX buffers per frame, signal delivery, the JIT -- on
+         * this host stack, so its size cannot be left to the host libc: musl
+         * gives a thread 128 KiB, and a single openat through a --bind needs
+         * more than that (sys_openat alone holds ~78 KiB). 8 MiB is glibc's
+         * default (from RLIMIT_STACK), the size the suite has always run
+         * under; it is reserved address space, committed only as touched. */
+        pthread_attr_setstacksize(&at, GUEST_THREAD_HOST_STACK);
         /* Count the thread before it can run: the retired-backing quarantine
          * is drained only while this address space has one thread, so the
          * count must never lag behind reality. */
