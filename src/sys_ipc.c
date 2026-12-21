@@ -524,22 +524,53 @@ void shm_detach_all(struct Machine *m) {
 /* ---- POSIX message queues ----
  * A queue descriptor is a host descriptor (guest fd == host fd), so these are
  * forwarded to the host's raw syscalls: libc wrappers strip the name's leading
- * '/', which the guest's libc has already done. struct mq_attr, timespec and
- * the sigevent are the same LP64 layout on both sides, and O_CREAT is 0100 on
- * both. */
-#define G_MQ_ATTR_SZ 64
+ * '/', which the guest's libc has already done. O_CREAT is 0100 on both
+ * sides. struct mq_attr is eight longs in the kernel ABI, 32 bits each on a
+ * 32-bit host, and the guest's timeout, a GTimespec, is struct
+ * __kernel_timespec: a 32-bit host's plain mq_timed* calls take two 32-bit
+ * words instead, so it uses the time64 calls. */
 #define HARD_MSGSIZEMAX (16u << 20)
+
+typedef struct { long mq_flags, mq_maxmsg, mq_msgsize, mq_curmsgs, reserved[4]; } HostMqAttr;
+
+#if defined(SYS_mq_timedsend_time64) && __SIZEOF_LONG__ == 4
+#define HOST_MQ_TIMEDSEND SYS_mq_timedsend_time64
+#define HOST_MQ_TIMEDRECEIVE SYS_mq_timedreceive_time64
+#else
+#define HOST_MQ_TIMEDSEND SYS_mq_timedsend
+#define HOST_MQ_TIMEDRECEIVE SYS_mq_timedreceive
+#endif
+
+static int mq_attr_in(CPU *c, u64 va, HostMqAttr *h) {
+    s64 g[8];
+    if (copy_from_guest(c, g, va, sizeof g) < 0) return -EFAULT;
+    memset(h, 0, sizeof *h);
+    h->mq_flags = (long)g[0];
+    h->mq_maxmsg = (long)g[1];
+    h->mq_msgsize = (long)g[2];
+    h->mq_curmsgs = (long)g[3];
+    if ((s64)h->mq_maxmsg != g[1] || (s64)h->mq_msgsize != g[2]) return -EINVAL;
+    return 0;
+}
+
+static int mq_attr_out(CPU *c, u64 va, const HostMqAttr *h) {
+    s64 g[8] = { h->mq_flags, h->mq_maxmsg, h->mq_msgsize, h->mq_curmsgs };
+    return copy_to_guest(c, va, g, sizeof g) < 0 ? -EFAULT : 0;
+}
 
 SYSDEF(mq_open) {
     char name[PATH_MAX];
     long n = copy_str_from_guest(c, name, a0, sizeof name);
     if (n < 0) return (u64)(s64)n;
     int oflag = (int)a1;
-    u8 attr[G_MQ_ATTR_SZ];
-    if ((oflag & O_CREAT) && a3 && copy_from_guest(c, attr, a3, sizeof attr) < 0)
-        return (u64)(s64)-EFAULT;
+    HostMqAttr attr;
+    int use_attr = (oflag & O_CREAT) && a3;
+    if (use_attr) {
+        int e = mq_attr_in(c, a3, &attr);
+        if (e < 0) return (u64)(s64)e;
+    }
     long r = syscall(SYS_mq_open, name, oflags_g2h(oflag), (mode_t)a2,
-                     (oflag & O_CREAT) && a3 ? attr : NULL);
+                     use_attr ? &attr : NULL);
     if (r >= 0 && !fd_within_limit(c, (int)r)) return (u64)(s64)-EMFILE;
     return r < 0 ? host_err() : (u64)r;
 }
@@ -552,21 +583,13 @@ SYSDEF(mq_unlink) {
     return r < 0 ? host_err() : 0;
 }
 
-static int mq_timeout_in(CPU *c, u64 va, struct timespec *ts) {
-    s64 g[2];
-    if (copy_from_guest(c, g, va, sizeof g) < 0) return -EFAULT;
-    ts->tv_sec = (time_t)g[0];
-    ts->tv_nsec = (long)g[1];
-    return 0;
-}
-
 /* The message is copied only after the kernel's own checks would pass it, so a
  * guest buffer that cannot be read reaches the host as NULL and faults in the
  * kernel's order (after EBADF and EMSGSIZE). */
 SYSDEF(mq_timedsend) {
-    struct timespec ts, *tp = NULL;
+    GTimespec ts, *tp = NULL;
     if (a4) {
-        if (mq_timeout_in(c, a4, &ts) < 0) return (u64)(s64)-EFAULT;
+        if (copy_from_guest(c, &ts, a4, sizeof ts) < 0) return (u64)(s64)-EFAULT;
         tp = &ts;
     }
     size_t len = (size_t)a2;
@@ -576,7 +599,7 @@ SYSDEF(mq_timedsend) {
         if (!buf) return (u64)(s64)-ENOMEM;
         if (copy_from_guest(c, buf, a1, len) < 0) { free(buf); buf = NULL; }
     }
-    long r = syscall(SYS_mq_timedsend, (int)a0, buf, len, (unsigned)a3, tp);
+    long r = syscall(HOST_MQ_TIMEDSEND, (int)a0, buf, len, (unsigned)a3, tp);
     int e = errno;
     free(buf);
     errno = e;
@@ -584,16 +607,16 @@ SYSDEF(mq_timedsend) {
 }
 
 SYSDEF(mq_timedreceive) {
-    struct timespec ts, *tp = NULL;
+    GTimespec ts, *tp = NULL;
     if (a4) {
-        if (mq_timeout_in(c, a4, &ts) < 0) return (u64)(s64)-EFAULT;
+        if (copy_from_guest(c, &ts, a4, sizeof ts) < 0) return (u64)(s64)-EFAULT;
         tp = &ts;
     }
     size_t len = (size_t)a2 < HARD_MSGSIZEMAX ? (size_t)a2 : HARD_MSGSIZEMAX;
     char *buf = len ? malloc(len) : NULL;
     if (len && !buf) return (u64)(s64)-ENOMEM;
     unsigned prio = 0;
-    long r = syscall(SYS_mq_timedreceive, (int)a0, buf, (size_t)a2 < len ? (size_t)a2 : len,
+    long r = syscall(HOST_MQ_TIMEDRECEIVE, (int)a0, buf, (size_t)a2 < len ? (size_t)a2 : len,
                      a3 ? &prio : NULL, tp);
     if (r < 0) {
         int e = errno;
@@ -629,10 +652,14 @@ SYSDEF(mq_notify) {
 }
 
 SYSDEF(mq_getsetattr) {
-    u8 nw[G_MQ_ATTR_SZ], old[G_MQ_ATTR_SZ];
-    if (a1 && copy_from_guest(c, nw, a1, sizeof nw) < 0) return (u64)(s64)-EFAULT;
-    long r = syscall(SYS_mq_getsetattr, (int)a0, a1 ? nw : NULL, a2 ? old : NULL);
+    HostMqAttr nw, old;
+    if (a1) {
+        s64 g[8];
+        if (copy_from_guest(c, g, a1, sizeof g) < 0) return (u64)(s64)-EFAULT;
+        memset(&nw, 0, sizeof nw);
+        nw.mq_flags = (long)g[0];
+    }
+    long r = syscall(SYS_mq_getsetattr, (int)a0, a1 ? &nw : NULL, a2 ? &old : NULL);
     if (r < 0) return host_err();
-    if (a2 && copy_to_guest(c, a2, old, sizeof old) < 0) return (u64)(s64)-EFAULT;
-    return 0;
+    return a2 && mq_attr_out(c, a2, &old) < 0 ? (u64)(s64)-EFAULT : 0;
 }
