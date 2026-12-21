@@ -324,6 +324,9 @@ struct L2Table;
 
 typedef struct AddrSpace {
     struct L2Table **l1;      /* [1 << (47-26)] L1 entries -> L2[1 << 14] */
+    u64 *l1map;               /* one bit per non-NULL l1[] entry, so teardown
+                               * visits the tables that exist rather than all
+                               * 2M slots (16 MiB) of l1 */
     struct L2Table *l2spare;  /* one emptied table, kept for the next mapping:
                                * a guest that unmaps and maps again inside the
                                * same 64 MiB would otherwise free and re-zero a
