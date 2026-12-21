@@ -536,11 +536,11 @@ static int canon_guest(const char *in, char *out) {
     return 0;
 }
 
-/* Parse and register a --bind mount "src:dst[:ro]": host directory src (realpath'd)
- * is exposed at absolute guest mount point dst; an optional trailing ":ro" (or
- * the default ":rw") marks it read-only. Host paths may not contain ':'. Fatal
- * on any malformed spec. */
-static void add_bind(struct Machine *m, const char *spec) {
+/* Parse a --bind mount "src:dst[:ro]": host directory src (realpath'd into
+ * host) is exposed at absolute guest mount point dst (canonical, into guest);
+ * an optional trailing ":ro" (or the default ":rw") marks it read-only. Host
+ * paths may not contain ':'. Fatal on any malformed spec. */
+static void parse_bind(const char *spec, char *host, char *guest, int *ro_out) {
     char buf[2 * PATH_MAX];
     if (strlen(spec) + 1 > sizeof buf) {
         fprintf(stderr, "arm64chroot: --bind '%s': too long\n", spec);
@@ -563,7 +563,6 @@ static void add_bind(struct Machine *m, const char *spec) {
         fprintf(stderr, "arm64chroot: --bind '%s': destination path must be absolute\n", spec);
         exit(2);
     }
-    char host[PATH_MAX], guest[PATH_MAX];
     if (!realpath(src, host)) {
         fprintf(stderr, "arm64chroot: --bind source path '%s': not found\n", src);
         exit(126);
@@ -580,6 +579,13 @@ static void add_bind(struct Machine *m, const char *spec) {
         fprintf(stderr, "arm64chroot: --bind '%s': cannot bind over guest root\n", spec);
         exit(2);
     }
+    *ro_out = ro;
+}
+
+static void add_bind(struct Machine *m, const char *spec) {
+    char host[PATH_MAX], guest[PATH_MAX];
+    int ro;
+    parse_bind(spec, host, guest, &ro);
     /* Register into the shared bind table (same path the runtime mount(2) uses). */
     /* A --bind source is a host path the invoker chose: nothing the guest can
      * rename lies above it, so all of it may be opened by name (path.c). And
@@ -684,20 +690,11 @@ static void kpath_enter_ns(struct Machine *m) {
     if (!r && (r = bind_into("/proc", root, "/proc", 0)) == 0)
         r = bind_into("/dev", root, "/dev", 0);
     for (int k = 0; !r && k < n_bind_specs; k++) {
-        char buf[2 * PATH_MAX], host[PATH_MAX];
-        if (strlen(bind_specs[k]) + 1 > sizeof buf) { r = -ENAMETOOLONG; break; }
-        strcpy(buf, bind_specs[k]);
-        char *colon = strchr(buf, ':');
-        if (!colon || colon == buf) { r = -EINVAL; break; }
-        *colon = 0;
-        char *dst = colon + 1;
-        int ro = 0;
-        size_t dl = strlen(dst);
-        if (dl >= 3 && !strcmp(dst + dl - 3, ":ro")) { ro = 1; dst[dl - 3] = 0; }
-        else if (dl >= 3 && !strcmp(dst + dl - 3, ":rw")) dst[dl - 3] = 0;
-        if (dst[0] != '/' || !realpath(buf, host)) { r = -EINVAL; break; }
+        char host[PATH_MAX], guest[PATH_MAX];
+        int ro;
+        parse_bind(bind_specs[k], host, guest, &ro);
         step = bind_specs[k];
-        r = bind_into(host, root, dst, ro);
+        r = bind_into(host, root, guest, ro);
     }
     if (!r) {
         step = "pivot_root";
