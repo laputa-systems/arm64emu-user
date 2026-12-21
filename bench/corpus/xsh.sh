@@ -5,8 +5,9 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/pins.sh"
-mode=$1 C=$2 out=$3 stride=${4:-10}
-mkdir -p "$out"
+mode=$1 C=$2 stride=${4:-10}
+mkdir -p "$3"
+out=$(cd "$3" && pwd)
 B=$C/xsh-bin
 S=$C/xsh-src
 list=$B/xsht.x64
