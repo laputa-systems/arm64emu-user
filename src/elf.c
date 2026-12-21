@@ -229,6 +229,7 @@ void elf_hwcaps(u64 *hwcap, u64 *hwcap2) {
              G_HWCAP_ASIMDRDM | G_HWCAP_JSCVT | G_HWCAP_FCMA |
              G_HWCAP_LRCPC | G_HWCAP_ILRCPC |    /* LDAPR + LDAPUR/STLUR */
              G_HWCAP_ASIMDDP | G_HWCAP_ASIMDFHM | G_HWCAP_FLAGM |
+             G_HWCAP_DIT |                       /* PSTATE.DIT (sysreg.c) */
              G_HWCAP_CPUID;                      /* EL0 ID-register MRS (loop.c) */
     *hwcap2 = G_HWCAP2_FLAGM2 |
               G_HWCAP2_MOPS;                     /* CPYx/SETx (decode.c) */
