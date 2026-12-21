@@ -110,6 +110,14 @@ struct ProcEnt {
      * and a count that were true together. */
     u32 seccomp;                 /* mode << 16 | filter count */
 
+    /* The owner's guest signal dispositions, for another process reading its
+     * /proc/<pid>/status SigIgn and SigCgt (sys_procfs.c): the host's lines
+     * describe the emulator's own catchers. Owner-written, with a seqlock of
+     * their own because the two words are read as one; sd_seq 0 means never
+     * published. */
+    u32 sd_seq;
+    u64 sd_ign, sd_cgt;
+
     /* The owner's address-space sizes and image spans, for another process
      * reading its /proc/<pid>/{statm,stat} (sys_procfs.c). Inside the seqlock,
      * because unlike `seccomp` this is a block of words that must be read as
@@ -3759,6 +3767,47 @@ int proctab_seccomp_get(s32 pid, u8 *mode, u32 *nfilters) {
     if (mode) *mode = (u8)(w >> 16);
     if (nfilters) *nfilters = w & 0xffff;
     return 1;
+}
+
+static void sigdisp_write(struct ProcEnt *e, u64 ign, u64 cgt) {
+    u32 s = __atomic_load_n(&e->sd_seq, __ATOMIC_RELAXED) & ~1u;
+    __atomic_store_n(&e->sd_seq, s + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&e->sd_ign, ign, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->sd_cgt, cgt, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->sd_seq, s + 2, __ATOMIC_RELEASE);
+}
+
+void proctab_sigdisp_publish(u64 ign, u64 cgt) {
+    struct ProcEnt *e = own_entry();
+    if (e) sigdisp_write(e, ign, cgt);
+}
+
+/* The dispositions a fork child inherits, written into its reservation before
+ * it exists, as proctab_seccomp_seed does and for the same reason. */
+void proctab_sigdisp_seed(int slot, u64 ign, u64 cgt) {
+    if (!g_tab || slot < 0 || slot >= g_tab_n) return;
+    sigdisp_write(&g_tab[slot], ign, cgt);
+}
+
+/* Another process's ignored and caught sets. 0 when it has published none,
+ * where the host file's lines stand. */
+int proctab_sigdisp_get(s32 pid, u64 *ign, u64 *cgt) {
+    struct ProcEnt *e = resolve_entry(pid);
+    if (!e) return 0;
+    for (int try = 0; try < 8; try++) {
+        u32 s0 = __atomic_load_n(&e->sd_seq, __ATOMIC_ACQUIRE);
+        if (!s0) return 0;
+        if (s0 & 1) continue;
+        u64 i = __atomic_load_n(&e->sd_ign, __ATOMIC_RELAXED);
+        u64 c = __atomic_load_n(&e->sd_cgt, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&e->sd_seq, __ATOMIC_RELAXED) != s0) continue;
+        *ign = i;
+        *cgt = c;
+        return 1;
+    }
+    return 0;
 }
 
 /* Publish this process's non-guest host tasks, so that another process can
