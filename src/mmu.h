@@ -103,29 +103,11 @@ void tlb_flush_all(void);
  * BUS_ARM_COPY (BUS_GUARD_BEGIN/END). That one unwinds no further than the
  * helper it is written in, so nothing an outer frame holds is stranded, and
  * the helper reports the fault as EFAULT: what a kernel's own copy_to_user
- * does with a page past end-of-file.
- *
- * On 32-bit ARM Bionic the bracket must not use libc sigsetjmp: that
- * implementation cookie-mangles the LIVE sp register in place (eor sp, sp,
- * cookie ... stores ... eor back), so for a dozen instructions per call the
- * thread's stack pointer names unmapped memory. The bracket runs once per
- * run-loop iteration, and the ptrace kick net makes async signals constant
- * traffic, so a delivery inside that window was a per-minute event on an
- * armv7 Android 7 device -- and its kernel answered by killing the process
- * with a forced SIGSEGV (SI_KERNEL, fault addr 0: the signal-frame write
- * has nowhere to go). bus_setjmp/bus_longjmp are a plain callee-saved
- * save/restore that keeps a real stack pointer in sp at every instruction;
- * everywhere else they are libc sigsetjmp/siglongjmp with savemask 0. */
+ * does with a page past end-of-file. */
 struct CPU;
-#if defined(__arm__) && defined(__BIONIC__)
-typedef struct { u64 raw[14]; } BusJmpBuf;  /* r4-r11, sp, lr, fpscr, d8-d15 */
-int bus_setjmp(BusJmpBuf *jb);
-void bus_longjmp(BusJmpBuf *jb, int val) __attribute__((noreturn));
-#else
 typedef sigjmp_buf BusJmpBuf;
 #define bus_setjmp(jb)       sigsetjmp(*(jb), 0)
 #define bus_longjmp(jb, val) siglongjmp(*(jb), val)
-#endif
 extern __thread BusJmpBuf g_bus_jb;        /* engine bracket (loop.c) */
 extern __thread BusJmpBuf g_bus_copy_jb;   /* syscall-copy bracket (below) */
 extern __thread int g_bus_armed;

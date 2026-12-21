@@ -248,10 +248,6 @@ static void help(void) {
                         "including the calls a libc probes for and falls back "
                         "from. Without it each is reported once on stderr and "
                         "answered with an error. Same as A64_STRICT=1."},
-        {"-l, --link2symlink", "Emulate hardlinks with tracked symlinks where "
-                        "the host forbids link() (Android OS); also reads and "
-                        "keeps the hardlink groups a rootfs installed through "
-                        "proot (proot-distro) holds."},
         {"    --shared-proc", "Share synthesized /proc view between multiple "
                         "emulator sessions within same rootfs."},
         {"    --no-dev", "Disable the synthesized /dev."},
@@ -797,7 +793,6 @@ int main(int argc, char **argv)
             else if (!strcmp(n, "jit"))          { if (val) opt_no_value(arg); g_jit = 1; }
             else if (!strcmp(n, "no-predecode")) { if (val) opt_no_value(arg); g_predecode = 0; }
             else if (!strcmp(n, "strict"))       { if (val) opt_no_value(arg); m->strict = 1; }
-            else if (!strcmp(n, "link2symlink")) { if (val) opt_no_value(arg); m->link2symlink = 1; }
             else if (!strcmp(n, "shared-proc"))  { if (val) opt_no_value(arg); m->shared_proc = 1; }
             else if (!strcmp(n, "no-dev"))       { if (val) opt_no_value(arg); m->no_dev = 1; }
             else if (!strcmp(n, "no-proc"))      { if (val) opt_no_value(arg); m->no_proc = 1; }
@@ -817,7 +812,6 @@ int main(int argc, char **argv)
                 else if (c == 'v') version();
                 else if (c == 'd') { g_trace = 1; g_debug_hooks = 1; }
                 else if (c == 'j') g_jit = 1;
-                else if (c == 'l') m->link2symlink = 1;
                 else if (c == 'b') { add_bind(m, short_value("--bind", p, argv, argc, &i)); break; }
                 else if (c == 'E') { push_env(&extra_env, &n_extra, short_value("--env", p, argv, argc, &i)); break; }
                 else if (c == '0') { argv0 = short_value("--argv0", p, argv, argc, &i); break; }

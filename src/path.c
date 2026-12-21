@@ -669,28 +669,6 @@ int path_proc_magic(struct Machine *m, const char *canon, char *tgt, int *delete
     return 1;
 }
 
-#ifdef L2S_ENABLED
-/* Is this symlink target one of the emulated-hardlink schemes' own: proot's (an
- * absolute host path into an ".l2s." name) or ours (a bare ".l2s.<ino>" in the
- * same directory)? */
-static int l2s_member_target(const struct Machine *m, const char *tgt) {
-    if (l2s_unhost(m, tgt)) return 1;
-    if (strchr(tgt, '/') || strncmp(tgt, ".l2s.", 5) || !tgt[5]) return 0;
-    for (const char *p = tgt + 5; *p; p++)
-        if (*p < '0' || *p > '9') return 0;
-    return 1;
-}
-
-const char *l2s_unhost(const struct Machine *m, const char *tgt) {
-    if (tgt[0] != '/') return NULL;
-    const char *base = strrchr(tgt, '/') + 1;
-    if (strncmp(base, ".l2s.", 5) && strncmp(base, ".proot.l2s.", 11)) return NULL;
-    size_t rl = strlen(m->rootfs);
-    if (!rl) return tgt;                  /* the rootfs is "/": a guest path already */
-    if (strncmp(tgt, m->rootfs, rl) || tgt[rl] != '/') return NULL;   /* a whole component */
-    return tgt + rl;
-}
-#endif
 
 /* Strip the rootfs prefix from a host path in place, yielding the guest path.
  * Anonymous targets (pipe:[..]) and passthrough paths (/dev, /proc) don't
@@ -926,18 +904,12 @@ static const char *tmpfs_base(void) {
  * -- the synthesized /proc views, the MAP_SHARED|MAP_ANONYMOUS backing --
  * silently degraded there: every synthesized /proc open fell through to the
  * HOST file, so a guest under --fake-id read the emulator's own Uid, mount
- * table and environment. The Bionic raw-syscall split mirrors proctab.c (the
- * wrapper is only declared on newer API levels; the number is on the Android
- * allow-list), and a seccomp-trapped call comes back ENOSYS through the
+ * table and environment. A seccomp-trapped call comes back ENOSYS through the
  * SIGSYS net, landing in the same fallback. The name is a debugging label,
  * exactly as it is for a memfd. */
 int a64_anonfd(const char *name) {
     int fd;
-#if defined(__BIONIC__) && defined(SYS_memfd_create)
-    fd = (int)syscall(SYS_memfd_create, name, 1 /* MFD_CLOEXEC */);
-#else
     fd = memfd_create(name, MFD_CLOEXEC);
-#endif
     if (fd >= 0 || errno != ENOSYS) return fd;
     const char *base = tmpfs_base();
     if (!base) return -1;
@@ -2060,7 +2032,6 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         if (magic < 0) return magic;      /* guest process, no guest target */
         if (magic > 0 && (flags & PATH_NO_MAGICLINKS)) return -ELOOP;
         if (magic > 0 && scoped) return -EXDEV;
-        int hidden = 0;                   /* an emulated hardlink: no symlink to the guest */
         if (magic > 0 && gone) {
             /* Our cwd link, and the directory has been unlinked: the link
              * resolves to the inode, which no path names any more. Take the
@@ -2081,10 +2052,7 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
             tn = readlink(hostbuf, tgt, sizeof tgt - 1);
             if (tn < 0) continue;         /* not a symlink (or missing) */
             tgt[tn] = 0;
-#ifdef L2S_ENABLED
-            hidden = m->link2symlink && l2s_member_target(m, tgt);
-#endif
-            if (!hidden && (flags & PATH_NO_SYMLINKS)) return -ELOOP;
+            if (flags & PATH_NO_SYMLINKS) return -ELOOP;
             if (proc_zone_magic(hostbuf)) {
                 if (flags & PATH_NO_MAGICLINKS) return -ELOOP;
                 if (scoped) return -EXDEV;
@@ -2107,23 +2075,6 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
                 strcpy(tgt, gview);
                 tn = (ssize_t)strlen(tgt);
             }
-#ifdef L2S_ENABLED
-            else if (m->link2symlink && last && (flags & PATH_STOP_AT_L2S) &&
-                     l2s_member_target(m, tgt)) {
-                continue;     /* the hardlink's own name is where the walk ends */
-            } else if (m->link2symlink) {
-                /* A link proot's link2symlink made: an absolute HOST path into
-                 * the l2s directory, which re-rooting would prefix a second
-                 * time. Only that form is touched (l2s_unhost), and what
-                 * remains is walked like any guest path -- under the same
-                 * containment, whatever the text said. */
-                const char *gp = l2s_unhost(m, tgt);
-                if (gp && gp != tgt) {
-                    memmove(tgt, gp, strlen(gp) + 1);
-                    tn = (ssize_t)strlen(tgt);
-                }
-            }
-#endif
         }
         if (++nlinks > 40) return -ELOOP;
         /* Splice: target replaces the component; unprocessed remainder is
@@ -2138,7 +2089,7 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         canon_pop(canon);                 /* the link itself is replaced */
         if (--depth < trusted) trusted = depth;
         if (tgt[0] == '/') {              /* absolute link: re-root at chroot */
-            if ((flags & PATH_BENEATH) && !hidden) return -EXDEV;
+            if (flags & PATH_BENEATH) return -EXDEV;
             strcpy(canon, croot);
             depth = trusted = 0;
             if ((flags & PATH_NO_XDEV) && (r = path_mount_step(m, canon, &here)) < 0)

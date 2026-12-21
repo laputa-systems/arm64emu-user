@@ -286,112 +286,40 @@ done
 NEEDS_ORACLE=
 rm -f /tmp/t.bin
 
-# ---- -link2symlink: emulated hardlinks ----
-# The C loop above already ran this test with real hardlinks. Run it again with
-# the option on: under the android-sim build (which compiles the scheme in and
-# forces it) that exercises the symlink+backing emulation, and under every
-# other build the option is accepted but link(2) still reaches the host, so the
-# check stays valid either way. qemu is a usable oracle because the test asserts
-# only what both worlds must agree on -- names readable, directories reclaimable
-# -- and not st_nlink, which the scheme reports from its own bookkeeping.
-#
-# The "exchange" mode is run only here, and only with rootfs "/", because
-# renameat2 flags are filesystem-dependent: the dynamic comparison in the C
-# loop puts qemu on the host /tmp (tmpfs, which supports RENAME_EXCHANGE) and
-# the emulator on the rootfs /tmp, which on a stacked filesystem like ecryptfs
-# answers EINVAL — a difference in the filesystem, not in the emulator. Both
-# sides here see the same directory, which is why the mode can run at all.
-#
-# Why the three --link2symlink rows below may not run here, if they may not.
-# Both worlds are handed the same scratch directory ($A64_SCRATCH: $TMPDIR
-# first, then /tmp) -- the oracle inherits it, the emulator is given it with
-# -E, since it hands the guest a clean environment -- so the only thing that
-# stops them is a host whose answers cannot be compared with the recording's
-# at all. That is what the SAME-HOST-ONLY marker in each source says: these
-# ask the host FILESYSTEM about st_nlink, RENAME_EXCHANGE, xattrs and inotify,
-# and a recorded oracle's answers came from another one. The gate used to be
-# "is /tmp writable", which named the wrong reason on a host that simply keeps
-# its scratch somewhere else (Android), and kept the rows from running there
-# even with an oracle of its own.
-l2s_skip=
+# ---- renameat2 RENAME_EXCHANGE over hardlink groups ----
+# The C loop above runs hardlink_rename only in its default mode. The "exchange"
+# mode runs here, with rootfs "/", because renameat2 flags are
+# filesystem-dependent: the C loop puts qemu on the host /tmp (tmpfs, which
+# supports RENAME_EXCHANGE) and the emulator on the rootfs /tmp, which on a
+# stacked filesystem like ecryptfs answers EINVAL. Both sides here are handed
+# the same scratch directory ($A64_SCRATCH), so the comparison is about the
+# emulator, not the filesystem. It asks the host filesystem, so a recorded
+# oracle's answers (from another host) cannot be compared with it.
+xchg_skip=
 if [ "$ORACLE_KIND" = recorded ]; then
-    l2s_skip="same-host-only; the recorded oracle ran elsewhere"
+    xchg_skip="same-host-only; the recorded oracle ran elsewhere"
 elif [ ! -w "$A64_SCRATCH" ]; then
-    l2s_skip="no writable scratch directory on this host"
+    xchg_skip="no writable scratch directory on this host"
 elif [ "$A64_HOST_HARDLINK" = 0 ]; then
-    # The oracle makes real hardlinks; Android refuses an app link(2)
-    # altogether, which is what --link2symlink is for. The emulated scheme has
-    # nothing to be compared against there: the oracle dies with "link:
-    # Permission denied" where the emulator prints every row. Measured on the
-    # arm64 rig, which is also the host the /tmp gate used to stop by accident.
-    l2s_skip="the host refuses link(2), so the oracle has no real hardlink to compare with"
+    xchg_skip="the host refuses link(2)"
 fi
-if [ -x tests/c/l2s_rename_static.bin ] && [ -n "$l2s_skip" ]; then
-    skip=$((skip+1)); echo "SKIP c/l2s_rename(--link2symlink) ($l2s_skip)"
-elif [ -x tests/c/l2s_rename_static.bin ]; then
-    for mode in "" exchange; do
-        label="c/l2s_rename${mode:+ $mode}(--link2symlink)"
-        rec_have tests/c/l2s_rename_static.bin $mode || {
-            skip=$((skip+1)); echo "SKIP $label (not in the test pack)"; continue; }
-        out_q=$(TMPDIR="$A64_SCRATCH" oracle_run tests/c/l2s_rename_static.bin $mode 2>/dev/null); rc_q=$?
-        out_e=$(timeout -k 5 60 "$EMU" -E TMPDIR="$A64_SCRATCH" --link2symlink / tests/c/l2s_rename_static.bin $mode 2>/dev/null); rc_e=$?
+if [ -x tests/c/hardlink_rename_static.bin ]; then
+    label="c/hardlink_rename exchange"
+    if [ -n "$xchg_skip" ]; then
+        skip=$((skip+1)); echo "SKIP $label ($xchg_skip)"
+    elif ! rec_have tests/c/hardlink_rename_static.bin exchange; then
+        skip=$((skip+1)); echo "SKIP $label (not in the test pack)"
+    else
+        out_q=$(TMPDIR="$A64_SCRATCH" oracle_run tests/c/hardlink_rename_static.bin exchange 2>/dev/null); rc_q=$?
+        out_e=$(timeout -k 5 60 "$EMU" -E TMPDIR="$A64_SCRATCH" / tests/c/hardlink_rename_static.bin exchange 2>/dev/null); rc_e=$?
         if [ "$out_q" = "$out_e" ] && [ "$rc_q" = "$rc_e" ]; then
             pass=$((pass+1)); echo "PASS $label"
         else
             fail=$((fail+1)); echo "FAIL $label (qemu rc=$rc_q, ours rc=$rc_e)"
             diff <(echo "$out_q") <(echo "$out_e") | head -8 | sed 's/^/     /'
         fi
-    done
+    fi
 fi
-
-# ---- -link2symlink: the calls that are told not to follow the last name ----
-# The C loop above already ran both of these with real hardlinks. With the
-# option on under the android-sim build, every name of a group becomes a
-# symlink to a hidden backing file -- and the resolver only hides that from
-# callers that FOLLOW the final component. Everything that says "do not follow
-# this one" was left holding the stand-in symlink: access judged its 0777 mode
-# instead of the file's, open O_NOFOLLOW answered ELOOP, and utimensat,
-# fchownat, the l*xattr calls, inotify's IN_DONT_FOLLOW and execveat all worked
-# on the link while reporting success.
-#
-# The oracle's real hardlinks are the truth: "do not follow" is a no-op there,
-# because there is nothing to follow, and that is the answer the emulated group
-# owes. l2s_access carries its own controls (an ordinary symlink and a dangling
-# one, which must go on answering for themselves), so it states both halves of
-# the property -- and its NEEDS-ORACLE names faccessat2 (Linux 5.8), which it
-# asks through raw rather than through the libc wrapper, since that wrapper
-# emulates the flag over fstatat and fstatat is a call the emulator ALREADY
-# presents the backing through.
-for l2snf in l2s_access l2s_nofollow; do
-    L2SBIN="tests/c/${l2snf}_static.bin"
-    [ -x "$L2SBIN" ] || continue
-    if [ -n "$l2s_skip" ]; then
-        skip=$((skip+1))
-        echo "SKIP c/${l2snf}(--link2symlink) ($l2s_skip)"
-        continue
-    fi
-    rec_have "$L2SBIN" || {
-        skip=$((skip+1))
-        echo "SKIP c/${l2snf}(--link2symlink) (not in the test pack)"; continue; }
-    case $l2snf in l2s_access) NEEDS_ORACLE=faccessat2 ;; *) NEEDS_ORACLE= ;; esac
-    out_q=$(TMPDIR="$A64_SCRATCH" oracle_run "$L2SBIN" 2>/dev/null); rc_q=$?
-    out_e=$(timeout -k 5 60 "$EMU" -E TMPDIR="$A64_SCRATCH" --link2symlink / "$L2SBIN" 2>/dev/null); rc_e=$?
-    if [ "$out_q" = "$out_e" ] && [ "$rc_q" = "$rc_e" ]; then
-        pass=$((pass+1)); echo "PASS c/${l2snf}(--link2symlink)"
-    else
-        diff_verdict "c/${l2snf}(--link2symlink)" "$out_q" "$rc_q" "$out_e" "$rc_e" \
-                     "" "$L2SBIN"
-    fi
-    NEEDS_ORACLE=
-done
-
-# ---- -link2symlink: groups proot made (and the hostile layouts around them) ----
-# The emulated-hardlink scheme reads, presents and keeps a rootfs installed
-# through proot (proot-distro's). tests/l2s_proot.sh says what is asked and why;
-# it runs only where the scheme is compiled in (the android-sim build, which
-# the Makefile tells, or an Android host).
-. tests/l2s_proot.sh
-l2s_proot_suite
 
 # ---- System V shm: file-backed fallback tier ----
 # The shm tests already ran memfd-backed vs the qemu oracle in the C loop above.

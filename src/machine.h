@@ -456,8 +456,6 @@ struct Machine {
     u8 strict;                /* --strict / A64_STRICT=1: an unsupported syscall,
                                * sub-operation or ioctl ends the guest process
                                * (emu_unsupported) instead of answering it */
-    int link2symlink;         /* -link2symlink: emulate hardlinks with tracked
-                               * symlinks where the host forbids link() (Android) */
     u8 shared_proc;           /* -shared-proc: back the guest-PID registry with a
                                * named, per-rootfs shared file so ps/top see the
                                * guest processes of other emulator invocations */
@@ -1129,15 +1127,6 @@ void exec_close_image(int fd);
  * path. Returns 0 or -errno. */
 #define PATH_NOFOLLOW_LAST 1
 #define PATH_CREATING      2
-/* PATH_STOP_AT_L2S: end the walk AT a name of the emulated-hardlink scheme
- * (--link2symlink; a symlink to the host that is a regular file to the guest)
- * instead of following it, as a kernel's walk ends at a hardlink's own
- * dentry. What the walk reports is then the name the file was reached by --
- * what /proc/self/exe shows for it -- where a followed member would report
- * the hidden backing file. Only the exec's display path asks (do_execve): a
- * multicall binary made of hardlinks (uutils' coreutils) checks that the last
- * component of /proc/self/exe is the utility it was run as. */
-#define PATH_STOP_AT_L2S   4
 /* PATH_PARENTAT: the final component is a name the call makes, renames or
  * removes, which the kernel reaches by walking to its parent only
  * (filename_parentat). It is not followed even with a trailing slash, and the
@@ -1268,35 +1257,6 @@ void fdheld_fork_child(void);
 void fdheld_exec_clear(void);       /* past de_thread: nobody else's entries */
 extern __thread int g_fdwin_depth;  /* windows this thread is inside */
 
-/* The emulated-hardlink scheme (--link2symlink) is compiled where the host
- * needs it -- Android, which refuses link(2) -- or with -DA64_LINK2SYMLINK for
- * testing. Both sys_file.c (the scheme) and path.c (the walker's half of
- * reading a proot-made group) ask. */
-#if defined(__ANDROID__) || defined(A64_LINK2SYMLINK)
-#define L2S_ENABLED 1
-#endif
-
-#ifdef L2S_ENABLED
-/* path.c: the guest path a link2symlink symlink TARGET names, when the target
- * is the form proot writes -- an absolute HOST path, into the l2s directory
- * under the rootfs, ending in a ".l2s." / ".proot.l2s." name. proot records
- * the rootfs's own host path in every link it makes, and resolves it by
- * stripping that prefix; a guest walk that re-rooted such a target would
- * apply the prefix a second time and miss. Returns a pointer into `tgt` (the
- * path below the rootfs, or `tgt` itself where the rootfs is "/"), or NULL
- * when `tgt` is not that form -- which is every ordinary symlink, so nothing
- * else's target is ever reinterpreted. The result still goes through the
- * resolver like any guest path: this removes a prefix, nothing more. */
-const char *l2s_unhost(const struct Machine *m, const char *tgt);
-#endif
-
-/* -link2symlink (sys_file.c): if `p` names one of the emulated-hardlink
- * scheme's members, rewrite the pin to name the group's backing file instead,
- * so a caller that told the host not to follow the final component still
- * reaches the file the guest believes that name is. 1 when it rewrote the pin.
- * Always 0 where the scheme is not compiled in or not switched on, so call
- * sites need no #ifdef. */
-int  l2s_deref_pin(struct Machine *m, PathPin *p);
 void path_fd_spell(int fd, char *out);
 
 /* elf.c: open an image for exec through an already-resolved pin -- the

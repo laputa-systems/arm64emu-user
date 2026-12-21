@@ -723,11 +723,7 @@ int mfd_chmod_blocked(void) {
         int v = getenv("A64_MEMFD_CHMOD_FORCE_DENY") != NULL;
         if (!v) {
             fdwin_enter();   /* the probe memfd: ours, briefly (machine.h) */
-#if defined(__BIONIC__) && defined(SYS_memfd_create)
-            int p = (int)syscall(SYS_memfd_create, "a64-chmod-probe", 1 /*CLOEXEC*/);
-#else
             int p = memfd_create("a64-chmod-probe", MFD_CLOEXEC);
-#endif
             if (p >= 0) {                   /* no memfd_create: the tier's own
                                              * backing file takes a chmod fine */
                 struct stat ps;
@@ -794,19 +790,14 @@ void mfd_stat_fixup(struct Machine *m, int fd, struct stat *st) {
 SYSDEF(memfd_create) {
     /* MFD_* flag values are arch-uniform, the fd is 1:1. The kernel caps the
      * name at 249 chars, so a string that overflows the buffer would be its
-     * EINVAL anyway. Bionic only declares the wrapper on newer API levels;
-     * the raw syscall is on the Android 8 seccomp allow-list. */
+     * EINVAL anyway. */
     char name[512];
     long n = copy_str_from_guest(c, name, a0, sizeof name);
     if (n == -ENAMETOOLONG) return (u64)(s64)-EINVAL;
     if (n < 0) return (u64)(s64)n;
     int r = -1;
     if (!getenv("A64_MEMFD_FORCE_FILE")) {
-#if defined(__BIONIC__) && defined(SYS_memfd_create)
-        r = (int)syscall(SYS_memfd_create, name, (unsigned)a1);
-#else
         r = memfd_create(name, (unsigned)a1);
-#endif
         if (r >= 0) {
             /* The guest's soft RLIMIT_NOFILE, enforced where the descriptor is
              * handed over like every other fd creator's (sys.h): this was the
@@ -1045,15 +1036,7 @@ SYSDEF(capset) {
  * --host-keyring opts back in, for a caller that wants the passthrough (PAM's
  * pam_keyinit for `su -l`, and keyutils). The guest process is a host process,
  * so its session keyring works; pointer arguments are bounced through host
- * buffers per operation.
- *
- * On Bionic (Termux) the Android 8+ app seccomp filter blocks the whole
- * family -- a forwarded call raises SIGSYS instead of failing -- so there the
- * option cannot be honoured and the family is absent unconditionally.
- * A64_KEYRING_ENOSYS compile-checks that branch on the glibc dev host. ---- */
-#if defined(__BIONIC__) || defined(A64_KEYRING_ENOSYS)
-#define KEYRING_ENOSYS 1
-#endif
+ * buffers per operation. ---- */
 
 #define G_KEYCTL_JOIN_SESSION_KEYRING 1
 #define G_KEYCTL_UPDATE               2
@@ -1064,16 +1047,10 @@ SYSDEF(capset) {
 #define G_KEYCTL_CAPABILITIES         30
 
 SYSDEF(keyctl) {
-#ifndef KEYRING_ENOSYS
     if (!c->m->host_keyring) {   /* the host keyring is not the guest's */
         (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
         return (u64)(s64)-ENOSYS;
     }
-#endif
-#ifdef KEYRING_ENOSYS
-    (void)c; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
-    return (u64)(s64)-ENOSYS;
-#else
     long op = (long)a0;
     switch (op) {
         case G_KEYCTL_JOIN_SESSION_KEYRING: {   /* (name-or-NULL) */
@@ -1112,20 +1089,13 @@ SYSDEF(keyctl) {
             return r < 0 ? host_err() : (u64)r;
         }
     }
-#endif
 }
 
 SYSDEF(add_key) {   /* (type, desc, payload, plen, keyring) */
-#ifndef KEYRING_ENOSYS
     if (!c->m->host_keyring) {   /* the host keyring is not the guest's */
         (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
         return (u64)(s64)-ENOSYS;
     }
-#endif
-#ifdef KEYRING_ENOSYS
-    (void)c; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
-    return (u64)(s64)-ENOSYS;
-#else
     char type[64], desc[256];
     if (copy_str_from_guest(c, type, a0, sizeof type) < 0) return (u64)(s64)-EFAULT;
     if (copy_str_from_guest(c, desc, a1, sizeof desc) < 0) return (u64)(s64)-EFAULT;
@@ -1146,20 +1116,13 @@ SYSDEF(add_key) {   /* (type, desc, payload, plen, keyring) */
     u64 e = r < 0 ? host_err() : (u64)r;
     free(pl);
     return e;
-#endif
 }
 
 SYSDEF(request_key) {   /* (type, desc, callout-or-NULL, keyring) */
-#ifndef KEYRING_ENOSYS
     if (!c->m->host_keyring) {   /* the host keyring is not the guest's */
         (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
         return (u64)(s64)-ENOSYS;
     }
-#endif
-#ifdef KEYRING_ENOSYS
-    (void)c; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
-    return (u64)(s64)-ENOSYS;
-#else
     char type[64], desc[256], callout[256];
     if (copy_str_from_guest(c, type, a0, sizeof type) < 0) return (u64)(s64)-EFAULT;
     if (copy_str_from_guest(c, desc, a1, sizeof desc) < 0) return (u64)(s64)-EFAULT;
@@ -1171,5 +1134,4 @@ SYSDEF(request_key) {   /* (type, desc, callout-or-NULL, keyring) */
     (void)a4; (void)a5;
     long r = syscall(SYS_request_key, type, desc, cp, (int)a3);
     return r < 0 ? host_err() : (u64)r;
-#endif
 }
