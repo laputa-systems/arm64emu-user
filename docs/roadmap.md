@@ -171,10 +171,11 @@ issues disabled, and posting any of them needs the owner's consent.
   `ubuntu-24.04-arm`, then under `arm64chroot` on x86_64, and compares
   the two.
 - CI no longer runs `make test32-jit`. At the fork point the `sigtramp`
-  fixture hangs under the i686 JIT backend until the job's 180-minute limit;
-  upstream's own run on 90fe88c was cancelled the same way. Next step:
-  reproduce it in an i386 container, then fix the backend or delete it with
-  the other 32-bit host support in phase 4.
+  fixture, which floods a thread with 20,000 signals, takes 34 minutes under
+  the i686 interpreter and did not finish in 107 minutes under the i686 JIT,
+  so the job hit its 180-minute limit. Upstream's own run on 90fe88c was
+  cancelled the same way. Next step: reproduce it in an i386 container, then
+  fix the backend or delete it with the other 32-bit host support in phase 4.
 
 ## Sequence
 
