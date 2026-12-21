@@ -103,29 +103,11 @@ void tlb_flush_all(void);
  * BUS_ARM_COPY (BUS_GUARD_BEGIN/END). That one unwinds no further than the
  * helper it is written in, so nothing an outer frame holds is stranded, and
  * the helper reports the fault as EFAULT: what a kernel's own copy_to_user
- * does with a page past end-of-file.
- *
- * On 32-bit ARM Bionic the bracket must not use libc sigsetjmp: that
- * implementation cookie-mangles the LIVE sp register in place (eor sp, sp,
- * cookie ... stores ... eor back), so for a dozen instructions per call the
- * thread's stack pointer names unmapped memory. The bracket runs once per
- * run-loop iteration, and the ptrace kick net makes async signals constant
- * traffic, so a delivery inside that window was a per-minute event on an
- * armv7 Android 7 device -- and its kernel answered by killing the process
- * with a forced SIGSEGV (SI_KERNEL, fault addr 0: the signal-frame write
- * has nowhere to go). bus_setjmp/bus_longjmp are a plain callee-saved
- * save/restore that keeps a real stack pointer in sp at every instruction;
- * everywhere else they are libc sigsetjmp/siglongjmp with savemask 0. */
+ * does with a page past end-of-file. */
 struct CPU;
-#if defined(__arm__) && defined(__BIONIC__)
-typedef struct { u64 raw[14]; } BusJmpBuf;  /* r4-r11, sp, lr, fpscr, d8-d15 */
-int bus_setjmp(BusJmpBuf *jb);
-void bus_longjmp(BusJmpBuf *jb, int val) __attribute__((noreturn));
-#else
 typedef sigjmp_buf BusJmpBuf;
 #define bus_setjmp(jb)       sigsetjmp(*(jb), 0)
 #define bus_longjmp(jb, val) siglongjmp(*(jb), val)
-#endif
 extern __thread BusJmpBuf g_bus_jb;        /* engine bracket (loop.c) */
 extern __thread BusJmpBuf g_bus_copy_jb;   /* syscall-copy bracket (below) */
 extern __thread int g_bus_armed;
@@ -642,19 +624,6 @@ int    mem_stack_touch(CPU *c, u64 va, AccType acc);
 size_t copy_from_guest_look(CPU *c, void *dst, u64 va, size_t len);
 /* fork(2) child: the loans of the threads that did not come across are gone. */
 void as_lend_fork_child(AddrSpace *as);
-
-/* True on hosts where a pointer is 4 bytes (i686, ARM32). Tables whose entries
- * hold a host pointer AND are indexed by generated code are padded to the same
- * size on every host (see A64_HOST_PTRPAD), so an emitter can turn an index
- * into an offset with a shift instead of a multiply. */
-#define A64_HOST_ILP32 (UINTPTR_MAX == 0xffffffffu)
-/* Tail padding that keeps {u64, uintptr_t} 16 bytes wide on both widths: LP64
- * already is, ILP32 is 12 without it. */
-#if A64_HOST_ILP32
-#define A64_HOST_PTRPAD u32 pad_;
-#else
-#define A64_HOST_PTRPAD
-#endif
 
 /* ---- JIT data-TLB seam ----
  * The interpreter's per-thread direct-mapped D-TLB (mem.c) whose entry format

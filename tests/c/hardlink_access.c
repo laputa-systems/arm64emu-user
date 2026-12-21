@@ -1,27 +1,16 @@
 /* SAME-HOST-ONLY: builds fixtures in the host's scratch directory ($TMPDIR,
- * or /tmp) and asks that filesystem about them; a replay host (Android: f2fs,
- * old kernel) legitimately answers differently. Which directory is not the
+ * or /tmp) and asks that filesystem about them; a replay host (another filesystem or
+ * kernel) legitimately answers differently. Which directory is not the
  * reason -- the caller hands both worlds the same one -- the filesystem under
  * it is.
  * NEEDS-HOST-LINK */
 /* NEEDS-ORACLE: faccessat2 */
-/* -link2symlink: what access(2) says about an emulated hardlink.
+/* access(2) on a hardlink group, asked without following the last name.
  *
- * The scheme replaces every name in a hardlink group with a symlink to a
- * hidden backing file, so a "hardlink" is a symlink on the host and a regular
- * file to the guest. The resolver hides that from every caller that follows
- * the final component -- but a caller that asks NOT to follow it is left
- * looking at the symlink, whose mode is 0777, and the answer it gets is
- * "granted" whatever the file itself allows. Only faccessat2(2) can ask that
- * of access, through AT_SYMLINK_NOFOLLOW, and AT_SYMLINK_NOFOLLOW on a real
- * hardlink is a no-op: the kernel judges the file. So the two worlds must
- * agree line for line here.
- *
- * Meaningful under an emulator built with -DA64_LINK2SYMLINK -DA64_L2S_FORCE
- * and run with --link2symlink, which is how run_tests.sh drives it (the
- * android-sim variant). Under any other emulator, and under the oracle,
- * link(2) is a real hardlink and every question below still has the same
- * answer -- which is the whole point of the comparison.
+ * faccessat2(2) with AT_SYMLINK_NOFOLLOW on a hardlink is a no-op: there is
+ * nothing to follow, so the kernel judges the file itself. The emulator's
+ * resolver must answer the same way, so the two worlds must agree line for
+ * line here.
  *
  * Raw answers are printed rather than PASS/FAIL verdicts: the oracle decides
  * what is true, and the answers depend on who is running the suite (root's
@@ -30,8 +19,7 @@
  *
  * The controls matter as much as the subjects. A real symlink must go on
  * answering for ITSELF under AT_SYMLINK_NOFOLLOW (mode 0777, everything
- * granted) and a dangling one must go on existing under it, or a fix for the
- * above has swallowed ordinary symlinks with it.
+ * granted) and a dangling one must go on existing under it.
  */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -127,7 +115,7 @@ static void drop(const char *name) {
 }
 
 int main(void) {
-    scratch_template(dir, sizeof dir, "l2sa");
+    scratch_template(dir, sizeof dir, "hla");
     if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
 
     /* Three modes that separate the triads, and one that grants everything.

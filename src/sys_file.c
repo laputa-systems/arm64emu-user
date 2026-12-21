@@ -545,7 +545,6 @@ int xfer_begin(CPU *c, int fd, const GIovec *seg, int nseg, int to_guest,
     for (int i = 0; i < nseg; i++) want += (size_t)seg[i].iov_len;
     /* A buffer that is no user memory at all (sys.h, XferCut.denied). */
     if (cut && cut->denied) {
-#if UINTPTR_MAX > 0xffffffffu
         /* One iovec at the top of the host's address space, which its
          * access_ok refuses whatever the length, so the host answers in the
          * kernel's own order -- nothing lent, nothing staged. */
@@ -554,19 +553,6 @@ int xfer_begin(CPU *c, int fd, const GIovec *seg, int nseg, int to_guest,
         x->iov1.iov_len = want + cut->seg + cut->after;
         x->n = 1;
         return 0;
-#else
-        /* An ILP32 process on a 64-bit kernel -- the 32-bit build under
-         * x86-64, an armv7 build on an arm64 phone -- has no address the
-         * host's access_ok refuses, and one it does not map would be faulted
-         * on only after the file had been waited on. So the kernel's order is
-         * kept here: the descriptor's own EBADF (none, not open that way, an
-         * O_PATH one), then EFAULT. */
-        int fl = fcntl(fd, F_GETFL);
-        if (fl < 0) return -EBADF;
-        int am = fl & O_ACCMODE;
-        if ((fl & O_PATH) || am == (to_guest ? O_WRONLY : O_RDONLY)) return -EBADF;
-        return -EFAULT;
-#endif
     }
     size_t fault = cut ? cut->seg + cut->after : 0;
     int split = -1;
@@ -853,1070 +839,6 @@ static u64 sigfd_read_guest(CPU *c, int fd, const GIovec *seg, int nseg, size_t 
     return (u64)r;
 }
 
-/* ---------------------------------------------------------------------------
- * -link2symlink: emulate hardlinks with tracked symlinks.
- *
- * Where the host refuses link(2) -- Android/SELinux returns EXDEV (some configs
- * EPERM) -- a guest hardlink A->B is faked by moving A's data to a hidden
- * backing file ".l2s.<ino>.<count>" and pointing a symlink at it from every
- * name. The link count lives in the backing filename, so stat() reports it as
- * st_nlink and the backing file is reclaimed only when the last name is
- * removed. This keeps shared-inode semantics (one inode, matching st_ino,
- * shared contents), unlike a plain copy. All paths handled here are already
- * rootfs-resolved host paths. Compiled only where the host needs it (Android,
- * where __ANDROID__ is auto-defined) or with -DA64_LINK2SYMLINK for testing;
- * gated at run time by m->link2symlink (the -link2symlink option).
- * ------------------------------------------------------------------------- */
-#ifdef L2S_ENABLED      /* machine.h: Android, or -DA64_LINK2SYMLINK */
-
-#define L2S_PREFIX     ".l2s."
-#define L2S_PREFIX_LEN 5
-
-/* A link group has two hidden files, both in the directory of the file that was
- * first linked:
- *   data   ".l2s.<ino>"          the real file contents; every "hardlink" name
- *                                is a symlink to it. Its name is STABLE, so the
- *                                symlinks never dangle (open/exec/... just work).
- *   marker ".l2s.<ino>.<count>"  an empty file whose name encodes the current
- *                                link count. Nothing points to it, so renaming
- *                                it on a count change breaks nothing. */
-
-/* Every operation here is confined to ONE directory: a group's backing file and
- * its marker live beside the name that points at them, because a "hardlink"
- * symlink must target a bare same-directory basename to resolve identically for
- * the guest and for us (l2s_link refuses to share across directories and copies
- * instead). So everything below works from a PINNED directory descriptor plus
- * bare names -- never from a path string the host would resolve a second time,
- * which a concurrent rename could redirect out of the rootfs the same way it
- * could redirect the syscalls themselves (path.c, PathPin). A target that is
- * not a pinned name is not one of ours: the scheme only ever creates these
- * inside the rootfs. */
-
-/* Parse a data basename ".l2s.<ino>" (single numeric field): 1 or 0. */
-static int l2s_parse_data(const char *name, unsigned long long *ino) {
-    if (strncmp(name, L2S_PREFIX, L2S_PREFIX_LEN) != 0) return 0;
-    const char *p = name + L2S_PREFIX_LEN;
-    char *end;
-    unsigned long long v = strtoull(p, &end, 10);
-    if (end == p || *end != '\0') return 0;   /* exactly digits, no suffix */
-    if (ino) *ino = v;
-    return 1;
-}
-
-/* Parse a marker basename ".l2s.<ino>.<count>": 1 (+ optional fields) or 0. */
-static int l2s_parse_marker(const char *name, unsigned long long *ino, unsigned long *count) {
-    if (strncmp(name, L2S_PREFIX, L2S_PREFIX_LEN) != 0) return 0;
-    const char *p = name + L2S_PREFIX_LEN;
-    char *end;
-    unsigned long long v = strtoull(p, &end, 10);
-    if (end == p || *end != '.') return 0;
-    const char *q = end + 1;
-    unsigned long c = strtoul(q, &end, 10);
-    if (end == q || *end != '\0') return 0;
-    if (ino) *ino = v;
-    if (count) *count = c;
-    return 1;
-}
-
-/* True for any hidden l2s file (data or marker) — used to hide them from the guest. */
-static int l2s_hidden(const char *name) {
-    return l2s_parse_data(name, NULL) || l2s_parse_marker(name, NULL, NULL);
-}
-
-static const char *l2s_basename(const char *path) {
-    const char *slash = strrchr(path, '/');
-    return slash ? slash + 1 : path;
-}
-
-#define L2S_NAME_MAX 64   /* ".l2s." + a 20-digit inode + "." + a count */
-
-/* Format the data basename ".l2s.<ino>" into `out` (>= L2S_NAME_MAX). */
-static int l2s_data_name(char *out, unsigned long long ino) {
-    int r = snprintf(out, L2S_NAME_MAX, L2S_PREFIX "%llu", ino);
-    return (r < 0 || r >= L2S_NAME_MAX) ? -ENAMETOOLONG : 0;
-}
-
-/* Format the marker basename ".l2s.<ino>.<count>" into `out`. */
-static int l2s_marker_name(char *out, unsigned long long ino, unsigned long count) {
-    int r = snprintf(out, L2S_NAME_MAX, L2S_PREFIX "%llu.%04lu", ino, count);
-    return (r < 0 || r >= L2S_NAME_MAX) ? -ENAMETOOLONG : 0;
-}
-
-static void l2s_touch(int dfd, const char *name) {
-    fdwin_enter();   /* ours, briefly (machine.h) */
-    int fd = openat(dfd, name, O_WRONLY | O_CREAT | O_CLOEXEC, 0600);
-    if (fd >= 0) close(fd);
-    fdwin_leave();
-}
-
-/* Are these two descriptors the same directory? Two pins of one directory are
- * different numbers, so the identity has to come from the inode. */
-static int l2s_same_dir(int a, int b) {
-    struct stat sa, sb;
-    if (a < 0 || b < 0) return 0;
-    if (fstat(a, &sa) < 0 || fstat(b, &sb) < 0) return 0;
-    return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
-}
-
-/* Live link count for inode `ino`: scan the pinned directory for its
- * ".l2s.<ino>.<count>" marker. 0 (found, fills *count) or -1 (no marker). */
-static int l2s_find_marker(int dfd, unsigned long long ino, unsigned long *count) {
-    fdwin_enter();   /* the scan's own descriptor (machine.h) */
-    int d2 = openat(dfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (d2 < 0) { fdwin_leave(); return -1; }
-    DIR *d = fdopendir(d2);
-    if (!d) { close(d2); fdwin_leave(); return -1; }
-    struct dirent *de;
-    int found = -1;
-    while ((de = readdir(d)) != NULL) {
-        unsigned long long dino; unsigned long dc;
-        if (l2s_parse_marker(de->d_name, &dino, &dc) && dino == ino) {
-            *count = dc; found = 0; break;
-        }
-    }
-    closedir(d);                                  /* closes d2 */
-    fdwin_leave();
-    return found;
-}
-
-/* If `p` names one of our l2s symlinks, fill `data` (the backing file's bare
- * name, in p's own directory) and *count (from the marker, 0 if the group is
- * broken). A NULL `count` skips the marker hunt, which is a scan of the whole
- * directory: a caller that only needs to know WHICH file a name stands for --
- * l2s_deref_pin -- should not pay for a link count nobody reads.
- * Returns 1 (ours), 0 (not ours), or -errno. */
-static int l2s_resolve(const PathPin *p, char *data, unsigned long *count) {
-    if (!p->pinned) return 0;                     /* not a name we could have made */
-    struct stat lst;
-    if (fstatat(p->dfd, p->name, &lst, AT_SYMLINK_NOFOLLOW) < 0) return -errno;
-    if (!S_ISLNK(lst.st_mode)) return 0;
-
-    char tgt[PATH_MAX];
-    ssize_t n = readlinkat(p->dfd, p->name, tgt, sizeof tgt - 1);
-    if (n < 0) return -errno;
-    tgt[n] = '\0';
-
-    /* Ours always point at a bare same-directory basename; anything else is a
-     * symlink the guest wrote that happens to look like one. */
-    unsigned long long ino;
-    if (strchr(tgt, '/') || !l2s_parse_data(tgt, &ino)) return 0;
-    if (l2s_data_name(data, ino) < 0) return 0;
-    if (count && l2s_find_marker(p->dfd, ino, count) != 0) *count = 0;
-    return 1;
-}
-
-/* Map a pinned target to its backing name + count. It may be one of our
- * symlinks (a NOFOLLOW resolution) or already the data file itself (a FOLLOW
- * resolution followed the symlink). Returns 1 (fills `data`+*count), 0, -errno. */
-static int l2s_target(const PathPin *p, char *data, unsigned long *count) {
-    int isl = l2s_resolve(p, data, count);
-    if (isl != 0) return isl;                     /* 1 (ours) or -errno */
-    unsigned long long ino;
-    if (p->pinned && l2s_parse_data(p->name, &ino)) {   /* it IS the data file */
-        if (l2s_data_name(data, ino) < 0) return 0;
-        if (l2s_find_marker(p->dfd, ino, count) != 0) *count = 0;
-        return 1;
-    }
-    return 0;
-}
-
-/* Materialize the contents of one pinned name into a new regular file at
- * another by copying. Used when the source is not a named regular file that can
- * be symlinked -- notably "/proc/self/fd/N" naming an O_TMPFILE (as apk does to
- * publish its downloaded index): the anonymous inode has nothing to point a
- * symlink at, so a copy is the only faithful emulation. Also the answer for a
- * cross-directory link, where a same-directory target cannot reach. 0 or
- * -errno. */
-static int l2s_materialize(struct Machine *m, int sdfd, const char *sname,
-                           int ddfd, const char *dname) {
-#define L2SLOG(...) do { if (m->strace) fprintf(stderr, "l2s: " __VA_ARGS__); } while (0)
-    /* Both descriptors are ours for the length of the copy: one window over
-     * all of it (machine.h, "the emulator's own descriptors"). */
-    fdwin_enter();
-    /* A bare name under a pinned directory is rootfs content, and a symlink
-     * there would be followed by the HOST -- against the host's root, not the
-     * guest's: `link("sym", "new")` with sym -> /etc/hostname copied the host's
-     * file into the rootfs, a read of anything the emulator's user can read.
-     * Only the absolute host path of a /proc fd link (sdfd == AT_FDCWD: the
-     * O_TMPFILE a guest is publishing) is followed, because following that
-     * magic link is the whole point. */
-    int in = openat(sdfd, sname, O_RDONLY | O_CLOEXEC | (sdfd == AT_FDCWD ? 0 : O_NOFOLLOW));
-    if (in < 0) { int e = errno; fdwin_leave(); L2SLOG("materialize open('%s'): %s\n", sname, strerror(e)); return -e; }
-    struct stat sst;
-    if (fstat(in, &sst) < 0) { int e = errno; close(in); fdwin_leave(); return -e; }
-    if (!S_ISREG(sst.st_mode)) { close(in); fdwin_leave(); return -EPERM; }   /* only regular content */
-
-    int out = openat(ddfd, dname, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC,
-                     sst.st_mode & 0777);
-    if (out < 0) { int e = errno; close(in); fdwin_leave(); L2SLOG("materialize creat('%s'): %s\n", dname, strerror(e)); return -e; }
-
-    char buf[65536];
-    ssize_t n;
-    int rc = 0;
-    while ((n = read(in, buf, sizeof buf)) > 0) {
-        for (ssize_t off = 0; off < n; ) {
-            ssize_t w = write(out, buf + off, (size_t)(n - off));
-            if (w < 0) { rc = -errno; break; }
-            off += w;
-        }
-        if (rc) break;
-    }
-    if (n < 0 && rc == 0) rc = -errno;
-    if (rc == 0) fchmod(out, sst.st_mode & 0777);    /* best-effort metadata */
-    close(in);
-    if (close(out) < 0 && rc == 0) rc = -errno;
-    fdwin_leave();
-    if (rc != 0) { unlinkat(ddfd, dname, 0); L2SLOG("materialize copy '%s'->'%s': %s\n", sname, dname, strerror(-rc)); }
-    return rc;
-#undef L2SLOG
-}
-
-/* Emulate link(src, dst) via the symlink scheme (both pinned). With -strace,
- * log the exact failing host op so Android EPERM/EXDEV causes show up. */
-static int l2s_link(struct Machine *m, const PathPin *src, const PathPin *dst) {
-#define L2SLOG(...) do { if (m->strace) fprintf(stderr, "l2s: " __VA_ARGS__); } while (0)
-    L2SLOG("linkat fallback: '%s' -> '%s'\n", src->host, dst->host);
-    struct stat dsst;
-    if (fstatat(dst->dfd, dst->name, &dsst, AT_SYMLINK_NOFOLLOW) == 0)
-        return -EEXIST;                          /* link(2): dst must not exist */
-
-    char data[L2S_NAME_MAX];
-    unsigned long count;
-    unsigned long long ino;
-    int isl = l2s_resolve(src, data, &count);
-    if (isl < 0) { L2SLOG("resolve('%s'): %s\n", src->host, strerror(-isl)); return isl; }
-
-    /* AT_SYMLINK_FOLLOW may have resolved src directly onto the data file. */
-    if (isl == 0 && src->pinned) {
-        struct stat sst;
-        if (fstatat(src->dfd, src->name, &sst, AT_SYMLINK_NOFOLLOW) == 0 &&
-            S_ISREG(sst.st_mode) && l2s_parse_data(src->name, &ino) &&
-            l2s_data_name(data, ino) == 0) {
-            if (l2s_find_marker(src->dfd, ino, &count) != 0) count = 0;
-            isl = 1;
-        }
-    }
-
-    /* A "hardlink" symlink must use a bare same-directory basename target
-     * (".l2s.<ino>"): that resolves correctly whether the guest or the emulator
-     * follows it. An absolute target can't -- a host path would be re-rooted by
-     * the guest, and a guest path would be wrong for the emulator. So a guest
-     * hardlink whose two names are in different directories can't share the
-     * backing via a symlink; copy instead (independent inode, correct data). */
-    int same = l2s_same_dir(src->dfd, dst->dfd);
-
-    if (isl == 1) {
-        /* Existing group. */
-        if (!l2s_parse_data(data, &ino)) return -EINVAL;
-        if (!same)                               /* cross-dir */
-            return l2s_materialize(m, src->dfd, data, dst->dfd, dst->name);
-        char newm[L2S_NAME_MAX], oldm[L2S_NAME_MAX];              /* bump count */
-        unsigned long nc = (count ? count : 1) + 1;
-        if (l2s_marker_name(newm, ino, nc) < 0) return -ENAMETOOLONG;
-        if (count && l2s_marker_name(oldm, ino, count) == 0)
-            renameat(src->dfd, oldm, src->dfd, newm);
-        else
-            l2s_touch(src->dfd, newm);           /* marker was lost: recreate */
-    } else {
-        /* First hardlink for a real file: it must be a regular file. */
-        struct stat sst;
-        if (fstatat(src->dfd, src->name, &sst, AT_SYMLINK_NOFOLLOW) < 0) {
-            L2SLOG("lstat('%s'): %s\n", src->host, strerror(errno));
-            return -errno;
-        }
-        if (src->pinned && S_ISLNK(sst.st_mode)) {
-            /* link(2) of a symlink makes a second name for the SYMLINK, never
-             * for what it points at. A second symlink with the same text is
-             * that, and is the only thing that cannot be followed anywhere:
-             * the copy of the target this used to make was read by the host,
-             * resolving the guest's text against the host's root. */
-            char lt[PATH_MAX];
-            ssize_t ln = readlinkat(src->dfd, src->name, lt, sizeof lt - 1);
-            if (ln < 0) return -errno;
-            lt[ln] = '\0';
-            return symlinkat(lt, dst->dfd, dst->name) < 0 ? -errno : 0;
-        }
-        if (!S_ISREG(sst.st_mode)) {
-            /* Not a named regular file (e.g. /proc/self/fd/N naming an O_TMPFILE):
-             * the symlink scheme can't apply, so copy the contents into dst. */
-            L2SLOG("materialize non-regular src '%s' (mode 0%o)\n", src->host, sst.st_mode);
-            return l2s_materialize(m, src->dfd, src->name, dst->dfd, dst->name);
-        }
-        if (!same || !src->pinned)               /* cross-dir: copy, leave src intact */
-            return l2s_materialize(m, src->dfd, src->name, dst->dfd, dst->name);
-        ino = (unsigned long long)sst.st_ino;
-        if (l2s_data_name(data, ino) < 0) return -ENAMETOOLONG;
-        if (renameat(src->dfd, src->name, src->dfd, data) < 0) {   /* move contents */
-            L2SLOG("rename('%s' -> '%s'): %s\n", src->host, data, strerror(errno));
-            return -errno;
-        }
-        if (symlinkat(data, src->dfd, src->name) < 0) {   /* src -> data (same dir) */
-            int e = errno;
-            L2SLOG("symlink('%s' -> '%s'): %s\n", data, src->host, strerror(e));
-            renameat(src->dfd, data, src->dfd, src->name);   /* best-effort rollback */
-            return -e;
-        }
-        char newm[L2S_NAME_MAX];
-        if (l2s_marker_name(newm, ino, 2) == 0) l2s_touch(src->dfd, newm);
-    }
-
-    /* Point dst at the data file with a same-directory (relative) target. */
-    if (symlinkat(data, dst->dfd, dst->name) < 0) {
-        L2SLOG("symlink('%s' -> '%s'): %s\n", data, dst->host, strerror(errno));
-        return -errno;
-    }
-    return 0;
-#undef L2SLOG
-}
-
-/* One name in a group was removed: `data`/`count` come from l2s_resolve run
- * *before* the removal, and `dfd` is the pinned directory they name. Drop the
- * marker count; delete the data + marker on the last reference. */
-static void l2s_decref(int dfd, const char *data, unsigned long count) {
-    unsigned long long ino;
-    if (!l2s_parse_data(data, &ino)) return;
-    char mk[L2S_NAME_MAX];
-    if (count <= 1) {                                 /* last reference */
-        unlinkat(dfd, data, 0);
-        if (l2s_marker_name(mk, ino, count ? count : 1) == 0) unlinkat(dfd, mk, 0);
-        return;
-    }
-    char newm[L2S_NAME_MAX];
-    if (l2s_marker_name(mk, ino, count) == 0
-        && l2s_marker_name(newm, ino, count - 1) == 0)
-        renameat(dfd, mk, dfd, newm);
-}
-
-/* A group member is being renamed OUT of the directory holding its backing.
- *
- * A "hardlink" symlink targets a bare same-directory basename (".l2s.<ino>",
- * see l2s_link), which is what makes it resolve identically for the guest and
- * for us. Move that symlink to another directory and the target no longer
- * names anything: the host rename reports success, the new name dangles, and
- * its reference is stranded -- the marker still counts it, so the backing can
- * never be reclaimed even after every visible name is gone.
- *
- * Two cases, and the second follows the policy l2s_link already sets for a
- * cross-directory hardlink (copy, independent inode):
- *   last name  -- move the backing itself onto the new name. Exact: same
- *                 inode, same contents, and the guest gets an ordinary file
- *                 back with st_nlink 1, which is the truth.
- *   others left -- copy the contents to the new name and drop this reference.
- *                 The names that stay behind keep sharing; the moved one
- *                 becomes independent. Sharing cannot survive the move,
- *                 because a same-directory target cannot address another
- *                 directory and an absolute one is wrong for either side.
- *
- * Not atomic, unlike rename(2) -- neither is the cross-directory link it
- * mirrors. Returns 1 when it handled the rename (*err = 0 or -errno), 0 when
- * this is not that case and the caller should do the ordinary host rename. */
-static int l2s_rename_out(struct Machine *m, const PathPin *src, const PathPin *dst,
-                          int may_replace, int *err) {
-    char data[L2S_NAME_MAX];
-    unsigned long count;
-    if (l2s_resolve(src, data, &count) != 1) return 0;   /* not a group member */
-    if (l2s_same_dir(src->dfd, dst->dfd)) return 0;   /* the target still resolves */
-
-    unsigned long long ino;
-    if (!l2s_parse_data(data, &ino)) return 0;
-
-    if (!may_replace) {                      /* RENAME_NOREPLACE */
-        struct stat dst_st;
-        if (fstatat(dst->dfd, dst->name, &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
-            *err = -EEXIST;
-            return 1;
-        }
-    }
-
-    if (count <= 1) {                        /* last name: move the real file */
-        if (renameat(src->dfd, data, dst->dfd, dst->name) < 0) { *err = -errno; return 1; }
-        char mk[L2S_NAME_MAX];
-        if (l2s_marker_name(mk, ino, count ? count : 1) == 0)
-            unlinkat(src->dfd, mk, 0);
-        unlinkat(src->dfd, src->name, 0);    /* the now-stale symlink */
-        *err = 0;
-        return 1;
-    }
-
-    /* l2s_materialize creates with O_EXCL, so clear a destination the caller
-     * is entitled to replace; its own l2s bookkeeping is the caller's job and
-     * was captured before this point. */
-    if (may_replace) unlinkat(dst->dfd, dst->name, 0);
-    int r = l2s_materialize(m, src->dfd, data, dst->dfd, dst->name);
-    if (r < 0) { *err = r; return 1; }
-    unlinkat(src->dfd, src->name, 0);
-    l2s_decref(src->dfd, data, count);       /* this name left the group */
-    *err = 0;
-    return 1;
-}
-
-/* Turn a group member's name into an ordinary file *in place*, so whatever the
- * host is about to do with that name is an operation on a plain file.
- *
- * Same policy as l2s_rename_out, expressed for an operation that keeps both
- * names rather than consuming the source: sharing cannot survive leaving the
- * directory, because a same-directory target cannot address another one.
- *   last name  -- move the backing onto the name. Exact: same inode, same
- *                 contents, st_nlink 1, which is the truth.
- *   others left -- copy the contents over the name and drop this reference;
- *                 the names that stay behind keep sharing.
- *
- * Returns 1 when it acted (*err = 0 or -errno), 0 when `p` is not a group
- * member and nothing was needed. */
-static int l2s_detach(struct Machine *m, const PathPin *p, int *err) {
-#define L2SLOG(...) do { if (m->strace) fprintf(stderr, "l2s: " __VA_ARGS__); } while (0)
-    char data[L2S_NAME_MAX];
-    unsigned long count;
-    if (l2s_resolve(p, data, &count) != 1) return 0;   /* not a group member */
-
-    unsigned long long ino;
-    if (!l2s_parse_data(data, &ino)) return 0;
-
-    if (count <= 1) {                        /* last name: the backing IS it */
-        if (renameat(p->dfd, data, p->dfd, p->name) < 0) { *err = -errno; return 1; }
-        char mk[L2S_NAME_MAX];
-        if (l2s_marker_name(mk, ino, count ? count : 1) == 0) unlinkat(p->dfd, mk, 0);
-        *err = 0;
-        return 1;
-    }
-
-    /* l2s_materialize creates with O_EXCL, so the symlink has to go first. No
-     * temporary is needed to make that recoverable: every member's target is
-     * the backing's bare basename, so a failed copy can put the link back
-     * exactly as it was. */
-    if (unlinkat(p->dfd, p->name, 0) < 0) { *err = -errno; return 1; }
-    int r = l2s_materialize(m, p->dfd, data, p->dfd, p->name);
-    if (r < 0) {
-        if (symlinkat(data, p->dfd, p->name) < 0)  /* best effort: the copy failed */
-            L2SLOG("detach restore symlink('%s'): %s\n", p->host, strerror(errno));
-        *err = r;
-        return 1;
-    }
-    l2s_decref(p->dfd, data, count);         /* this name left the group */
-    *err = 0;
-    return 1;
-#undef L2SLOG
-}
-
-/* If `p` resolves to one of our backing files, stat it (a regular file) into
- * *out with st_nlink = live count. Returns 1 (filled), 0 (not ours), -errno. */
-static int l2s_stat(const PathPin *p, struct stat *out) {
-    char data[L2S_NAME_MAX];
-    unsigned long count;
-    int r = l2s_target(p, data, &count);
-    if (r != 1) return r;
-    /* The backing is a regular file the scheme moved there. A symlink under
-     * that name is the guest's own doing, and following it asks the HOST: it
-     * would hand back the size and mode of any file the emulator can see. */
-    if (fstatat(p->dfd, data, out, AT_SYMLINK_NOFOLLOW) < 0) return -errno;
-    if (!S_ISREG(out->st_mode)) return 0;
-    out->st_nlink = count ? count : 1;
-    return 1;
-}
-
-static int pr_is_data(const char *name, unsigned long *count);   /* proot's, below */
-
-/* fstat-by-fd: if the fd names a data backing file, correct st_nlink in place.
- * The one place here with no pin to work from -- an fd carries no path -- so
- * the group's directory is opened by the name /proc/self/fd/N reports. Nothing
- * is written through it and nothing is read out of it but the marker's link
- * count for a file the guest already holds open, so a name raced underneath
- * this can report a wrong count and nothing else. */
-static void l2s_fix_fd(int fd, struct stat *st) {
-    char link[64], path[PATH_MAX];
-    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
-    ssize_t n = readlink(link, path, sizeof path - 1);
-    if (n < 0) return;
-    path[n] = '\0';
-    unsigned long long ino;
-    unsigned long pc;
-    if (pr_is_data(l2s_basename(path), &pc)) {      /* proot's: the count is in the name */
-        /* ... when the indirection of that name is beside it, as a symlink: the
-         * path is the kernel's own spelling of the open file, and what is asked
-         * of it is one lstat that can only change a number the guest reads. */
-        const char *bn = l2s_basename(path);
-        size_t il = strlen(bn) - 5, dl = (size_t)(bn - path);
-        char ipath[PATH_MAX];
-        struct stat is;
-        if (S_ISREG(st->st_mode) && dl + il + 1 <= sizeof ipath) {
-            memcpy(ipath, path, dl);
-            memcpy(ipath + dl, bn, il);
-            ipath[dl + il] = '\0';
-            if (lstat(ipath, &is) == 0 && S_ISLNK(is.st_mode)) st->st_nlink = pc ? pc : 1;
-        }
-        return;
-    }
-    if (!l2s_parse_data(l2s_basename(path), &ino)) return;
-    const char *slash = strrchr(path, '/');
-    if (!slash) return;
-    char dir[PATH_MAX];
-    size_t dl = (size_t)(slash - path);
-    if (!dl) dl = 1;                          /* a root child: the root itself */
-    memcpy(dir, path, dl);
-    dir[dl] = 0;
-    fdwin_enter();   /* the directory's fd is ours, briefly (machine.h) */
-    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (dfd >= 0) {
-        unsigned long count;
-        if (l2s_find_marker(dfd, ino, &count) == 0)   /* nests a window: fine */
-            st->st_nlink = count ? count : 1;
-        close(dfd);
-    }
-    fdwin_leave();
-}
-/* ---------------------------------------------------------------------------
- * proot's link2symlink: reading and keeping a group proot made.
- *
- * A rootfs installed through proot (proot-distro's) carries its hardlinks as
- * proot's scheme wrote them, which is not the one above:
- *
- *   member     any name of the group: a symlink holding an absolute HOST path,
- *              <rootfs>/<l2s dir>/.l2s.<name><NNNN>          (the indirection)
- *   indirection a symlink in the l2s directory, holding the host path of
- *              <rootfs>/<l2s dir>/.l2s.<name><NNNN>.<CCCC>   (the data file)
- *   data       the real file, in the l2s directory. CCCC is the live link count:
- *              a name added or removed renames it, and the indirection is
- *              re-pointed -- which is why members name the indirection, whose
- *              name does not change.
- *
- * Because the members name an absolute path the groups span directories, which
- * the scheme above cannot do; and because the walker (path.c, l2s_unhost) now
- * follows them, exec, open and stat work. What is left is what a hardlink is
- * to the guest: ONE regular file with st_nlink names. Presented that way
- * here, and kept that way as names come and go, with proot's own bookkeeping,
- * so a rootfs can move between proot and the emulator.
- *
- * WHAT MAKES THIS SAFE. The symlinks it reads are the guest's: any guest, or
- * any image the rootfs was unpacked from, can write any text into one. So:
- *
- *  - No target is ever opened as a path string. The member's text is stripped
- *    of the rootfs prefix (l2s_unhost -- only for a host path into a ".l2s."
- *    name, so no other symlink is reinterpreted) and the REST is resolved by
- *    the containment resolver like any guest path, which pins the directory:
- *    ".." and symlinks in it cannot leave the rootfs or a bind, whatever the
- *    text says. Everything after is a bare name under that pinned descriptor
- *    -- the same discipline as the PathPin the guest's own syscalls run on.
- *  - A group is recognised only if the whole chain checks out: the member
- *    names a ".l2s.<name><NNNN>" symlink; THAT names ".l2s.<name><NNNN>.<CCCC>"
- *    in the SAME directory (compared as text, and then read from the one
- *    pinned descriptor, so a path the resolver walked twice cannot differ);
- *    and that is a regular file. Anything else is an ordinary symlink and
- *    behaves as one.
- *  - Every name the bookkeeping creates, renames or removes is a bare
- *    basename built from the validated indirection name, under the pinned
- *    directory: never "." or "..", never a '/'.
- *  - A write the guest could not make is not made on its behalf: the count
- *    lives in the l2s directory, which can sit on a read-only bind while the
- *    names do not. A new name is then EROFS (as a link onto a read-only mount
- *    is); a removed name still succeeds and its count is left alone (a leak,
- *    never a write through a :ro mount -- host_ro, as every other writer).
- *  - The count only ever errs high: a name is added after the count is raised
- *    and removed before it is lowered, and the last reference is deleted only
- *    after the count is read afresh -- so a crash or a race leaks a file,
- *    where the other order would lose one.
- * ------------------------------------------------------------------------- */
-#define PR_NAME_MAX 200     /* longest indirection basename: the data suffix and
-                             * the temporary's stay inside NAME_MAX */
-#define PR_MAX_COUNT 9999   /* four digits */
-
-static const char *const pr_prefix[] = { ".l2s.", ".proot.l2s." };
-
-static size_t pr_prefix_len(const char *name) {
-    for (size_t i = 0; i < sizeof pr_prefix / sizeof pr_prefix[0]; i++) {
-        size_t n = strlen(pr_prefix[i]);
-        if (!strncmp(name, pr_prefix[i], n)) return n;
-    }
-    return 0;
-}
-
-static int pr_four_digits(const char *s) {
-    for (int i = 0; i < 4; i++)
-        if (s[i] < '0' || s[i] > '9') return 0;
-    return 1;
-}
-
-/* An indirection's basename: "<prefix><name><NNNN>", a name of at least one
- * character. */
-static int pr_is_ind(const char *name) {
-    size_t pl = pr_prefix_len(name), n = strlen(name);
-    if (!pl || n > PR_NAME_MAX || n < pl + 1 + 4) return 0;
-    return pr_four_digits(name + n - 4);
-}
-
-/* A data file's basename: an indirection's, ".", and the live count. */
-static int pr_is_data(const char *name, unsigned long *count) {
-    size_t n = strlen(name);
-    if (n < 5 + 1 || n - 5 > PR_NAME_MAX || name[n - 5] != '.' || !pr_four_digits(name + n - 4))
-        return 0;
-    char ind[PR_NAME_MAX + 1];
-    memcpy(ind, name, n - 5);
-    ind[n - 5] = '\0';
-    if (!pr_is_ind(ind)) return 0;
-    if (count) *count = strtoul(name + n - 4, NULL, 10);
-    return 1;
-}
-
-/* Is `dn` exactly "<ind>.<NNNN>"? Fills *count (a zero count reads as one). */
-static int pr_data_of(const char *dn, const char *ind, unsigned long *count) {
-    size_t il = strlen(ind);
-    if (strncmp(dn, ind, il) || dn[il] != '.' || !pr_four_digits(dn + il + 1) || dn[il + 5])
-        return 0;
-    *count = strtoul(dn + il + 1, NULL, 10);
-    if (!*count) *count = 1;
-    return 1;
-}
-
-typedef struct PrGroup_ {
-    PathPin ipin;                  /* the indirection, pinned -- owned when the
-                                    * group was reached by a member; ipin.dfd is
-                                    * then the group's directory */
-    int  dfd;                      /* the group's directory (ipin's, or the
-                                    * caller's pin's when reached by the data
-                                    * file: borrowed, never closed here) */
-    char ref[PATH_MAX];            /* a host path inside it, for the :ro test */
-    char t1[PATH_MAX];             /* the text a member carries (the indirection's host path) */
-    char t2dir[PATH_MAX];          /* the indirection's own target, up to and including its last '/' */
-    char ind[PR_NAME_MAX + 1];     /* indirection basename */
-    char data[PR_NAME_MAX + 6];    /* data basename, as of the last look */
-    unsigned long count;           /* its live count */
-} PrGroup;
-
-static void pr_init(PrGroup *g) {
-    g->ipin.dfd = AT_FDCWD;        /* path_unpin on it is a no-op */
-    g->ipin.pinned = 0;
-    g->dfd = -1;
-}
-
-static void pr_release(PrGroup *g) {
-    path_unpin(&g->ipin);
-}
-
-/* The errors that mean "this is not a group" rather than "this host cannot
- * answer": anything else (a descriptor limit, no memory) is the caller's. */
-static int pr_benign(int e) {
-    return e == -ENOENT || e == -ENOTDIR || e == -ELOOP || e == -EACCES ||
-           e == -EPERM || e == -ENAMETOOLONG || e == -EINVAL || e == -EISDIR;
-}
-
-static int pr_settle(struct PrGroup_ *g);   /* below: makes a cut chain whole */
-
-/* Wait out another process's rename: a yield or three, then short sleeps. */
-static void pr_backoff(int attempt) {
-    if (attempt < 4) { sched_yield(); return; }
-    struct timespec ts = { 0, 100 * 1000 };
-    nanosleep(&ts, NULL);
-}
-
-#define PR_LOOKS_READERS 3      /* a stat looks again this many times */
-#define PR_LOOKS_LINK    64     /* a call that changes the group waits ~6 ms ... */
-#define PR_REPAIR        0x100  /* ... and then makes a cut chain whole (it writes) */
-
-/* If the pinned name `p` is a MEMBER of a proot group, fill *g (holding the
- * indirection's pin; pr_release it). Returns 1 (ours), 0 (not a group, nothing
- * held), -EAGAIN (shaped like one, but the data file the indirection names is
- * not there -- after `looks` more looks: another process is between the two
- * renames of a count change, or the group is broken), or -errno for an error
- * that is not "not ours".
- *
- * The distinction matters: a caller that is about to ADD a name must never
- * take "cannot tell" for "not a group". It used to, and a link made while
- * another process was re-counting fell through to the generic path, which made
- * a name nothing counted -- and the unlink of it later took a count nobody had
- * raised, until the data was deleted from under the names that were left. */
-static int pr_resolve_member(struct Machine *m, const PathPin *p, PrGroup *g, int looks) {
-    int repair = looks & PR_REPAIR, repaired = 0;
-    looks &= ~PR_REPAIR;
-    pr_init(g);
-    if (!p->pinned) return 0;
-    struct stat st;
-    if (fstatat(p->dfd, p->name, &st, AT_SYMLINK_NOFOLLOW) < 0) return pr_benign(-errno) ? 0 : -errno;
-    if (!S_ISLNK(st.st_mode)) return 0;
-    ssize_t n = readlinkat(p->dfd, p->name, g->t1, sizeof g->t1 - 1);
-    if (n < 0) return pr_benign(-errno) ? 0 : -errno;
-    g->t1[n] = '\0';
-    const char *gp = l2s_unhost(m, g->t1);          /* the guest path, or not our form */
-    if (!gp) return 0;
-    const char *slash = strrchr(gp, '/');
-    if (!slash || !pr_is_ind(slash + 1)) return 0;
-    strcpy(g->ind, slash + 1);                      /* <= PR_NAME_MAX, pr_is_ind said */
-
-    int r = path_resolve_pin(m, G_AT_FDCWD, gp, PATH_NOFOLLOW_LAST, &g->ipin, NULL);
-    if (r < 0) { pr_release(g); return pr_benign(r) ? 0 : r; }
-    /* The name the resolver pinned is the one the text named -- everything the
-     * bookkeeping renames below is built from `ind`. */
-    if (!g->ipin.pinned || strcmp(g->ipin.name, g->ind)) { pr_release(g); return 0; }
-    /* From here every look is at a bare name under the pinned directory. */
-    if (fstatat(g->ipin.dfd, g->ipin.name, &st, AT_SYMLINK_NOFOLLOW) < 0 || !S_ISLNK(st.st_mode)) {
-        pr_release(g);
-        return 0;
-    }
-    char t2[PATH_MAX];
-    const char *gp2, *slash2;
-    size_t dl = (size_t)(slash - gp);
-    /* A name added to or taken from the group renames the data file and then
-     * re-points the indirection, so for the length of two renames another
-     * process can find the indirection naming a file that is no longer there.
-     * That is not a broken group: look again, a few times, before saying so. */
-    for (int attempt = 0; ; attempt++) {
-        n = readlinkat(g->ipin.dfd, g->ipin.name, t2, sizeof t2 - 1);
-        if (n < 0) { pr_release(g); return 0; }
-        t2[n] = '\0';
-        gp2 = l2s_unhost(m, t2);
-        slash2 = gp2 ? strrchr(gp2, '/') : NULL;
-        if (!slash2 || (size_t)(slash2 - gp2) != dl || strncmp(gp, gp2, dl) ||
-            !pr_data_of(slash2 + 1, g->ind, &g->count)) {
-            pr_release(g);                          /* not the data file beside it */
-            return 0;
-        }
-        strcpy(g->data, slash2 + 1);
-        if (fstatat(g->ipin.dfd, g->data, &st, AT_SYMLINK_NOFOLLOW) == 0) break;
-        if (errno != ENOENT) { pr_release(g); return 0; }
-        if (attempt >= looks) {
-            /* Not another process's two renames, then: a process was killed
-             * between them, or a re-point landed out of order. A call that is
-             * about to change the group makes the chain whole -- once, and
-             * where the directory may be written. */
-            if (repair && !repaired && !host_ro(m, g->ipin.host)) {
-                const char *tsl = strrchr(t2, '/');          /* there is one: gp2 came from it */
-                size_t tll = (size_t)(tsl - t2) + 1;
-                memcpy(g->t2dir, t2, tll);
-                g->t2dir[tll] = '\0';
-                g->dfd = g->ipin.dfd;
-                repaired = 1;
-                if (pr_settle(g) == 0) continue;
-            }
-            pr_release(g);
-            return -EAGAIN;
-        }
-        pr_backoff(attempt);
-    }
-    if (!S_ISREG(st.st_mode)) { pr_release(g); return 0; }
-    const char *ts = strrchr(t2, '/');              /* there is one: gp2 came from it */
-    size_t tl = (size_t)(ts - t2) + 1;
-    memcpy(g->t2dir, t2, tl);
-    g->t2dir[tl] = '\0';
-    g->dfd = g->ipin.dfd;
-    snprintf(g->ref, sizeof g->ref, "%s", g->ipin.host);
-    return 1;
-}
-
-/* The same, reached by the DATA file: a walk that followed a member (link(2)
- * with AT_SYMLINK_FOLLOW) ends there. Nothing is held: the group lives in the
- * directory the caller's pin already holds. */
-static int pr_resolve_data(const PathPin *p, PrGroup *g) {
-    pr_init(g);
-    unsigned long cnt;
-    if (!p->pinned || !pr_is_data(p->name, &cnt)) return 0;
-    struct stat st;
-    if (fstatat(p->dfd, p->name, &st, AT_SYMLINK_NOFOLLOW) < 0 || !S_ISREG(st.st_mode)) return 0;
-    size_t il = strlen(p->name) - 5;
-    memcpy(g->ind, p->name, il);
-    g->ind[il] = '\0';
-    char t2[PATH_MAX];
-    if (fstatat(p->dfd, g->ind, &st, AT_SYMLINK_NOFOLLOW) < 0 || !S_ISLNK(st.st_mode)) return 0;
-    ssize_t n = readlinkat(p->dfd, g->ind, t2, sizeof t2 - 1);
-    if (n < 0) return 0;
-    t2[n] = '\0';
-    const char *ts = strrchr(t2, '/');
-    if (t2[0] != '/' || !ts || strcmp(ts + 1, p->name)) return 0;   /* beside it, naming it */
-    size_t tl = (size_t)(ts - t2) + 1;
-    if (tl + il + 1 > sizeof g->t1) return 0;
-    memcpy(g->t2dir, t2, tl);
-    g->t2dir[tl] = '\0';
-    memcpy(g->t1, t2, tl);                          /* the indirection's host path:  */
-    memcpy(g->t1 + tl, g->ind, il + 1);             /* the directory, and its name    */
-    strcpy(g->data, p->name);
-    g->count = cnt ? cnt : 1;
-    g->dfd = p->dfd;
-    snprintf(g->ref, sizeof g->ref, "%s", p->host);
-    return 1;
-}
-
-/* Is the directory entry `name` of the directory open on `dirfd` a symlink that
- * is a name of a link2symlink group -- proot's (an absolute host path into an
- * ".l2s.<name>NNNN" indirection) or the emulator's own (a bare ".l2s.<ino>")?
- * Only the text of the link is looked at: this decides what getdents calls the
- * entry (a hardlink is a regular file, so find -type f must see it), where
- * lstat, which does the whole check, decides what it is. */
-static int l2s_dirent_member(struct Machine *m, int dirfd, const char *name) {
-    char tgt[PATH_MAX];
-    ssize_t n = readlinkat(dirfd, name, tgt, sizeof tgt - 1);
-    if (n <= 0) return 0;
-    tgt[n] = '\0';
-    unsigned long long ino;
-    if (!strchr(tgt, '/')) return l2s_parse_data(tgt, &ino);
-    const char *gp = l2s_unhost(m, tgt);
-    const char *sl = gp ? strrchr(gp, '/') : NULL;
-    return sl && pr_is_ind(sl + 1);
-}
-
-/* A member, presented as what a hardlink is: the data file. The caller's pin
- * is replaced by one on the data file -- the group's directory descriptor
- * handed over, so nothing is opened twice and nothing leaks -- which is what
- * every call that was told not to follow the last name needs (l2s_deref_pin).
- * `host` becomes the data file's path, so the :ro test judges the mount the
- * data is on: writing the data is what the call will do. 1 when replaced. */
-static int pr_deref_pin(struct Machine *m, PathPin *p) {
-    PrGroup g;
-    if (pr_resolve_member(m, p, &g, PR_LOOKS_READERS) != 1) return 0;
-    const char *sl = strrchr(g.ipin.host, '/');
-    size_t dl = sl ? (size_t)(sl - g.ipin.host) + 1 : 0;
-    if (!sl || dl + strlen(g.data) + 1 > sizeof p->host) { pr_release(&g); return 0; }
-    char host[PATH_MAX];
-    memcpy(host, g.ipin.host, dl);
-    strcpy(host + dl, g.data);
-    path_unpin(p);
-    memcpy(p->host, host, dl + strlen(g.data) + 1);
-    p->dfd = g.ipin.dfd;
-    p->lowfd = g.ipin.lowfd;
-    p->pinned = 1;
-    strcpy(p->base, g.data);
-    p->name = p->base;
-    g.ipin.dfd = AT_FDCWD;         /* given away */
-    pr_release(&g);
-    return 1;
-}
-
-/* st_nlink of a data file a stat reached, from the count in its name -- if it
- * IS one: the indirection of that name must be there beside it, as a symlink.
- * A file that merely looks like a data file (a guest made it, or an image
- * did) is one link. */
-static void pr_fix_nlink(const PathPin *p, struct stat *st) {
-    unsigned long c;
-    if (!p->pinned || !S_ISREG(st->st_mode) || !pr_is_data(p->name, &c)) return;
-    char ind[PR_NAME_MAX + 1];
-    size_t il = strlen(p->name) - 5;
-    memcpy(ind, p->name, il);
-    ind[il] = '\0';
-    struct stat is;
-    if (fstatat(p->dfd, ind, &is, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(is.st_mode))
-        st->st_nlink = c ? c : 1;
-}
-
-/* Re-read the group's current data name and count from its indirection: the
- * count is a file's NAME, and another process may have renamed it. 0 or -errno
- * (the chain is gone). */
-static int pr_refresh(PrGroup *g) {
-    char t2[PATH_MAX];
-    ssize_t n = readlinkat(g->dfd, g->ind, t2, sizeof t2 - 1);
-    if (n < 0) return -errno;
-    t2[n] = '\0';
-    const char *ts = strrchr(t2, '/');
-    unsigned long c;
-    if (!ts || !pr_data_of(ts + 1, g->ind, &c)) return -EINVAL;
-    struct stat st;
-    if (fstatat(g->dfd, ts + 1, &st, AT_SYMLINK_NOFOLLOW) < 0) return -errno;
-    strcpy(g->data, ts + 1);
-    g->count = c;
-    return 0;
-}
-
-static unsigned pr_tmp_seq;
-
-/* Make a symlink, under a name of its own, to the data file `dname` -- the
- * indirection as it will be once it is renamed over the old one. */
-static int pr_tmp_make(PrGroup *g, const char *dname, char *tmp, size_t tmpsz) {
-    char target[PATH_MAX];
-    if ((size_t)snprintf(target, sizeof target, "%s%s", g->t2dir, dname) >= sizeof target)
-        return -ENAMETOOLONG;
-    snprintf(tmp, tmpsz, "%s.t%ld.%u", g->ind, (long)syscall(SYS_gettid),
-             __atomic_fetch_add(&pr_tmp_seq, 1, __ATOMIC_RELAXED));
-    unlinkat(g->dfd, tmp, 0);     /* one of ours left by a process whose id was reused */
-    if (symlinkat(target, g->dfd, tmp) < 0) return -errno;
-    return 0;
-}
-
-/* The one data file of the group in its directory, by scanning for
- * "<ind>.<NNNN>": the data file is only ever RENAMED, so there is one. Used
- * when the indirection does not name it -- two processes changing the count
- * at once can leave the indirection on whichever re-pointed last, and a
- * process killed between the two renames leaves it on a name that is gone.
- * 0 (*name filled), -ENOENT (there is none: the group is gone), or -EIO
- * (more than one: not guessed at). */
-static int pr_find_data(PrGroup *g, char *name, size_t namesz) {
-    fdwin_enter();   /* the scan's own descriptor (machine.h) */
-    int d2 = openat(g->dfd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    DIR *d = d2 >= 0 ? fdopendir(d2) : NULL;
-    if (!d) {
-        int e = errno;
-        if (d2 >= 0) close(d2);
-        fdwin_leave();
-        return -e;
-    }
-    struct dirent *de;
-    int found = 0;
-    unsigned long c;
-    while ((de = readdir(d)) != NULL) {
-        struct stat st;
-        if (!pr_data_of(de->d_name, g->ind, &c)) continue;
-        if (fstatat(g->dfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) < 0 || !S_ISREG(st.st_mode)) continue;
-        if (found++) break;
-        if (strlen(de->d_name) >= namesz) { found = 0; break; }   /* cannot happen: it is "<ind>.NNNN" */
-        strcpy(name, de->d_name);
-    }
-    closedir(d);
-    fdwin_leave();
-    return found == 1 ? 0 : found ? -EIO : -ENOENT;
-}
-
-/* Leave the indirection naming the data file that is there. The rename of the
- * data file is exact -- every change is a rename from the CURRENT name -- but
- * the re-point that follows is a separate step, and another process's can
- * land after ours with a name that was current a moment ago. Each adjuster
- * ends here, so whichever finishes last leaves the chain whole. 0, or -errno
- * when the group is gone. */
-static int pr_settle(struct PrGroup_ *g) {
-    for (int i = 0; i < 8; i++) {
-        int rf = pr_refresh(g);
-        if (rf == 0) return 0;
-        if (rf != -ENOENT && rf != -EINVAL) return rf;
-        char name[PR_NAME_MAX + 6], tmp[PR_NAME_MAX + 48];
-        int r = pr_find_data(g, name, sizeof name);
-        if (r < 0) return r;
-        if ((r = pr_tmp_make(g, name, tmp, sizeof tmp)) < 0) return r;
-        if (renameat(g->dfd, tmp, g->dfd, g->ind) < 0) {
-            int e = errno;
-            unlinkat(g->dfd, tmp, 0);
-            return -e;
-        }
-    }
-    return -EAGAIN;
-}
-
-/* Add (+1) or drop (-1) one name from the group's count -- proot's own steps:
- * rename the data file to its new count and re-point the indirection. The new
- * indirection is made under a temporary name and renamed over the old, so a
- * reader never finds the chain cut at the indirection (it can between the two
- * renames, as with proot). 0 or -errno; dropping the last name removes the
- * data and the indirection, and a vanished group is nothing to drop.
- *
- * The count is exact and the indirection is made whole: see pr_settle. */
-static int pr_adjust(struct Machine *m, PrGroup *g, int delta) {
-    if (host_ro(m, g->ref)) return -EROFS;
-    for (int attempt = 0; attempt < PR_LOOKS_LINK; attempt++) {
-        int rf = pr_refresh(g);       /* the count as it is NOW, not as it was read */
-        if (rf == -ENOENT || rf == -EINVAL) {
-            /* The chain is cut. Another process may be between its two
-             * renames: give it a moment. Past that it is not -- a process was
-             * killed there, or a re-point landed out of order -- and it is
-             * made whole here. */
-            if (attempt >= 4 && pr_settle(g) == 0) continue;
-            if (attempt < PR_LOOKS_LINK - 1) { pr_backoff(attempt); continue; }
-        }
-        if (rf < 0) return delta < 0 ? 0 : rf;
-        unsigned long nc;
-        if (delta < 0) {
-            if (g->count <= 1) {      /* the last name went */
-                unlinkat(g->dfd, g->data, 0);
-                unlinkat(g->dfd, g->ind, 0);
-                return 0;
-            }
-            nc = g->count - 1;
-        } else {
-            if (g->count >= PR_MAX_COUNT) return -EMLINK;
-            nc = g->count + 1;
-        }
-        char ndata[PR_NAME_MAX + 6], tmp[PR_NAME_MAX + 48];
-        snprintf(ndata, sizeof ndata, "%s.%04u", g->ind, (unsigned)(nc % 10000));
-        int r = pr_tmp_make(g, ndata, tmp, sizeof tmp);
-        if (r < 0) return r;
-        if (renameat(g->dfd, g->data, g->dfd, ndata) < 0) {
-            int e = errno;
-            unlinkat(g->dfd, tmp, 0);
-            if (e == ENOENT) { pr_backoff(attempt); continue; }   /* someone moved the count: look again */
-            return -e;
-        }
-        if (renameat(g->dfd, tmp, g->dfd, g->ind) < 0) {
-            int e = errno;
-            renameat(g->dfd, ndata, g->dfd, g->data);   /* put the count back */
-            unlinkat(g->dfd, tmp, 0);
-            return -e;
-        }
-        g->count = nc;
-        strcpy(g->data, ndata);
-        pr_settle(g);                 /* a re-point of another's may have landed after ours */
-        return 0;
-    }
-    return -EAGAIN;
-}
-
-/* link(src, dst) when `src` is a member of a proot group (or the data file a
- * following walk reached): a new member with the same text, after the count
- * has been raised -- so a failure leaves a count too high, never too low. 1
- * when it handled the call (*err = 0 or -errno), 0 when `src` is not one. */
-static int pr_link(struct Machine *m, const PathPin *src, const PathPin *dst, int *err) {
-    PrGroup g;
-    int isl = pr_resolve_member(m, src, &g, PR_LOOKS_LINK | PR_REPAIR);
-    if (isl == 0) isl = pr_resolve_data(src, &g);
-    if (isl == 0) return 0;
-    if (isl < 0) { *err = isl == -EAGAIN ? -ENOENT : isl; return 1; }   /* never "not a group" */
-    int rc;
-    struct stat dst_st;
-    if (!dst->pinned) {
-        rc = -EXDEV;                 /* a name in a zone (/proc, /dev) holds no link */
-    } else if (fstatat(dst->dfd, dst->name, &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
-        rc = -EEXIST;                /* link(2): the new name must not exist */
-    } else if ((rc = pr_adjust(m, &g, +1)) == 0) {
-        if (symlinkat(g.t1, dst->dfd, dst->name) < 0) {
-            rc = -errno;
-            pr_adjust(m, &g, -1);    /* the name was never made */
-        }
-    }
-    pr_release(&g);
-    *err = rc;
-    return 1;
-}
-
-/* A name of a proot group is going away: drop its count. Best effort by
- * design -- the name's own removal is the call's result and must stand, and a
- * count left high is a file left behind, where a failed removal would be a
- * lie to the guest. */
-static void pr_drop(struct Machine *m, PrGroup *g) {
-    pr_adjust(m, g, -1);
-}
-#endif /* L2S_ENABLED */
-
-/* -link2symlink: a group member is a regular FILE to the guest, whatever flags
- * the guest passed. The resolver already hides the symlink from every caller
- * that follows the final component; this hides it from the ones that asked NOT
- * to -- which the scheme otherwise left staring at a symlink of mode 0777 that
- * no hardlink has ever been, so `open(name, O_NOFOLLOW)` answered ELOOP where
- * the host would have opened the file, `access` granted whatever the file
- * forbade, and utimensat/fchownat/the l*xattr calls quietly worked on the link
- * instead of on the data every name of the group shares.
- *
- * Rewriting the pin costs nothing in containment. The target is a bare
- * basename in the very directory the pin already holds open -- l2s_link
- * refuses to spread a group across directories, and l2s_resolve refuses any
- * target with a '/' in it -- so the parent stays the same pinned inode and
- * only the final component changes. `host` deliberately keeps the guest's
- * spelling: what reads it is the :ro-bind test and the own-fd test, and those
- * are questions about the directory and about the /proc zone, which both names
- * answer alike.
- *
- * NOT for the callers that operate on the name AS a name -- unlink, rename,
- * link, readlink -- each of which does its own bookkeeping over the group; a
- * deref would aim them at the shared backing instead of the single name asked
- * about. Returns 1 when the pin was rewritten, 0 when there was nothing to do
- * (including every build and every run where the scheme is not in force). */
-int l2s_deref_pin(struct Machine *m, PathPin *p) {
-#ifdef L2S_ENABLED
-    if (!m->link2symlink || !p->pinned) return 0;
-    char data[L2S_NAME_MAX];
-    int own = l2s_resolve(p, data, NULL);
-    if (own < 0) return 0;
-    if (own == 0) return pr_deref_pin(m, p);     /* proot's scheme, or no group at all */
-    size_t n = strlen(data);
-    if (n >= sizeof p->base) return 0;
-    memcpy(p->base, data, n + 1);
-    p->name = p->base;      /* path_pin_spell and path_pin_final read `base` */
-    return 1;
-#else
-    (void)m; (void)p;
-    return 0;
-#endif
-}
-
 /* Copy `from` into `to`, data extents only. The copy is bounded by what the
  * guest itself WROTE, not by the size it gave the file: a memfd is sparse, and
  * a guest can ftruncate one to a terabyte for the price of a syscall. Reading
@@ -2003,11 +925,7 @@ static int own_memfd_reopen(CPU *c, int own, int gflags, int *tiered) {
      * the snapshot is complete (machine.h, "the emulator's own
      * descriptors"); forgotten, not closed, on the way out. */
     fdwin_enter();
-#if defined(__BIONIC__) && defined(SYS_memfd_create)
-    int nfd = (int)syscall(SYS_memfd_create, "fdreopen", 2 /* MFD_ALLOW_SEALING */);
-#else
     int nfd = memfd_create("fdreopen", MFD_ALLOW_SEALING);
-#endif
     if (nfd < 0) {
         nfd = a64_mfdfile(0);                    /* the tier's own backing */
         if (nfd < 0) { fdwin_leave(); errno = EACCES; return -1; }
@@ -2154,15 +1072,6 @@ static u64 open_at(CPU *c, int dirfd, u64 path_va, int gflags, mode_t mode,
     /* The name went missing between the look above and the open: still the
      * create a read-only mount refuses. */
     if (fd < 0 && errno == ENOENT && ro && (gflags & O_CREAT)) errno = EROFS;
-    /* A guest that passed O_NOFOLLOW about one of the emulated-hardlink
-     * scheme's names has just been told ELOOP about a name that is a regular
-     * file to it, and that a host with real hardlinks would have opened. Only
-     * then is the group looked up, so the ordinary path costs nothing: a guest
-     * that did NOT ask for O_NOFOLLOW never gets here, because the resolver
-     * followed the link and the pin already names the backing. */
-    if (fd < 0 && errno == ELOOP && (gflags & G_O_NOFOLLOW) &&
-        l2s_deref_pin(c->m, &pin))
-        fd = openat(pin.dfd, pin.name, hflags | O_NOFOLLOW, mode);
     {   /* Close the pin before anything else allocates a descriptor. */
         int e = errno, dfd = pin.dfd;
         path_unpin(&pin);
@@ -2460,9 +1369,7 @@ SYSDEF(pwrite64) {
  * offset rides in pos_l (a3) and pos_from_hilo() drops pos_h (a4), matching
  * pwrite64 above; the RWF_* flag bits are arch-generic, so a5 passes straight
  * through. offset == -1 means "use the current file position" (as with
- * readv/writev), which the host wrapper honors. Bionic (Termux) is LP64 and
- * historically didn't declare the wrapper, so issue the raw syscall there with
- * the offset in a single register and pos_h = 0. */
+ * readv/writev), which the host wrapper honors. */
 SYSDEF(preadv2) {
     { s64 pr; if (procfs_pre_read(c, (int)a0, (s64)a3, &pr)) return (u64)pr; }   /* -1 = current pos, as here */
     struct iovec iov[XFER_IOV];
@@ -2474,11 +1381,7 @@ SYSDEF(preadv2) {
     int r = xfer_begin(c, (int)a0, g, cnt, 1, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
     ssize_t n;
-#if defined(__BIONIC__) && defined(SYS_preadv2)
-    n = syscall(SYS_preadv2, (int)a0, x.iov, x.n, (long)(off_t)a3, 0L, (int)a5);
-#else
     n = preadv2((int)a0, x.iov, x.n, (off_t)a3, (int)a5);
-#endif
     return xfer_finish(c, &x, n);
 }
 
@@ -2500,11 +1403,7 @@ SYSDEF(pwritev2) {
     int r = xfer_begin(c, (int)a0, g, cnt, 0, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
     ssize_t n;
-#if defined(__BIONIC__) && defined(SYS_pwritev2)
-    n = syscall(SYS_pwritev2, (int)a0, x.iov, x.n, (long)(off_t)a3, 0L, (int)a5);
-#else
     n = pwritev2((int)a0, x.iov, x.n, (off_t)a3, (int)a5);
-#endif
     return xfer_finish(c, &x, n);
 }
 
@@ -2551,9 +1450,6 @@ SYSDEF(lseek) {
 SYSDEF(fstat) {
     struct stat st;
     if (fstat((int)a0, &st) < 0) return host_err();
-#ifdef L2S_ENABLED
-    if (c->m->link2symlink) l2s_fix_fd((int)a0, &st);
-#endif
     mfd_stat_fixup(c->m, (int)a0, &st);
     GStat g;
     gstat_from_host(c->m, &g, &st);
@@ -2579,9 +1475,6 @@ SYSDEF(newfstatat) {
              * of -100 answered EBADF instead) */
             r = fstatat((int)(s32)a0, "", &st, AT_EMPTY_PATH);
             if (r < 0) return host_err();
-#ifdef L2S_ENABLED
-            if (c->m->link2symlink) l2s_fix_fd((int)(s32)a0, &st);
-#endif
             mfd_stat_fixup(c->m, (int)(s32)a0, &st);
             goto out;
         }
@@ -2593,25 +1486,12 @@ SYSDEF(newfstatat) {
         unsigned rf = (gf & G_AT_SYMLINK_NOFOLLOW) ? PATH_NOFOLLOW_LAST : 0;
         int rr = resolve_pin(c, (int)(s32)a0, a1, rf, &pin, canon);
         if (rr < 0) return (u64)(s64)rr;
-#ifdef L2S_ENABLED
-        if (c->m->link2symlink) {
-            int h = l2s_stat(&pin, &st);   /* present an l2s symlink as backing */
-            if (h == 1) { path_unpin(&pin); goto out; }
-            if (h < 0) { path_unpin(&pin); return (u64)(s64)h; }
-            /* A name of a proot group is the data file to a lstat as it is to
-             * a stat (which the walk already followed to it). */
-            if (gf & G_AT_SYMLINK_NOFOLLOW) pr_deref_pin(c->m, &pin);
-        }
-#endif
         /* Pinned: the walk already followed the final component, so nothing
          * the host resolves now may follow one (machine.h, PathPin). Unpinned
          * (the /proc zone) the guest's own flag still decides -- lstat of a
          * magic link must report the link. */
         int hf = (pin.pinned || (gf & G_AT_SYMLINK_NOFOLLOW)) ? AT_SYMLINK_NOFOLLOW : 0;
         r = fstatat(pin.dfd, pin.name, &st, hf);
-#ifdef L2S_ENABLED
-        if (r == 0 && c->m->link2symlink) pr_fix_nlink(&pin, &st);   /* proot: count in the name */
-#endif
         /* The path spelling of one of our own fds must agree with the fd's own
          * stat: a memfd whose mode the registry holds reads the same either
          * way. (The host answers this stat even where it refuses the open.) */
@@ -2737,11 +1617,6 @@ SYSDEF(faccessat2) {
     unsigned rf = (gf & G_AT_SYMLINK_NOFOLLOW) ? PATH_NOFOLLOW_LAST : 0;
     int r = resolve_pin(c, (int)(s32)a0, a1, rf, &pin, canon);
     if (r < 0) return (u64)(s64)r;
-    /* AT_SYMLINK_NOFOLLOW on a real hardlink is a no-op -- the kernel judges
-     * the file -- so an emulated one must be judged by its backing and not by
-     * the 0777 symlink standing in for it (faccessat itself takes no flags,
-     * so it always follows and there is nothing to undo there). */
-    if (gf & G_AT_SYMLINK_NOFOLLOW) l2s_deref_pin(c->m, &pin);
     u64 ret = c->m->fake_id
                   ? access_faked(c->m, &pin, (int)a2, (gf & G_AT_EACCESS) != 0)
                   : access_host(&pin, (int)a2);
@@ -2801,23 +1676,6 @@ SYSDEF(readlinkat) {
             rn += (ssize_t)(sizeof sfx - 1);
         }
     } else {
-#ifdef L2S_ENABLED
-        if (c->m->link2symlink) {
-            char backing[L2S_NAME_MAX]; unsigned long count;
-            if (l2s_resolve(&pin, backing, &count) == 1) {
-                path_unpin(&pin);
-                return (u64)(s64)-EINVAL;   /* a regular file to the guest, not a link */
-            }
-            PrGroup pg;
-            int prm = pr_resolve_member(c->m, &pin, &pg, PR_LOOKS_READERS);
-            if (prm == 1) {                 /* a name of a proot group: the same */
-                pr_release(&pg);
-                path_unpin(&pin);
-                return (u64)(s64)-EINVAL;
-            }
-            if (prm < 0 && prm != -EAGAIN) { path_unpin(&pin); return (u64)(s64)prm; }
-        }
-#endif
         /* readlinkat never follows the final component, so the pin alone is
          * the whole guarantee here. */
         rn = readlinkat(pin.dfd, pin.name, buf, sizeof buf - 1);
@@ -2843,20 +1701,6 @@ SYSDEF(readlinkat) {
                 path_strip_rootfs(c->m, buf);
             rn = (ssize_t)strlen(buf);
         }
-#ifdef L2S_ENABLED
-        /* proot's own bookkeeping links (the indirection a member names) are
-         * visible in the l2s directory and carry the rootfs's HOST path; the
-         * guest is told the path it can use, as it is for every other link
-         * that names the rootfs. */
-        if (c->m->link2symlink && buf[0] == '/') {
-            buf[rn] = 0;
-            const char *gp = l2s_unhost(c->m, buf);
-            if (gp && gp != buf) {
-                memmove(buf, gp, strlen(gp) + 1);
-                rn = (ssize_t)strlen(buf);
-            }
-        }
-#endif
     }
     /* Report the target in the guest's own view: a link that resolves to a
      * guest path (a magic self-link, or a /proc/self/fd entry mapped back
@@ -2992,8 +1836,8 @@ static size_t dev_inject_dents(int dirfd, u8 *buf, size_t used, size_t cap) {
 
 SYSDEF(getdents64) {
     /* linux_dirent64 layout is a fixed kernel ABI, identical for guest and
-     * host. Two filters may apply: hide ".l2s.*" backing files (-link2symlink),
-     * and hide non-guest PIDs from the top-level /proc (pid-namespace view).
+     * host. One filter may apply: hide non-guest PIDs from the top-level /proc
+     * (pid-namespace view).
      * Names sit at record offset +19 (8 d_ino + 8 d_off + 2 d_reclen + 1
      * d_type). We also append synthetic records for entries with no physical
      * dirent in the rootfs: the passthrough /dev device nodes (dev_inject_dents)
@@ -3071,13 +1915,8 @@ SYSDEF(getdents64) {
     int want_inject = inject_dev || inject_binds;
     off_t pos0 = want_inject ? lseek((int)a0, 0, SEEK_CUR) : -1;
 
-    int l2s = 0;
-#ifdef L2S_ENABLED
-    l2s = c->m->link2symlink;
-#endif
-
     long n;
-    if (is_proc || l2s || nforeign) {
+    if (is_proc || nforeign) {
         /* Re-read if a whole batch is filtered away (0 would look like EOF). */
         for (;;) {
             n = syscall(SYS_getdents64, (int)a0, buf, len);
@@ -3089,18 +1928,6 @@ SYSDEF(getdents64) {
                 if (reclen == 0 || o + reclen > (size_t)n) break;
                 const char *nm = (const char *)(buf + o + 19);
                 int keep = 1;
-#ifdef L2S_ENABLED
-                if (l2s && l2s_hidden(nm)) keep = 0;
-#endif
-#ifdef L2S_ENABLED
-                /* A name of a link2symlink group is a symlink to the host and
-                 * the one regular file a hardlink is to the guest: lstat says
-                 * so, and the type the directory reports must agree, or find
-                 * -type f, ls -F and every tool that trusts d_type pass them by. */
-                if (keep && l2s && buf[o + 18] == 10 /*DT_LNK*/ &&
-                    l2s_dirent_member(c->m, (int)a0, nm))
-                    buf[o + 18] = 8;                              /* DT_REG */
-#endif
                 if (keep && is_proc && !proc_keep_name(nm)) keep = 0;
                 if (keep && nforeign) {
                     s32 t = (s32)atoi(nm);
@@ -3210,7 +2037,7 @@ SYSDEF(getxattr) {   /* (path, name, value, size) — follow */
 SYSDEF(lgetxattr) {  /* (path, name, value, size) — nofollow */
     char name[XATTR_NAME_BUF], spell[PATH_MAX];
     PathPin pin;
-    int r = resolve_at_spell_nofollow(c, G_AT_FDCWD, a0, &pin, spell);
+    int r = resolve_at_spell(c, G_AT_FDCWD, a0, PATH_NOFOLLOW_LAST, &pin, spell);
     if (r < 0) return (u64)(s64)r;
     long nn = xattr_name(c, name, a1);
     u64 ret = nn < 0 ? (u64)(s64)nn : xattr_read(c, spell, -1, 0, name, a2, a3);
@@ -3235,7 +2062,7 @@ SYSDEF(listxattr) {  /* (path, list, size) — follow */
 SYSDEF(llistxattr) { /* (path, list, size) — nofollow */
     char spell[PATH_MAX];
     PathPin pin;
-    int r = resolve_at_spell_nofollow(c, G_AT_FDCWD, a0, &pin, spell);
+    int r = resolve_at_spell(c, G_AT_FDCWD, a0, PATH_NOFOLLOW_LAST, &pin, spell);
     if (r < 0) return (u64)(s64)r;
     u64 ret = xattr_read(c, spell, -1, 0, NULL, a1, a2);
     path_unpin(&pin);
@@ -3259,7 +2086,7 @@ SYSDEF(setxattr) {   /* (path, name, value, size, flags) — follow */
 SYSDEF(lsetxattr) {  /* (path, name, value, size, flags) — nofollow */
     char name[XATTR_NAME_BUF], spell[PATH_MAX];
     PathPin pin;
-    int r = resolve_at_spell_nofollow(c, G_AT_FDCWD, a0, &pin, spell);
+    int r = resolve_at_spell(c, G_AT_FDCWD, a0, PATH_NOFOLLOW_LAST, &pin, spell);
     if (r < 0) return (u64)(s64)r;
     long nn = xattr_name(c, name, a1);
     u64 ret = nn < 0            ? (u64)(s64)nn
@@ -3291,7 +2118,7 @@ SYSDEF(removexattr) {  /* (path, name) — follow */
 SYSDEF(lremovexattr) { /* (path, name) — nofollow */
     char name[XATTR_NAME_BUF], spell[PATH_MAX];
     PathPin pin;
-    int r = resolve_at_spell_nofollow(c, G_AT_FDCWD, a0, &pin, spell);
+    int r = resolve_at_spell(c, G_AT_FDCWD, a0, PATH_NOFOLLOW_LAST, &pin, spell);
     if (r < 0) return (u64)(s64)r;
     long nn = xattr_name(c, name, a1);
     u64 ret = nn < 0                  ? (u64)(s64)nn
@@ -4834,29 +3661,8 @@ SYSDEF(unlinkat) {
         return (u64)(s64)-e;
     }
     if (host_ro(c->m, pin.host)) { path_unpin(&pin); return (u64)(s64)-EROFS; }
-#ifdef L2S_ENABLED
-    char backing[L2S_NAME_MAX]; unsigned long count; int isl = 0;
-    PrGroup pg; int prm = 0;
-    if (c->m->link2symlink && !flags) {
-        isl = l2s_resolve(&pin, backing, &count);
-        if (isl < 0) isl = 0;   /* probe error: fall through to a plain unlink */
-        if (isl == 0) {         /* not the emulator's own scheme: proot's? */
-            prm = pr_resolve_member(c->m, &pin, &pg, PR_LOOKS_LINK | PR_REPAIR);   /* it mutates: be patient */
-            if (prm < 0) prm = 0;      /* still cannot tell: the name goes, its count is left (high, never low) */
-        }
-    }
-#endif
     int ur = unlinkat(pin.dfd, pin.name, flags);   /* never follows a symlink */
     u64 e = ur < 0 ? host_err() : 0;
-#ifdef L2S_ENABLED
-    /* The group bookkeeping lives in the same pinned directory, so it has to
-     * happen before the pin is dropped. */
-    if (ur == 0 && isl == 1) l2s_decref(pin.dfd, backing, count);
-    if (prm == 1) {
-        if (ur == 0) pr_drop(c->m, &pg);           /* after the name is gone, never before */
-        pr_release(&pg);
-    }
-#endif
     path_unpin(&pin);
     return ur < 0 ? e : 0;
 }
@@ -4876,53 +3682,8 @@ SYSDEF(renameat) {
         path_unpin(&p1); path_unpin(&p2);
         return (u64)(s64)-EROFS;
     }
-#ifdef L2S_ENABLED
-    char backing[L2S_NAME_MAX]; unsigned long count; int isl = 0;
-    if (c->m->link2symlink && strcmp(h1, h2) != 0) {
-        isl = l2s_resolve(&p2, backing, &count);   /* dest replaced by the rename */
-        if (isl < 0) isl = 0;
-        /* Moving a group member to another directory cannot be a plain host
-         * rename: the symlink's same-directory target would stop resolving. */
-        int lerr = 0;
-        if (l2s_rename_out(c->m, &p1, &p2, 1, &lerr)) {
-            if (lerr == 0 && isl == 1) l2s_decref(p2.dfd, backing, count);
-            path_unpin(&p1); path_unpin(&p2);
-            return lerr < 0 ? (u64)(s64)lerr : 0;
-        }
-    }
-#endif
-#ifdef L2S_ENABLED
-    /* The destination may be a name of a proot group, and replacing it takes
-     * that name away. And if the SOURCE is a name of the same group, the two
-     * are hardlinks of one file, which rename(2) leaves exactly as they are
-     * (and reports success): done here, since renaming one symlink over the
-     * other would take a name away the guest was promised stays. */
-    PrGroup pgd; int prd = 0;
-    if (c->m->link2symlink && strcmp(h1, h2) != 0 && isl != 1) {
-        prd = pr_resolve_member(c->m, &p2, &pgd, PR_LOOKS_LINK | PR_REPAIR);
-        if (prd < 0) prd = 0;
-        if (prd == 1) {
-            PrGroup pgs;
-            int prs = pr_resolve_member(c->m, &p1, &pgs, PR_LOOKS_LINK | PR_REPAIR);
-            int same = prs == 1 && l2s_same_dir(pgs.dfd, pgd.dfd) && !strcmp(pgs.ind, pgd.ind);
-            if (prs == 1) pr_release(&pgs);
-            if (same) {
-                pr_release(&pgd);
-                path_unpin(&p1); path_unpin(&p2);
-                return 0;
-            }
-        }
-    }
-#endif
     int rr = renameat(p1.dfd, p1.name, p2.dfd, p2.name);   /* follows neither end */
     u64 e = rr < 0 ? host_err() : 0;
-#ifdef L2S_ENABLED
-    if (rr == 0 && isl == 1) l2s_decref(p2.dfd, backing, count);
-    if (prd == 1) {
-        if (rr == 0) pr_drop(c->m, &pgd);           /* the replaced name's reference */
-        pr_release(&pgd);
-    }
-#endif
     path_unpin(&p1); path_unpin(&p2);
     return rr < 0 ? e : 0;
 }
@@ -4943,52 +3704,6 @@ SYSDEF(renameat2) {
         path_unpin(&p1); path_unpin(&p2);
         return (u64)(s64)-EROFS;
     }
-#ifdef L2S_ENABLED
-    /* RENAME_NOREPLACE is plain rename plus "the destination must not exist",
-     * so a group member leaving its directory needs the same handling; the
-     * helper enforces the extra condition itself. */
-    if (c->m->link2symlink && (unsigned)a4 == 1 /*RENAME_NOREPLACE*/ &&
-        strcmp(h1, h2) != 0) {
-        char backing[L2S_NAME_MAX]; unsigned long count;
-        int isl = l2s_resolve(&p2, backing, &count);
-        int lerr = 0;
-        if (l2s_rename_out(c->m, &p1, &p2, 0, &lerr)) {
-            if (lerr == 0 && isl == 1) l2s_decref(p2.dfd, backing, count);
-            path_unpin(&p1); path_unpin(&p2);
-            return lerr < 0 ? (u64)(s64)lerr : 0;
-        }
-    }
-    /* RENAME_EXCHANGE swaps two names, so BOTH end up where the other was, and
-     * a group member among them cannot simply move: its symlink names a bare
-     * same-directory basename, which resolves to nothing in the other
-     * directory. The host reported success and left a dangling name whose
-     * reference the marker still counted, so the backing could never be
-     * reclaimed -- the same pair of symptoms a plain cross-directory rename
-     * used to have. Detach whichever sides are members first; the host then
-     * exchanges two ordinary files.
-     *
-     * Only across directories: every member of a group lives with its backing
-     * (l2s_link materializes a cross-directory hardlink instead of joining
-     * one), so within one directory both targets still resolve after the swap
-     * -- and the two sides of a cross-directory exchange are therefore never
-     * members of the same group. Both must exist for the exchange to be legal,
-     * so a missing side is left to the host's ENOENT rather than paying for a
-     * detach the call was going to fail anyway. */
-    if (c->m->link2symlink && (unsigned)a4 == 2 /*RENAME_EXCHANGE*/ &&
-        strcmp(h1, h2) != 0) {
-        struct stat s1, s2;
-        if (!l2s_same_dir(p1.dfd, p2.dfd) &&
-            fstatat(p1.dfd, p1.name, &s1, AT_SYMLINK_NOFOLLOW) == 0 &&
-            fstatat(p2.dfd, p2.name, &s2, AT_SYMLINK_NOFOLLOW) == 0) {
-            int lerr = 0;
-            if ((l2s_detach(c->m, &p1, &lerr) && lerr < 0) ||
-                (l2s_detach(c->m, &p2, &lerr) && lerr < 0)) {
-                path_unpin(&p1); path_unpin(&p2);
-                return (u64)(s64)lerr;
-            }
-        }
-    }
-#endif
     long rr = syscall(SYS_renameat2, p1.dfd, p1.name, p2.dfd, p2.name, (unsigned)a4);
     u64 ret = rr < 0 ? host_err() : 0;
     path_unpin(&p1); path_unpin(&p2);
@@ -5058,43 +3773,8 @@ SYSDEF(linkat) {
      * is the race. Unpinned it still carries the guest's flag, which is what
      * lets "/proc/self/fd/N" (an O_TMPFILE the guest is naming) materialize. */
     int hflags = (!p1.pinned && (gf & G_AT_SYMLINK_FOLLOW)) ? AT_SYMLINK_FOLLOW : 0;
-#ifdef L2S_ENABLED
-    /* A name of a proot group is a symlink to the host, so a host link(2) of it
-     * makes a second name for the SYMLINK -- or, where the host refuses links,
-     * a copy -- and in neither case the count (a name added that is not
-     * counted is one the last unlink deletes the data from under). It is
-     * asked first, whatever the host would say. */
-    if (c->m->link2symlink) {
-        int perr = 0;
-        if (pr_link(c->m, &p1, &p2, &perr)) {
-            path_unpin(&p1); path_unpin(&p2);
-            return perr < 0 ? (u64)(s64)perr : 0;
-        }
-    }
-#endif
-#if defined(L2S_ENABLED) && defined(A64_L2S_FORCE)
-    /* Test hook: exercise the l2s path even where the host allows hardlinks. */
-    if (c->m->link2symlink) {
-        u64 lret = (u64)(s64)l2s_link(c->m, &p1, &p2);
-        path_unpin(&p1); path_unpin(&p2);
-        return lret;
-    }
-#endif
     int lr = linkat(p1.dfd, p1.name, p2.dfd, p2.name, hflags);
     if (lr == 0) { path_unpin(&p1); path_unpin(&p2); return 0; }
-#ifdef L2S_ENABLED
-    /* Android refuses hardlinks with EXDEV/EPERM/EACCES depending on the path
-     * (an O_TMPFILE publish via linkat(AT_SYMLINK_FOLLOW) yields EACCES), and a
-     * filesystem that lacks links reports EOPNOTSUPP; fall back for all. A
-     * genuine permission error still surfaces, since the copy/symlink then
-     * fails the same way. */
-    if (c->m->link2symlink && (errno == EXDEV || errno == EPERM
-                               || errno == EACCES || errno == EOPNOTSUPP)) {
-        u64 lret = (u64)(s64)l2s_link(c->m, &p1, &p2);
-        path_unpin(&p1); path_unpin(&p2);
-        return lret;
-    }
-#endif
     { u64 e = host_err(); path_unpin(&p1); path_unpin(&p2); return e; }
 }
 
@@ -5237,9 +3917,6 @@ SYSDEF(fchmodat2) {
     PathPin pin;
     int r = resolve_pin(c, dirfd, a1, nofollow ? PATH_NOFOLLOW_LAST : 0, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
-    /* An emulated hardlink is a symlink only on the host: its mode is the
-     * file's (l2s_deref_pin), as for lchown. */
-    if (nofollow) l2s_deref_pin(c->m, &pin);
     return chmod_pinned(c, &pin, a2, nofollow);
 }
 
@@ -5268,10 +3945,6 @@ SYSDEF(fchownat) {
     unsigned rf = (gf & G_AT_SYMLINK_NOFOLLOW) ? PATH_NOFOLLOW_LAST : 0;
     int r = resolve_pin(c, (int)(s32)a0, a1, rf, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
-    /* lchown of an emulated hardlink is a chown of the file: the flag has no
-     * link to spare here, and ownership belongs to the data every name of the
-     * group shares (l2s_deref_pin). */
-    if (gf & G_AT_SYMLINK_NOFOLLOW) l2s_deref_pin(c->m, &pin);
     int hf = (pin.pinned || (gf & G_AT_SYMLINK_NOFOLLOW)) ? AT_SYMLINK_NOFOLLOW : 0;
     u64 ret = host_ro(c->m, pin.host)
                   ? (u64)(s64)-EROFS
@@ -5344,10 +4017,6 @@ SYSDEF(utimensat) {
     int r = path_resolve_pin(c->m, dfd, n == 0 && (gf & G_AT_EMPTY_PATH) ? "." : gpath,
                              rf, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
-    /* As fchownat: timestamps belong to the shared data, so a no-follow stamp
-     * on an emulated hardlink has to land on the backing. Left alone, the call
-     * returned 0 and moved a timestamp nothing could ever read back. */
-    if (gf & G_AT_SYMLINK_NOFOLLOW) l2s_deref_pin(c->m, &pin);
     int hf = (pin.pinned || (gf & G_AT_SYMLINK_NOFOLLOW)) ? AT_SYMLINK_NOFOLLOW : 0;
     u64 ret = host_ro(c->m, pin.host) ? (u64)(s64)-EROFS
             : utimensat(pin.dfd, pin.name, tsp, hf) < 0 ? host_err() : 0;
@@ -5360,72 +4029,21 @@ SYSDEF(fdatasync) { return fdatasync((int)a0) < 0 ? host_err() : 0; }
 
 SYSDEF(sync) { (void)c;(void)a0;(void)a1;(void)a2;(void)a3;(void)a4;(void)a5; sync(); return 0; }
 
-/* syncfs/readahead/sync_file_range: Bionic only declares these wrappers on
- * newer API levels, so issue the raw syscalls there -- all three numbers are on
- * the Android 8 seccomp allow-list.  Termux also builds for 32-bit ARM, and
- * there an argument the guest passed in one register needs two of the host's,
- * so the halves have to be handed over one at a time: syscall(3) is variadic,
- * and giving it an s64 would let the ABI's own 8-byte varargs alignment insert
- * padding between the words that the kernel is not expecting. glibc's and
- * musl's wrappers do all of this themselves. */
-#if __SIZEOF_LONG__ == 4
-/* A 64-bit syscall argument as the two words an ILP32 register pair holds,
- * lower-numbered register first. */
-#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
-#define SC_ARG64(x) (long)(u32)((u64)(x) >> 32), (long)(u32)(u64)(x)
-#else
-#define SC_ARG64(x) (long)(u32)(u64)(x), (long)(u32)((u64)(x) >> 32)
-#endif
-#endif
-
 SYSDEF(syncfs) {
-#ifdef __BIONIC__
-    return syscall(SYS_syncfs, (int)a0) < 0 ? host_err() : 0;
-#else
     return syncfs((int)a0) < 0 ? host_err() : 0;
-#endif
 }
 
 SYSDEF(readahead) {
     ssize_t n;
-#if !defined(__BIONIC__)
     n = readahead((int)a0, (off_t)a1, (size_t)a2);
-#elif __SIZEOF_LONG__ == 8
-    n = syscall(SYS_readahead, (int)a0, (off_t)a1, (size_t)a2);
-#elif defined(__ARM_EABI__)
-    /* What decides the register layout is the kernel's own prototype --
-     * (int fd, loff_t offset, size_t count) -- compiled for this ABI, which
-     * starts a 64-bit argument on an even-numbered register. So the offset
-     * skips one and the count lands a register further out than its position
-     * suggests. The dummy word is the padding the compiler would emit. */
-    n = syscall(SYS_readahead, (int)a0, 0L, SC_ARG64(a1), (long)(size_t)a2);
-#else
-    n = syscall(SYS_readahead, (int)a0, SC_ARG64(a1), (long)(size_t)a2);
-#endif
     return n < 0 ? host_err() : (u64)n;
 }
 
 SYSDEF(sync_file_range) {
-    /* (fd, offset, nbytes, flags); the SYNC_FILE_RANGE_* flags are arch-generic,
-     * but the syscall carrying them is not. 32-bit ARM has no
-     * __NR_sync_file_range at all: it carries sync_file_range2, which takes the
-     * flags second precisely so that the two 64-bit arguments each start on an
-     * even-numbered register and need no padding of their own. Reaching for the
-     * undeclared wrapper there was the whole bug -- a Termux arm build did not
-     * compile. */
+    /* (fd, offset, nbytes, flags); the SYNC_FILE_RANGE_* flags are arch-generic. */
     (void)a4; (void)a5;
     long r;
-#if !defined(__BIONIC__)
     r = sync_file_range((int)a0, (off_t)(s64)a1, (off_t)(s64)a2, (unsigned)a3);
-#elif __SIZEOF_LONG__ == 8
-    r = syscall(SYS_sync_file_range, (int)a0, (s64)a1, (s64)a2, (unsigned)a3);
-#elif defined(SYS_sync_file_range2)
-    r = syscall(SYS_sync_file_range2, (int)a0, (unsigned)a3,
-                SC_ARG64(a1), SC_ARG64(a2));
-#else
-    r = syscall(SYS_sync_file_range, (int)a0, SC_ARG64(a1), SC_ARG64(a2),
-                (unsigned)a3);
-#endif
     return r < 0 ? host_err() : 0;
 }
 
@@ -5655,36 +4273,6 @@ SYSDEF(statx) {
         PathPin pin;
         if ((rr = path_pin(c->m, canon, host, &pin)) < 0) return (u64)(s64)rr;
         int hf = (pin.pinned || (gf & G_AT_SYMLINK_NOFOLLOW)) ? AT_SYMLINK_NOFOLLOW : 0;
-#ifdef L2S_ENABLED
-        char l2sb[L2S_NAME_MAX]; unsigned long l2sc;
-        /* As newfstatat: a lstat of a name of a proot group asks about the data. */
-        if (c->m->link2symlink && (gf & G_AT_SYMLINK_NOFOLLOW) &&
-            l2s_resolve(&pin, l2sb, NULL) == 0)
-            pr_deref_pin(c->m, &pin);
-        if (c->m->link2symlink && l2s_target(&pin, l2sb, &l2sc) == 1) {
-            /* Present the backing file (regular) with the group's link count.
-             * It lives in the pinned directory, beside the name asked about. */
-            r = host_statx(pin.dfd, l2sb, AT_SYMLINK_NOFOLLOW, (unsigned)a3, buf);
-            if (r < 0 && errno == ENOSYS) {
-                struct stat st;
-                r = fstatat(pin.dfd, l2sb, &st, AT_SYMLINK_NOFOLLOW);
-                if (r == 0) statx_from_stat(buf, &st);
-            }
-            u16 bmode = 0;
-            memcpy(&bmode, buf + 28, 2);                /* stx_mode */
-            if (r == 0 && !S_ISREG(bmode)) {            /* not the scheme's file: as l2s_stat */
-                r = host_statx(pin.dfd, pin.name, hf, (unsigned)a3, buf);
-                if (r < 0 && errno == ENOSYS) {
-                    struct stat st;
-                    r = fstatat(pin.dfd, pin.name, &st, hf);
-                    if (r == 0) statx_from_stat(buf, &st);
-                }
-            } else if (r == 0) {
-                u32 nl = l2sc ? (u32)l2sc : 1;
-                memcpy(buf + 16, &nl, 4);
-            }
-        } else
-#endif
         {
             r = host_statx(pin.dfd, pin.name, hf, (unsigned)a3, buf);
             if (r < 0 && errno == ENOSYS) {
@@ -5692,20 +4280,6 @@ SYSDEF(statx) {
                 r = fstatat(pin.dfd, pin.name, &st, hf);
                 if (r == 0) statx_from_stat(buf, &st);
             }
-#ifdef L2S_ENABLED
-            if (r == 0 && c->m->link2symlink) {   /* proot: the count is in the name */
-                struct stat fake = { 0 };
-                u16 mode;
-                memcpy(&mode, buf + 28, 2);       /* stx_mode */
-                fake.st_mode = mode;
-                fake.st_nlink = 0;
-                pr_fix_nlink(&pin, &fake);
-                if (fake.st_nlink) {
-                    u32 nl = (u32)fake.st_nlink;
-                    memcpy(buf + 16, &nl, 4);     /* stx_nlink */
-                }
-            }
-#endif
             if (r == 0) mfd_statx_fixup(c->m, proc_own_fd_path(host), buf);
         }
         /* As newfstatat: a synthesized /proc file the host refuses is still
@@ -6063,11 +4637,7 @@ SYSDEF(splice) {
      * bounds it anyway -- so the clamp is invisible to a looping caller. */
     size_t len = rw_count(a4);
     ssize_t n;
-#ifdef __BIONIC__
-    n = syscall(SYS_splice, (int)a0, inp, (int)a2, outp, len, (unsigned)a5);
-#else
     n = splice((int)a0, inp, (int)a2, outp, len, (unsigned)a5);
-#endif
     if (n < 0) return host_err();
     if (inp)  { s64 g = in_off;  if (copy_to_guest(c, a1, &g, 8) < 0) return (u64)(s64)-EFAULT; }
     if (outp) { s64 g = out_off; if (copy_to_guest(c, a3, &g, 8) < 0) return (u64)(s64)-EFAULT; }
@@ -6082,11 +4652,7 @@ SYSDEF(tee) {
     if (mfd_write_denied(c, (int)a1)) return (u64)(s64)-EPERM;
     size_t len = rw_count(a2);
     ssize_t n;
-#ifdef __BIONIC__
-    n = syscall(SYS_tee, (int)a0, (int)a1, len, (unsigned)a3);
-#else
     n = tee((int)a0, (int)a1, len, (unsigned)a3);
-#endif
     return n < 0 ? host_err() : (u64)n;
 }
 
@@ -6167,11 +4733,7 @@ SYSDEF(copy_file_range) {
      * MAX_RW_COUNT and reports the short copy. */
     size_t len = rw_count(a4);
     ssize_t n;
-#ifdef __BIONIC__
-    n = syscall(SYS_copy_file_range, (int)a0, inp, (int)a2, outp, len, (unsigned)a5);
-#else
     n = copy_file_range((int)a0, inp, (int)a2, outp, len, (unsigned)a5);
-#endif
     if (n < 0) return host_err();
     if (inp)  { s64 g = in_off;  if (copy_to_guest(c, a1, &g, 8) < 0) return (u64)(s64)-EFAULT; }
     if (outp) { s64 g = out_off; if (copy_to_guest(c, a3, &g, 8) < 0) return (u64)(s64)-EFAULT; }
@@ -6216,8 +4778,7 @@ SYSDEF(inotify_add_watch) {
     PathPin pin;
     char spell[PATH_MAX];
     unsigned rf = ((u32)a2 & 0x02000000u /*IN_DONT_FOLLOW*/) ? PATH_NOFOLLOW_LAST : 0;
-    int r = rf ? resolve_at_spell_nofollow(c, G_AT_FDCWD, a1, &pin, spell)
-               : resolve_at_spell(c, G_AT_FDCWD, a1, rf, &pin, spell);
+    int r = resolve_at_spell(c, G_AT_FDCWD, a1, rf, &pin, spell);
     if (r < 0) return (u64)(s64)r;
     /* No *at form at all, so the pinned parent is named by its descriptor and
      * IN_DONT_FOLLOW keeps the host off the final component -- which the walk

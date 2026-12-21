@@ -55,10 +55,9 @@ __thread FetchCache g_fcache;
  * every thread's cached translations at their next access. */
 #define DTLB_BITS 10                       /* 1024 entries x 16 B = 16 KB/thread */
 #define DTLB_SIZE (1u << DTLB_BITS)
-/* 16 bytes on every host: the JIT's inline probe turns the index into a byte
- * offset with a shift (and, on x86, a scaled-index addressing mode), so an
- * entry that shrank to 12 on ILP32 would need a multiply in the hot path. */
-typedef struct { u64 page; uintptr_t pte; A64_HOST_PTRPAD } DTlbEntry;
+/* 16 bytes: the JIT's inline probe turns the index into a byte offset with a
+ * scaled-index addressing mode. */
+typedef struct { u64 page; uintptr_t pte; } DTlbEntry;
 static __thread DTlbEntry g_dtlb[DTLB_SIZE];
 static __thread unsigned long g_dtlb_gen;  /* generation g_dtlb reflects; 0 = flushed */
 static unsigned long g_as_gen = 1;         /* never 0; word-sized: lock-free on ILP32 */
@@ -2905,41 +2904,6 @@ __thread BusJmpBuf g_bus_copy_jb;
 __thread int g_bus_armed;
 static __thread CPU *g_bus_cpu;
 
-#if defined(__arm__) && defined(__BIONIC__)
-/* See mmu.h: libc sigsetjmp on this target parks a cookie-mangled value in
- * the live sp register while it saves, and an async signal delivered in that
- * window is fatal. These save the same callee-saved state (plus fpscr, which
- * libc setjmp also carries) without ever writing a non-pointer to sp: the
- * only sp write is longjmp's single `mov sp, r2` of the saved value. Thumb2
- * and ARM encodings both exist for every instruction used. */
-__attribute__((naked)) int bus_setjmp(BusJmpBuf *jb) {
-    __asm__ volatile(
-        "mov    r1, sp\n\t"
-        "stmia  r0!, {r4-r11}\n\t"
-        "str    r1, [r0], #4\n\t"
-        "str    lr, [r0], #4\n\t"
-        "vmrs   r1, fpscr\n\t"
-        "str    r1, [r0], #4\n\t"
-        "vstmia r0!, {d8-d15}\n\t"
-        "movs   r0, #0\n\t"
-        "bx     lr\n\t");
-}
-__attribute__((naked)) void bus_longjmp(BusJmpBuf *jb, int val) {
-    __asm__ volatile(
-        "ldmia  r0!, {r4-r11}\n\t"
-        "ldr    r2, [r0], #4\n\t"
-        "ldr    lr, [r0], #4\n\t"
-        "mov    sp, r2\n\t"
-        "ldr    r2, [r0], #4\n\t"
-        "vmsr   fpscr, r2\n\t"
-        "vldmia r0!, {d8-d15}\n\t"
-        "movs   r0, r1\n\t"
-        "bne    1f\n\t"
-        "movs   r0, #1\n\t"
-        "1:\n\t"
-        "bx     lr\n\t");
-}
-#endif
 
 void as_bus_arm(CPU *c, int mode) { g_bus_cpu = c; g_bus_armed = mode; }
 void as_bus_disarm(void) { g_bus_armed = 0; }

@@ -59,26 +59,14 @@ static int settable_clock(s32 clk) {
     return clk == 0 /*REALTIME*/ || (clk < 0 && clockid_allowed(clk));
 }
 
-/* GTimespec is struct __kernel_timespec. A 32-bit host's plain
- * SYS_clock_settime takes two 32-bit words, so it uses the time64 call, and
- * builds the 32-bit pair only for a kernel older than 5.1. settimeofday's
- * timeval is two longs on every host. */
+/* GTimespec is struct __kernel_timespec, which is the 64-bit host's
+ * timespec. */
 SYSDEF(clock_settime) {
     s32 clk = (s32)a0;
     if (!settable_clock(clk)) return (u64)(s64)-EINVAL;
     GTimespec g;
     if (copy_from_guest(c, &g, a1, sizeof g) < 0) return (u64)(s64)-EFAULT;
-#if defined(SYS_clock_settime64) && __SIZEOF_LONG__ == 4
-    long r = syscall(SYS_clock_settime64, (clockid_t)clk, &g);
-    if (r < 0 && errno == ENOSYS) {
-        if ((s32)g.tv_sec != g.tv_sec) return (u64)(s64)-EOVERFLOW;
-        struct { s32 tv_sec, tv_nsec; } t32 = { (s32)g.tv_sec, (s32)g.tv_nsec };
-        if ((s64)t32.tv_nsec != g.tv_nsec) return (u64)(s64)-EINVAL;
-        r = syscall(SYS_clock_settime, (clockid_t)clk, &t32);
-    }
-#else
     long r = syscall(SYS_clock_settime, (clockid_t)clk, &g);
-#endif
     return r < 0 ? host_err() : 0;
 }
 

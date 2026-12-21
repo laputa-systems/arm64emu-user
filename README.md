@@ -3,21 +3,16 @@
 This is Linux user-space emulator for running unprivileged, isolated
 AArch64 chroot environments.
 
-Utility was developed as runtime engine for my other project —
-[terminal app](https://github.com/sylirre/ghostty-android-terminal) for
-Android OS. Being loaded through JNI there is no need even for a single
-`execve()` call, so it falls through SELinux barrier. It can even ignore
-`noexec` mount option and absence of executable bit in file access mode.
-
-Specifically for Android there also link2symlink option for emulating
-hard links where they are restricted by SELinux, approach similar to used by
-[proot](https://github.com/termux/proot).
+This fork runs AArch64 Linux/musl guests on modern AMD64 Linux/musl hosts; see
+[docs/charter.md](docs/charter.md) for its scope. Upstream,
+[sylirre/arm64emu-user](https://github.com/sylirre/arm64emu-user), was written
+as the runtime engine of an Android terminal app.
 
 Emulator has 2 modes:
 
 * Interpreter: very slow, doesn't use translation to host machine code and
   therefore is portable.
-* JIT: fast, available only for AArch64, x86-64, i686 and ARM32 hosts. If SELinux restricts
+* JIT: fast, available only for x86-64 hosts. If SELinux restricts
   execmem, emulator falls back to memfd dual-mapping or to the interpreter.
 
 If you are interested in a system-mode emulator that can actually boot
@@ -59,18 +54,13 @@ arm64chroot [options] <rootfs> <program> [args...]
       --strace-full       Like --strace, but decode arguments strace-style
                           (symbolic flags, quoted strings, structs, errno)
   -d, --debug             Per-instruction trace (very verbose)
-  -j, --jit               Translate hot basic blocks to native code (AArch64 /
-                          x86-64 / i686 / ARM32 hosts; falls back to the
-                          interpreter elsewhere)
+  -j, --jit               Translate hot basic blocks to native code (x86-64
+                          hosts; falls back to the interpreter elsewhere)
       --no-predecode      Disable the decoded-instruction cache (diagnostic; slower)
       --strict            Exit 70 at the first unsupported syscall, prctl option
                           or ioctl, including calls a libc probes for and falls
                           back from (default: report each once on stderr and
                           answer with an error); same as A64_STRICT=1
-  -l, --link2symlink      Emulate hardlinks with tracked symlinks where the host
-                          forbids link() (Android/SELinux -> EXDEV); also reads
-                          and keeps the hardlink groups a rootfs installed
-                          through proot (proot-distro) holds
       --shared-proc       Key the shared guest-PID registry by rootfs so `ps`/`top`
                           see guest processes across emulator invocations
       --no-dev            Disable the built-in /dev device-node passthrough; /dev
@@ -270,10 +260,7 @@ byte-for-byte identical.
 
 ```sh
 make                 # native build (./arm64chroot)
-make m32             # 32-bit build (gcc -m32 on x86-64, armhf on an ARM host)
 make test            # differential test suite
-make test-seccomp    # same suite with the emulator under an Android-Oreo
-                     # seccomp mimic (no device needed)
 ```
 
 The suite runs on an x86-64 host and on a real AArch64 one, and works out for
@@ -283,27 +270,21 @@ itself what each provides (`tests/hostenv.sh`):
 |---|---|---|
 | guest compiler | `aarch64-linux-gnu-gcc` | the system `cc` |
 | oracle | `qemu-aarch64` | `qemu-aarch64` if installed, else the CPU |
-| `make test32` | `gcc -m32` | armhf cross gcc, or SKIP |
-| `make test32-jit` | the same, with `--jit` | the same, with `--jit` |
 
 `A64_CC` overrides the compiler and `A64_ORACLE=qemu|native|recorded` the
 oracle. Running against hardware is the stricter check of the two live modes
-— it compares the emulator with silicon rather than with a second emulator —
-and it is the only way the JIT's AArch64 backend is executed at all. A test
+— it compares the emulator with silicon rather than with a second emulator. A test
 that needs an optional extension (FP16, LSE, MOPS, SHA3, ...) declares it in
 a `REQUIRES:` marker and is skipped, with the reason named, on a CPU that
 lacks it.
 
-A host that can neither build the guest programs nor run any oracle — a
-32-bit ARM device, whose CPU cannot execute AArch64 and for which no
-`qemu-aarch64` exists (qemu-user cannot fit a 64-bit guest address space
-into a 32-bit host one) — replays a **recorded** oracle instead:
-`make test-pack` on a dev box runs the suite once with every oracle answer
-captured and bundles it with the built test binaries; unpacked on the target
-at the same commit, `A64_ORACLE=recorded make test` runs everything portable
-against the recorded answers (tests that compare live host state skip, with
-the reason named). See
-[docs/android-termux.md](docs/android-termux.md).
+A host that can neither build the guest programs nor run any oracle replays
+a **recorded** oracle instead: `make test-pack` on a dev box runs the suite
+once with every oracle answer captured and bundles it with the built test
+binaries; unpacked on the target at the same commit,
+`A64_ORACLE=recorded make test` runs everything portable against the
+recorded answers (tests that compare live host state skip, with the reason
+named).
 
 `make test` provisions the Alpine (busybox/bash) and glibc rootfs it needs
 from scratch into a repo-local cache (`tests/.cache/`) on first run. The
@@ -332,22 +313,11 @@ Wipe test environment with `make clean-testenv`.
 Cross-compile for a specific host (static, no runtime deps):
 
 ```sh
-make CC=arm-linux-gnueabihf-gcc -static arm64chroot     # 32-bit ARM host
 make CC=aarch64-linux-gnu-gcc  -static arm64chroot      # 64-bit ARM host
 ```
 
 Requires only a C11 compiler and libc (`-lm -lpthread`, plus `-latomic`
 where the host needs it for wide atomics — added automatically).
-
-### Termux
-
-```sh
-pkg install clang make
-make CC=clang
-```
-
-The emulator is engineered to survive Android's app seccomp configuration
-and includes `--link2symlink` to workaround hardlink restriction.
 
 ## Design
 
@@ -375,11 +345,9 @@ src/
                 ID registers (the kernel's MRS emulation)
   predecode.c   decoded-instruction cache: direct-threaded fast path over ~200
                 hot forms; PD_GENERIC falls back to exec_a64 (the default engine)
-  jit/          optional --jit translator (AArch64, x86-64, i686 & ARM32 hosts):
+  jit/          optional --jit translator (x86-64 hosts):
     ir.h frontend.c   per-block decode -> linear IR -> liveness / flag fusion
-    backend_a64.c backend_x86_64.c   register-allocating single-pass emitters
-    backend_x86_32.c backend_arm32.c   ILP32 emitters: guest 64-bit values as
-                host register-pair halves, only destinations allocated
+    backend_x86_64.c   register-allocating single-pass emitter
     jit.c         code cache, block chaining, invalidation, W^X/memfd fallback
   elf.c         ELF64 loader, PT_INTERP, initial stack/auxv/HWCAP, sigtramp page
   path.c        rootfs containment resolver handing every syscall a pinned
@@ -421,7 +389,7 @@ tests/          asm + C differential tests, run_tests.sh; hostenv.sh picks the
 a per-thread, per-PC cache of the *decoded* form that self-validates against the
 fetched word, so self-modifying/remapped code needs no flush — and everything else
 falls back to `exec_a64`. `--no-predecode` and any per-instruction debug flag select
-the plain `exec_a64` step. The optional `--jit` (`src/jit/`, AArch64, x86-64, i686 and ARM32 hosts
+the plain `exec_a64` step. The optional `--jit` (`src/jit/`, x86-64 hosts
 only) adds a translating tier above both: it compiles guest basic blocks to native
 host code and falls back to `exec_a64` for anything it does not emit. It is off by
 default and the interpreter stays the source of truth. See
@@ -435,9 +403,7 @@ caches one page's host pointer per thread.
 
 **Portability.** No 128-bit host types are required (64×64→128 multiply and
 the saturating-SIMD helpers use pure 64-bit arithmetic); little-endian host
-assumed (all four targets qualify). The `make m32` build runs natively on
-x86-64 so ILP32-host correctness — struct conversions, `uintptr_t` leaves,
-wide atomics — is exercised continuously, not just on real 32-bit hardware.
+assumed.
 
 ## Known limitations
 
@@ -449,9 +415,8 @@ wide atomics — is exercised continuously, not just on real 32-bit hardware.
   round-to-nearest carries it up onto the boundary, and one that rounds
   *down* onto the boundary from above is kept. On an AArch64 host the two
   bits are mirrored into the host's own FPCR — the same architecture, so the
-  hardware does the flushing and `--jit` goes on inlining floating point;
-  elsewhere it is done in software and `--jit` leaves floating point to the
-  interpreter for as long as either bit is set (see
+  hardware does the flushing; elsewhere it is done in software, and `--jit`
+  leaves floating point to the interpreter for as long as either bit is set (see
   [`docs/jit.md`](docs/jit.md)). FPSR cumulative exception flags stay
   best-effort in denormal corners; normal values and NaN
   generation/propagation match hardware.

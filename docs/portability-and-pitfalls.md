@@ -1,7 +1,8 @@
 # Host portability & pitfalls
 
-`arm64chroot` targets ARM32, ARM64, x86, and x86-64 Linux hosts with a single
-portable C11 code path. This document records the portability rules and a catalog
+`arm64chroot` targets x86-64 Linux hosts, with an ARM64 build that checks the
+emulator against hardware, from a single portable C11 code path. The 32-bit
+host builds were retired; entries below that name them are history. This document records the portability rules and a catalog
 of subtle bugs — most of which are invisible on the x86-64 dev host and only
 appear on a 32-bit or weakly-ordered host, which is exactly why the suite runs on
 all four targets.
@@ -53,8 +54,6 @@ all four targets.
   guest `sigtimedwait` with a timeout under a second used to return `EAGAIN` at
   once on such a host, and a vfork parent spun on its child's mailbox
   (`tests/c/sigtimedwait_tmo.c`). A zero timeout is zero either way.
-- **`make m32`** builds the i386 binary natively on the x86-64 dev host, so ILP32
-  correctness is on every test run.
 - **Raw `syscall(SYS_*)` calls must be audited against the Android seccomp
   allow-list.** Android 8+ runs every app process (including Termux and
   everything it execs) under a seccomp whitelist; a blocked syscall does not
@@ -63,10 +62,9 @@ all four targets.
   Any new raw `syscall(SYS_*)` must appear in the Oreo (8.0) app seccomp
   allow-list or be `__BIONIC__`-gated to a safe alternative (precedent: the
   keyring family, which is `-ENOSYS` everywhere unless `--host-keyring` asks
-  for the passthrough, and unconditionally so on Bionic). The rule is checked by `make
-  test-seccomp`, which runs the whole differential suite with the emulator under
-  a trap filter for the Oreo-blocked set — run by the committed CI on both the
-  x86_64 and the arm64 host (see [android-termux.md](android-termux.md)).
+  for the passthrough, and unconditionally so on Bionic). The suite's
+  seccomp-mimic rows run the emulator under a trap filter for the Oreo-blocked
+  set (`tests/seccomp_wrap.c`).
 - **A signal handler must never be a thread's first access to a `__thread`
   variable.** On Bionic the toolchain lowers `__thread` to *emulated TLS*:
   every access goes through `__emutls_get_address`, and the first one a
@@ -497,12 +495,11 @@ oracle is depends on the host, and `tests/hostenv.sh` is the only place that
 knows: `qemu-aarch64` where the host cannot execute AArch64 code, the CPU
 itself where it can. The committed CI runs the suite on both an `x86_64` and
 an `arm64` runner — the latter with no qemu installed, so it is checked
-against silicon; before a release the maintainer also runs the `i386` (native,
-via `make m32`) and `armhf` (cross-built, under `qemu-arm`) builds. Behaviors
+against silicon. Behaviors
 qemu does not model — `--fake-id`, interactive job control — are self-checking
 cases instead. The rule that caught most of the bugs above: **a green run on
-x86-64 is necessary but not sufficient; the ARM and 32-bit builds are where
-the memory-model and ILP32 bugs live.**
+x86-64 is necessary but not sufficient; the ARM build is where the
+memory-model bugs live.**
 
 Running against hardware also changes what counts as available: qemu implements
 every optional extension, a real CPU implements some. A test that needs one

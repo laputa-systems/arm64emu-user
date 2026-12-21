@@ -302,36 +302,17 @@ static inline int vop_fpcr_sensitive(unsigned vclass) {
     }
 }
 
-/* ... and what that actually costs, which depends on the host.
- *
- * Where exec_fpsimd.c can mirror the guest's FZ/FZ16 into the host's own
- * FPCR -- an AArch64 host, whose modes ARE the ones being emulated -- the
- * native instructions these recipes are built from flush exactly as the guest
- * asked, and the whole surface stays inline. The exception is the one recipe
- * that does not replay the guest instruction: VC_H3 (scalar half FMADD)
- * mirrors the interpreter by widening to double, doing a double FMA and
- * narrowing, and FCVT ignores FZ16 by architecture (FPUnpackCV/FPRoundCV
- * clear it), so neither its operands nor its result would flush. It goes back
- * to the helper, and only when FZ16 is actually set.
- *
- * Everywhere else there is no host equivalent to lean on and the sensitive
- * classes above are withdrawn wholesale. */
+/* ... and what that costs: the x86-64 host has no equivalent of FZ/FZ16 to
+ * lean on, so while either is set the sensitive classes above are withdrawn
+ * wholesale. */
 static inline int vop_fpcr_blocked(unsigned vclass, unsigned fpmode) {
     if (!fpmode) return 0;
-#if defined(__aarch64__)
-    return (fpmode & FPMODE_FZ16) && vclass == VC_H3;
-#else
     return vop_fpcr_sensitive(vclass);
-#endif
 }
 
 /* The mode bits that change what gets emitted, and so force the code cache
  * out when they are first seen. */
-#if defined(__aarch64__)
-#define JIT_FPMODE_XLATE_MASK FPMODE_FZ16
-#else
 #define JIT_FPMODE_XLATE_MASK (FPMODE_FZ | FPMODE_FZ16)
-#endif
 
 /* The NaN-gated vector classes follow a "self-counting" discipline: the
  * frontend keeps them out of IRBlock.ninsns and the backend's fast path bumps

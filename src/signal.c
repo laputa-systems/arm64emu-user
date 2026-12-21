@@ -999,25 +999,21 @@ void sig_ident(int sig, int code, int own, s32 *pid, u32 *uid) {
  * every host passes on intact. So the siginfo goes in the receiver's inbox,
  * its registry entry (proctab.c, proctab_carry_post), and the host signal is
  * an SI_QUEUE whose value names the slot: a tag byte, the slot and a nonce in
- * the low 32 bits, and SIG_CARRY_HI in the high half on an LP64 host. Every
+ * the low 32 bits, and SIG_CARRY_HI in the high half. Every
  * receiver -- pendsig_from_host, the kick net, a signalfd read -- trades the
  * token back for the siginfo it stands for. Used only when the host would not
  * hand the siginfo on as it is; a receiver with no registry entry is sent
  * what the host can carry, as before. Three things come through that way on
  * that tier that did not: a thread-directed rt_tgsigqueueinfo (the slot names
  * the thread), the si_errno and code of every queued siginfo, and the payload
- * of a sigqueue'd job-control signal to a traced process. And one on every
- * ILP32 host, the known-layout one or not: a queued value wider than the
- * host's 4-byte sigval, whose high half no 32-bit kernel carries. */
+ * of a sigqueue'd job-control signal to a traced process. */
 #define SIG_CARRY_TAG 0xc5u        /* the token's top byte */
 #define SIG_CARRY_HI  0x43415259u  /* "CARY": the high half of a 64-bit sigval */
 
 static int sig_carry_untoken(const siginfo_t *si, u32 *slot, u32 *nonce) {
     if (si->si_code != SI_QUEUE) return 0;
     uintptr_t v = (uintptr_t)si->si_value.sival_ptr;
-#if UINTPTR_MAX > 0xffffffffu
     if ((u32)((u64)v >> 32) != SIG_CARRY_HI) return 0;
-#endif
     u32 t = (u32)v;
     if (t >> 24 != SIG_CARRY_TAG) return 0;
     *slot = t & (PROCTAB_CARRY - 1);
@@ -1098,11 +1094,7 @@ int sig_carry_send(s32 tgid, s32 tid, int pidfd, int hs, int gsig, int jc,
     si.si_code = SI_QUEUE;
     si.si_pid = (pid_t)pid;   /* what a receiver that lost the slot shows */
     si.si_uid = (uid_t)uid;
-#if UINTPTR_MAX > 0xffffffffu
     si.si_value.sival_ptr = (void *)(uintptr_t)(((u64)SIG_CARRY_HI << 32) | tok);
-#else
-    si.si_value.sival_int = (int)tok;
-#endif
     long r = -1;
     errno = ENOSYS;
 #ifdef SYS_pidfd_send_signal
@@ -2395,13 +2387,9 @@ static void sigsys_net(int sig, siginfo_t *si, void *uctx) {
     }
     ucontext_t *uc = uctx;
 #if defined(__aarch64__)
-    uc->uc_mcontext.regs[0] = (u64)(s64)-ENOSYS;   /* glibc and Bionic */
-#elif defined(__arm__)
-    uc->uc_mcontext.arm_r0 = -ENOSYS;
+    uc->uc_mcontext.regs[0] = (u64)(s64)-ENOSYS;
 #elif defined(__x86_64__)
     uc->uc_mcontext.gregs[REG_RAX] = -ENOSYS;
-#elif defined(__i386__)
-    uc->uc_mcontext.gregs[REG_EAX] = -ENOSYS;
 #else
 #error "no SIGSYS return-register accessor for this host arch"
 #endif
@@ -2635,9 +2623,7 @@ static int rq_claim(int sig, const siginfo_t *si, PendSig *out) {
         tok = (u32)si->si_uid;   /* its value may not have come through (rq_queue) */
     } else {
         uintptr_t v = (uintptr_t)si->si_value.sival_ptr;
-#if UINTPTR_MAX > 0xffffffffu
         if ((u32)((u64)v >> 32) != RQ_HI) return 0;
-#endif
         tok = (u32)v;
     }
     RqSlot *slot = &tab[tok & (RQ_SLOTS - 1)];
@@ -2794,11 +2780,7 @@ static int rq_queue(const PendSig *p, int hs, int how, u32 *tok_out) {
     si.si_code = SI_QUEUE;
     si.si_pid = rq_pid;
     si.si_uid = hs == SIGCHLD ? (uid_t)tok : getuid();
-#if UINTPTR_MAX > 0xffffffffu
     si.si_value.sival_ptr = (void *)(uintptr_t)(((u64)RQ_HI << 32) | tok);
-#else
-    si.si_value.sival_int = (int)tok;
-#endif
     /* Before it is sent: a thread can take it the moment it is. */
     if (tok_out) __atomic_store_n(tok_out, tok, __ATOMIC_RELEASE);
     if (syscall(SYS_rt_sigqueueinfo, rq_pid, hs, &si) != 0) {
@@ -2823,21 +2805,10 @@ static int rq_put_quick(const PendSig *p) {
     return rq_queue(p, sig_send_host_nr(p->signo), RQ_QUICK, NULL);
 }
 
-/* Wait up to `ms` for futex word `w` to move off `val` (this process's). A
- * 32-bit host's plain SYS_futex takes its timeout as a pair of 32-bit words,
- * which a timespec with a 64-bit tv_sec (-D_TIME_BITS=64) is not. */
+/* Wait up to `ms` for futex word `w` to move off `val` (this process's). */
 static void host_futex_wait(u32 *w, u32 val, int ms) {
-#if defined(SYS_futex_time64) && __SIZEOF_LONG__ == 4
-    struct { s64 tv_sec, tv_nsec; } ts = { ms / 1000, (s64)(ms % 1000) * 1000000 };
-    if (syscall(SYS_futex_time64, w, FUTEX_WAIT_PRIVATE, val, &ts, NULL, 0) < 0 &&
-        errno == ENOSYS) {
-        struct { s32 tv_sec, tv_nsec; } t32 = { ms / 1000, (ms % 1000) * 1000000 };
-        syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, val, &t32, NULL, 0);
-    }
-#else
     struct timespec ts = { ms / 1000, (long)(ms % 1000) * 1000000L };
     syscall(SYS_futex, w, FUTEX_WAIT_PRIVATE, val, &ts, NULL, 0);
-#endif
 }
 
 /* ---- the emulator's own threads, and fork -------------------------------
@@ -4391,27 +4362,10 @@ static int host_take_pending(u64 set, siginfo_t *si) {
     return (int)syscall(SYS_rt_sigtimedwait, &set, si, zero, (size_t)8);
 }
 
-/* ...or wait for one, up to `ns` nanoseconds (< 0: for as long as it takes).
- * A 32-bit host's plain SYS_rt_sigtimedwait takes its timeout as a pair of
- * 32-bit words, which a struct timespec with a 64-bit tv_sec (-D_TIME_BITS=64,
- * the Makefile's) is not: it read the two halves of tv_sec, which are 0 and 0
- * for anything under a second, and the wait returned EAGAIN at once. The
- * time64 call takes the 64-bit pair; a kernel older than 5.1 has none, and
- * the 32-bit pair it does take is built for it instead. */
+/* ...or wait for one, up to `ns` nanoseconds (< 0: for as long as it takes). */
 static long host_sigtimedwait(u64 set, siginfo_t *si, s64 ns) {
-#if defined(SYS_rt_sigtimedwait_time64) && __SIZEOF_LONG__ == 4
-    struct { s64 tv_sec, tv_nsec; } ts = { ns / 1000000000, ns % 1000000000 };
-    long r = syscall(SYS_rt_sigtimedwait_time64, &set, si, ns < 0 ? NULL : (void *)&ts,
-                     (size_t)8);
-    if (r >= 0 || errno != ENOSYS) return r;
-    s64 sec = ns / 1000000000;
-    struct { s32 tv_sec, tv_nsec; } t32 = { sec > INT32_MAX ? INT32_MAX : (s32)sec,
-                                            (s32)(ns % 1000000000) };
-    return syscall(SYS_rt_sigtimedwait, &set, si, ns < 0 ? NULL : (void *)&t32, (size_t)8);
-#else
     struct timespec ts = { (time_t)(ns / 1000000000), (long)(ns % 1000000000) };
     return syscall(SYS_rt_sigtimedwait, &set, si, ns < 0 ? NULL : &ts, (size_t)8);
-#endif
 }
 
 void sig_handover_give(int all) {
