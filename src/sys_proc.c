@@ -2087,6 +2087,12 @@ SYSDEF(clone) {
     /* ...and so is the forking thread's personality, which becomes the
      * child's main thread's and its base. */
     proctab_pers_seed(rsv, g_tls.personality);
+    /* ...and the resource limits, which a fork copies. */
+    {
+        GRlimit tab[G_RLIM_NLIMITS];
+        rlim_snapshot(m, tab);
+        proctab_rlim_seed(rsv, tab);
+    }
 
     /* vfork's exchange page, before there are two of us to share it. */
     struct VforkBox *box = NULL;
