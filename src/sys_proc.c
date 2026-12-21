@@ -386,13 +386,18 @@ SYSDEF(set_tid_address) {
  * Every live guest thread of this process, by tid, with what other threads
  * have to be able to read of it: its robust-list head (walked for it when the
  * whole group dies, below) and its personality (another thread's
- * /proc/<pid>/task/<tid>/personality, sys_procfs.c). It is also the list of
+ * /proc/<pid>/task/<tid>/personality, sys_procfs.c) and where its syscall
+ * record lives (its /proc/<pid>/task/<tid>/syscall). It is also the list of
  * threads execve's de_thread calls out. A thread enters at its start
  * (thread_entry; main() for the first) and leaves at its exit -- a main
  * thread parked after its own exit(2) stays, as the kernel's zombie leader
  * stays a task -- and a fork child keeps only itself. */
 static pthread_mutex_t thr_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct ThrEnt { s32 tid; u32 pers; u64 head; u8 parked; u32 jcpart; } *thr_tab;
+static struct ThrEnt {
+    s32 tid; u32 pers; u64 head; u8 parked; u32 jcpart;
+    SysRec *sys;   /* the thread's own g_sysrec, valid while it is registered */
+} *thr_tab;
+__thread SysRec g_sysrec;
 static int thr_n, thr_cap;
 
 void thr_locks_take(void)   { pthread_mutex_lock(&thr_lock); }
@@ -410,15 +415,17 @@ static struct ThrEnt *thr_ent(s32 tid) {
         thr_cap = nc;
     }
     struct ThrEnt *e = &thr_tab[thr_n++];
-    e->tid = tid; e->pers = 0; e->head = 0; e->parked = 0; e->jcpart = 0;
+    e->tid = tid; e->pers = 0; e->head = 0; e->parked = 0; e->jcpart = 0; e->sys = NULL;
     return e;
 }
 
+/* Called by the thread itself, whose syscall record is registered with it. */
 void thr_reg_add(s32 tid, u32 pers) {
     EMU_LOCK(&thr_lock, EMU_LK_THR);
     struct ThrEnt *e = thr_ent(tid);
     e->pers = pers;
     e->head = 0;
+    e->sys = &g_sysrec;
     EMU_UNLOCK(&thr_lock, EMU_LK_THR);
 }
 
@@ -440,6 +447,35 @@ int thr_reg_pers(s32 tid, u32 *pers) {
     EMU_LOCK(&thr_lock, EMU_LK_THR);
     for (int i = 0; i < thr_n; i++)
         if (thr_tab[i].tid == tid) { *pers = thr_tab[i].pers; found = 1; break; }
+    EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+    return found;
+}
+
+int thr_reg_syscall(s32 tid, SysRec *out) {
+    int found = 0;
+    memset(out, 0, sizeof *out);
+    EMU_LOCK(&thr_lock, EMU_LK_THR);
+    for (int i = 0; i < thr_n; i++) {
+        if (thr_tab[i].tid != tid) continue;
+        found = 1;
+        const SysRec *r = thr_tab[i].sys;
+        for (int tries = 0; r && tries < 64; tries++) {
+            u32 s = __atomic_load_n(&r->seq, __ATOMIC_ACQUIRE);
+            if (s & 1) continue;
+            SysRec v;
+            v.in = __atomic_load_n(&r->in, __ATOMIC_RELAXED);
+            v.nr = __atomic_load_n(&r->nr, __ATOMIC_RELAXED);
+            for (int k = 0; k < 6; k++) v.args[k] = __atomic_load_n(&r->args[k], __ATOMIC_RELAXED);
+            v.sp = __atomic_load_n(&r->sp, __ATOMIC_RELAXED);
+            v.pc = __atomic_load_n(&r->pc, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&r->seq, __ATOMIC_RELAXED) != s) continue;
+            v.seq = s;
+            *out = v;
+            break;
+        }
+        break;
+    }
     EMU_UNLOCK(&thr_lock, EMU_LK_THR);
     return found;
 }
@@ -4910,6 +4946,61 @@ SYSDEF(setpriority) {
         else if (errno != ESRCH) err = -errno;
     }
     return done ? 0 : (u64)err;
+}
+
+/* ioprio_get/ioprio_set: the same which/who addressing as the nice(2) family
+ * (IOPRIO_WHO_* is PRIO_* + 1), answered over the guest's own processes the
+ * same way. The host checks the priority itself, so a group set stops at the
+ * first error, as the kernel's walk does. A group's priority is the best its
+ * members have: the lowest value, a member with none (class 0) counting as
+ * best-effort level 4 (ioprio_best). */
+#define G_IOPRIO_CLASS_SHIFT 13
+#define G_IOPRIO_DEFAULT ((2 << G_IOPRIO_CLASS_SHIFT) | 4)
+
+SYSDEF(ioprio_get) {
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    int which = (int)a0 - 1;
+    s32 one;
+    int g = prio_target(c, which, (u32)a1, &one);
+    if (g < 0) return (u64)(s64)g;
+    if (!g) {
+        long r = syscall(SYS_ioprio_get, 1, (int)one);
+        return r < 0 ? host_err() : (u64)r;
+    }
+    long best = -ESRCH;
+    s32 self = (s32)getpid();
+    for (int i = -1, n = proctab_slots(); i < n; i++) {
+        s32 t = i < 0 ? self : proctab_pid_at(i);
+        if (t <= 0 || (i >= 0 && t == self)) continue;
+        if (!prio_in_group(which, (u32)a1, t)) continue;
+        long r = syscall(SYS_ioprio_get, 1, (int)t);
+        if (r < 0) continue;
+        if (best == -ESRCH) { best = r; continue; }
+        long a = (best >> G_IOPRIO_CLASS_SHIFT) ? best : G_IOPRIO_DEFAULT;
+        long b = (r >> G_IOPRIO_CLASS_SHIFT) ? r : G_IOPRIO_DEFAULT;
+        best = a < b ? a : b;
+    }
+    return (u64)(s64)best;
+}
+
+SYSDEF(ioprio_set) {
+    (void)a3; (void)a4; (void)a5;
+    int which = (int)a0 - 1, prio = (int)a2;
+    s32 one;
+    int g = prio_target(c, which, (u32)a1, &one);
+    if (g < 0) return (u64)(s64)g;
+    if (!g)
+        return syscall(SYS_ioprio_set, 1, (int)one, prio) < 0 ? host_err() : 0;
+    int done = 0;
+    s32 self = (s32)getpid();
+    for (int i = -1, n = proctab_slots(); i < n; i++) {
+        s32 t = i < 0 ? self : proctab_pid_at(i);
+        if (t <= 0 || (i >= 0 && t == self)) continue;
+        if (!prio_in_group(which, (u32)a1, t)) continue;
+        if (syscall(SYS_ioprio_set, 1, (int)t, prio) == 0) { done = 1; continue; }
+        if (errno != ESRCH) return host_err();
+    }
+    return done ? 0 : (u64)(s64)-ESRCH;
 }
 
 SYSDEF(sched_yield) { (void)c;(void)a0;(void)a1;(void)a2;(void)a3;(void)a4;(void)a5; sched_yield(); return 0; }

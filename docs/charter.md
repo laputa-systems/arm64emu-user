@@ -19,14 +19,27 @@ native arm64.
 ## What it won't become
 
 - **A general or console emulator.** No system mode, no other guest ISAs, no
-  desktop or interactive-terminal product. Upstream's Android and Termux
-  features stay as long as they cost nothing; the fork does not grow them.
+  desktop or interactive-terminal product. Android/Termux, Bionic, proot
+  workarounds and non-AMD64 host backends are out of scope and will be
+  retired from the production path before the Rust port. The pinned C
+  reference preserves their history, not a second maintained product.
 - **A binfmt handler.** Fleet Linux hosts never register binfmt_misc handlers.
   The translator is always named on the command line
   ([policy](https://github.com/laputa-systems/stuff/blob/main/docs/fleet.md#emulation-on-linux-hosts)).
 - **A release-qualification substitute.** Release builds and arm64
   qualification stay native. Results under translation are development
   evidence only.
+
+## Architecture direction
+
+Own the CPU translator, not a second Linux kernel. Reuse the donor's
+instruction semantics, decoder, interpreter, linear IR and AMD64 JIT.
+Prefer native kernel filesystem, mount, permission and process semantics
+where a bounded experiment proves equivalence; retain the necessary
+AArch64 ABI translation. Use a real kernel-backed isolation boundary,
+not the emulator's virtual rootfs as a security guarantee. Specialize
+before porting retained components to Rust. Keep a buildable C reference;
+reject architecture changes that weaken correctness or isolation.
 
 ## How it serves the stack
 

@@ -4757,10 +4757,41 @@ static u64 ro_create_err(const PathPin *pin) {
                ? (u64)(s64)-EEXIST : (u64)(s64)-EROFS;
 }
 
+/* A trailing slash on the name link, symlink or mknod is to make
+ * (filename_create): EEXIST for any entry standing there, ENOENT for none,
+ * ahead of a read-only mount's EROFS. 0 without the slash. */
+static int new_name_slash_err(const PathPin *pin) {
+    if (!pin->slash) return 0;
+    struct stat st;
+    return fstatat(pin->dfd, pin->name, &st, AT_SYMLINK_NOFOLLOW) == 0 ? -EEXIST : -ENOENT;
+}
+
+/* do_renameat2's trailing-slash rule, judged on the unfollowed names: a slash
+ * on either name is ENOTDIR unless the source is a directory, and under
+ * RENAME_EXCHANGE a slash on the second name needs it to be one too. A missing
+ * name, or a RENAME_NOREPLACE target that exists, is left for the host to
+ * answer, as the kernel answers those first. */
+static int rename_slash_err(const PathPin *p1, const PathPin *p2, unsigned flags) {
+    if (!p1->slash && !p2->slash) return 0;
+    struct stat s1, s2;
+    if (fstatat(p1->dfd, p1->name, &s1, AT_SYMLINK_NOFOLLOW) != 0) return 0;
+    int have2 = fstatat(p2->dfd, p2->name, &s2, AT_SYMLINK_NOFOLLOW) == 0;
+    if ((flags & 1u /* RENAME_NOREPLACE */) && have2) return 0;
+    if (flags & 2u /* RENAME_EXCHANGE */) {
+        if (!have2) return 0;
+        if (p2->slash && !S_ISDIR(s2.st_mode)) return -ENOTDIR;
+    }
+    if (!S_ISDIR(s1.st_mode) &&
+        (p1->slash || (!(flags & 2u) && p2->slash)))
+        return -ENOTDIR;
+    return 0;
+}
+
 SYSDEF(mknodat) {
     PathPin pin;
-    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST, &pin, NULL);
+    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST | PATH_PARENTAT, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
+    if ((r = new_name_slash_err(&pin)) < 0) { path_unpin(&pin); return (u64)(s64)r; }
     if (host_ro(c->m, pin.host)) { u64 e = ro_create_err(&pin); path_unpin(&pin); return e; }
     /* Pass the guest-supplied dev straight to the raw host syscall: it is
      * already in the kernel's major:minor encoding, and glibc's mknod()
@@ -4777,7 +4808,7 @@ SYSDEF(mknodat) {
 
 SYSDEF(mkdirat) {
     PathPin pin;
-    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST, &pin, NULL);
+    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST | PATH_PARENTAT, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
     u64 ret = host_ro(c->m, pin.host) ? ro_create_err(&pin)
             : mkdirat(pin.dfd, pin.name, (mode_t)a2) < 0 ? host_err() : 0;
@@ -4790,10 +4821,19 @@ SYSDEF(unlinkat) {
      * stray bit used to be ignored and the file removed all the same. */
     if ((unsigned)a2 & ~(unsigned)G_AT_REMOVEDIR) return (u64)(s64)-EINVAL;
     PathPin pin;
-    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST, &pin, NULL);
+    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST | PATH_PARENTAT, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
-    if (host_ro(c->m, pin.host)) { path_unpin(&pin); return (u64)(s64)-EROFS; }
     int flags = ((unsigned)a2 & G_AT_REMOVEDIR) ? AT_REMOVEDIR : 0;
+    /* unlink("name/") (do_unlinkat's "slashes"): ENOENT, EISDIR or ENOTDIR
+     * for what the unfollowed name is. rmdir's own answer covers its slash. */
+    if (pin.slash && !flags) {
+        struct stat st;
+        int e = fstatat(pin.dfd, pin.name, &st, AT_SYMLINK_NOFOLLOW) != 0 ? ENOENT
+              : S_ISDIR(st.st_mode) ? EISDIR : ENOTDIR;
+        path_unpin(&pin);
+        return (u64)(s64)-e;
+    }
+    if (host_ro(c->m, pin.host)) { path_unpin(&pin); return (u64)(s64)-EROFS; }
 #ifdef L2S_ENABLED
     char backing[L2S_NAME_MAX]; unsigned long count; int isl = 0;
     PrGroup pg; int prm = 0;
@@ -4823,10 +4863,14 @@ SYSDEF(unlinkat) {
 
 SYSDEF(renameat) {
     PathPin p1, p2;
-    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST, &p1, NULL);
+    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST | PATH_PARENTAT, &p1, NULL);
     if (r < 0) return (u64)(s64)r;
-    r = resolve_pin(c, (int)(s32)a2, a3, PATH_NOFOLLOW_LAST, &p2, NULL);
+    r = resolve_pin(c, (int)(s32)a2, a3, PATH_NOFOLLOW_LAST | PATH_PARENTAT, &p2, NULL);
     if (r < 0) { path_unpin(&p1); return (u64)(s64)r; }
+    if ((r = rename_slash_err(&p1, &p2, 0)) < 0) {
+        path_unpin(&p1); path_unpin(&p2);
+        return (u64)(s64)r;
+    }
     const char *h1 = p1.host, *h2 = p2.host;
     if (host_ro(c->m, h1) || host_ro(c->m, h2)) {
         path_unpin(&p1); path_unpin(&p2);
@@ -4886,10 +4930,14 @@ SYSDEF(renameat) {
 SYSDEF(renameat2) {
     if (a4 == 0) return sys_renameat(c, a0, a1, a2, a3, 0, 0);
     PathPin p1, p2;
-    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST, &p1, NULL);
+    int r = resolve_pin(c, (int)(s32)a0, a1, PATH_NOFOLLOW_LAST | PATH_PARENTAT, &p1, NULL);
     if (r < 0) return (u64)(s64)r;
-    r = resolve_pin(c, (int)(s32)a2, a3, PATH_NOFOLLOW_LAST, &p2, NULL);
+    r = resolve_pin(c, (int)(s32)a2, a3, PATH_NOFOLLOW_LAST | PATH_PARENTAT, &p2, NULL);
     if (r < 0) { path_unpin(&p1); return (u64)(s64)r; }
+    if ((r = rename_slash_err(&p1, &p2, (unsigned)a4)) < 0) {
+        path_unpin(&p1); path_unpin(&p2);
+        return (u64)(s64)r;
+    }
     const char *h1 = p1.host, *h2 = p2.host;
     if (host_ro(c->m, h1) || host_ro(c->m, h2)) {
         path_unpin(&p1); path_unpin(&p2);
@@ -4952,8 +5000,9 @@ SYSDEF(symlinkat) {
     PathPin pin;
     long n = copy_str_from_guest(c, target, a0, sizeof target);
     if (n < 0) return (u64)(s64)n;
-    int r = resolve_pin(c, (int)(s32)a1, a2, PATH_NOFOLLOW_LAST, &pin, NULL);
+    int r = resolve_pin(c, (int)(s32)a1, a2, PATH_NOFOLLOW_LAST | PATH_PARENTAT, &pin, NULL);
     if (r < 0) return (u64)(s64)r;
+    if ((r = new_name_slash_err(&pin)) < 0) { path_unpin(&pin); return (u64)(s64)r; }
     /* The link *content* is stored as the guest wrote it. */
     u64 ret = host_ro(c->m, pin.host) ? ro_create_err(&pin)
             : symlinkat(target, pin.dfd, pin.name) < 0 ? host_err() : 0;
@@ -4974,8 +5023,12 @@ SYSDEF(linkat) {
     char canon1[PATH_MAX], canon2[PATH_MAX];
     int r = resolve_pin(c, (int)(s32)a0, a1, rf, &p1, canon1);
     if (r < 0) return (u64)(s64)r;
-    r = resolve_pin(c, (int)(s32)a2, a3, PATH_NOFOLLOW_LAST, &p2, canon2);
+    r = resolve_pin(c, (int)(s32)a2, a3, PATH_NOFOLLOW_LAST | PATH_PARENTAT, &p2, canon2);
     if (r < 0) { path_unpin(&p1); return (u64)(s64)r; }
+    if ((r = new_name_slash_err(&p2)) < 0) {
+        path_unpin(&p1); path_unpin(&p2);
+        return (u64)(s64)r;
+    }
     const char *h2 = p2.host;
     if (host_ro(c->m, h2)) {                          /* new name on a :ro bind */
         u64 e = ro_create_err(&p2);
