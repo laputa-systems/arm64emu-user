@@ -21,18 +21,6 @@ permissions:
   contents: read
 
 jobs:
-  subid-probe:
-    name: subid probe (x86_64 host)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Probe subordinate id mapping
-        run: |
-          id; ls -l /usr/bin/newuidmap /usr/bin/newgidmap || true
-          grep -H "^$(id -un):" /etc/subuid /etc/subgid || echo "no subid entries for $(id -un)"
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          unshare --map-users=auto --map-groups=auto --map-root-user -m sh -c 'cat /proc/self/uid_map /proc/self/gid_map' || echo "auto map FAILED"
-
   build-test:
     name: build + test (x86_64 host)
     runs-on: ubuntu-24.04
