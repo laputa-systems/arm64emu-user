@@ -17,6 +17,127 @@ on a 32-core x86_64 host at load1 22 to 25, inside a memory-capped cgroup.
 Native arm64 references came from Alpine 3.22 in Docker on an Apple M1 Max
 (kernel 7.3.7) and from `ubuntu-24.04-arm` CI.
 
+### Frozen C reference
+
+The annotated tag `reference/c-2026-12-21` pins
+`39af3f9fc7f13c279e94d11d8c80b43dfa96dab2`, the repaired C reference that
+later work is measured against. Build it from a clean checkout of the tag with
+`make arm64chroot`; the Makefile's defaults (`cc`, `-O2`, gnu11) are the
+whole recipe. CI builds it with Ubuntu 24.04's gcc. The throughput pairs below
+used Alpine 3.25's gcc 15.2.0, linked dynamically against musl. The corpus
+inputs are pinned in `bench/corpus/pins.sh`.
+
+The closeout merged #7 to #16 and #18 to #21: `openat2` with the
+`RESOLVE_*` flags, `PR_SET_PTRACER`, `capset`, `prlimit` on another
+process, `/proc/<pid>/task/<tid>/syscall`, other processes' `SigIgn` and
+`SigCgt`, `ioprio_get`/`ioprio_set`, statx mount IDs, trailing-slash names,
+thread state across exec, and three ptrace races (#15, #16, #19).
+
+#### Correctness against native arm64
+
+The corpus workflow on `39af3f9` (run 50856480661) ran the pinned corpus
+natively on `ubuntu-24.04-arm` and under `arm64chroot -j` on x86_64, using
+the same binaries and the same test selection:
+
+| Suite | native arm64 | arm64chroot `-j` | Pass natively, not emulated | At phase 1's first run |
+|---|---|---|---|---|
+| Crabc | 773 ok, 7 failed | 770 ok, 9 failed | 5 | 15 |
+| XSH, every tenth test | 1,599 ok, 156 failed, 39 skipped | 1,563 ok, 177 failed, 53 skipped, 1 timeout | 38 | 123 |
+
+All five Crabc tests are the signalfd and RT signal class listed under the
+known limitations: two fail, and the three `signal_wait` tests never report
+because their binary hangs. The 38 XSH tests break down as follows:
+
+| Cause | Tests |
+|---|---|
+| `git` missing from the rootfs | 15 |
+| other tools missing (`perl` 5, util-linux references 3, `strace` 2, `bash`, `script`, `zip`, `filefrag` 1 each) | 14 |
+| `/etc/group` gids, tzdata, empty `/sys`, invoking identity, checkout-dependent plan | 5 |
+| a timeout on the 4-vCPU runner: `gnu-od` hit the 10-minute limit; `uu-ln` and `seq` hit their own short limits and also fail under qemu on a loaded host | 3 |
+| Landlock (`linux_confined` skips) | 1 |
+
+None of the reports was for an unsupported feature, since tests that capture
+their own stderr hide them; see Landlock below. The 34 environment ids are rootfs
+gaps of the corpus environment, not emulator work: equalizing the rootfs with
+the native runner closes them.
+
+#### Throughput
+
+The XSH sample (every tenth of the 1,794 test ids, the `sync` tests
+excluded) ran four times in ABBA order with `xsht test --jobs 2 --timeout
+600s`. Each run was pinned to CPUs 24 to 31 of the 32-core x86_64 host inside a
+10 GiB bench admission cgroup, at load1 2.8 to 9.1. Both runners executed the
+same aarch64 `xsh` and `xsht` binaries. arm64chroot `-j` ran them in the
+minimal Alpine corpus rootfs. qemu-aarch64 11.1.4 (user mode, no binfmt) ran
+them on the host, with the host's tools.
+
+Tests per CPU-hour count user plus system time of the whole run. The useful
+column counts only the 1,680 ids that passed in all four runs.
+
+| Run | Runner | Passed | CPU s | Wall s | Peak RSS | Tests per CPU-hour | Useful per CPU-hour |
+|---|---|---|---|---|---|---|---|
+| 1 | arm64chroot `-j` | 1,705 | 3,084 | 1,364 | 3.1 GB | 1,990 | 1,961 |
+| 2 | qemu-aarch64 | 1,721 | 6,589 | 3,189 | 2.4 GB | 940 | 918 |
+| 3 | qemu-aarch64 | 1,722 | 6,598 | 3,149 | 2.4 GB | 940 | 917 |
+| 4 | arm64chroot `-j` | 1,704 | 3,358 | 1,477 | 3.8 GB | 1,827 | 1,801 |
+
+arm64chroot delivers **2.05 times qemu's useful throughput** (1,881 against
+918 per CPU-hour, the means of the two runs each) and 2.03 times its raw
+throughput. Run 4 started at load1 9.1 while another tenant was busy and spent
+9% more CPU than run 1. Peak RSS is the run's `ru_maxrss`. These pairs
+supersede the provisional single pair (1,915 against 952).
+
+The pass gap: 41 ids passed under both qemu runs and under neither arm64chroot
+run. Every one is a rootfs gap of the emulated environment, not an emulator
+defect:
+
+| Cause | Tests |
+|---|---|
+| `git` missing from the rootfs | 13 |
+| util-linux reference executables missing | 12 |
+| `perl` missing | 5 |
+| `bash`, `script`, `zip` or `filefrag` missing | 4 |
+| `strace` missing | 2 |
+| empty `/sys`, no tzdata, `/etc/group` gids, invoking identity | 1 each |
+| a cargo-steps test whose plan follows the checkout it runs in (the qemu run uses the x86_64 checkout) | 1 |
+
+The six emulator defects that the provisional pair found are fixed (#9, #10,
+#12, #20). 23 ids pass under both arm64chroot runs and neither qemu run
+(qemu-user defects and environment). One id differed between the two
+arm64chroot runs and one between the two qemu runs.
+
+#### Known limitations
+
+These stay open in the reference. Each is evaluated against the kernel-backed
+personality rather than repaired in the legacy one.
+
+- **signalfd and guest RT signals 63/64** (Crabc: 2 tests and a hang). Guest
+  signals 63 and 64 are remapped on the host, and only a process-shared
+  pending queue for the remapped signals would let signalfd read them.
+- **Landlock.** `landlock_create_ruleset` is in the designed-ENOSYS set, so
+  `--strict` stops `xsht` itself when `tests/xsh/stdlib/linux_confined.xsh`
+  probes for Landlock. Natively those tests pass; under the emulator they skip.
+  XSH corpus runs therefore stay non-strict (#22, draft).
+- **`SIOCSIFADDR` and `SIOCSIFNETMASK`** are unsupported, and the
+  `ifconfig` tests that set addresses fail.
+- **`tests/ptrace/attachwait.c` and `ignoredwait.c` assume a pre-7.3
+  kernel.** On Linux 7.3 a `sigtimedwait` interrupted by a ptrace stop is
+  restarted, and it returns EAGAIN when its timeout expires instead of EINTR.
+  Both tests fail natively on Linux 7.3.7 (M1 Max, Docker): `attachwait`
+  prints `FAIL: t: the wait answered x` after waiting 20 s. They also fail
+  under the emulator on a 7.3 host. CI kernels (7.0) still pass them.
+- **Flakes seen once:** `shared-proc: cross-invocation cmdline via broker`
+  (run 50790274568) and `ptsioctl (denied tier)` in the clang job (run
+  50815431914).
+- **Only the stride sample was measured.** The full XSH and Crabc corpora
+  have not run under emulation with an equalized environment; that remains
+  the closeout's open gate.
+
+### Phase 1 measurements
+
+The sections below record phase 1 as first measured, before the closeout.
+
+
 ### Blockers
 
 | Blocker | Outcome |
@@ -64,10 +185,10 @@ Open arm64chroot classes, each with its root cause and next step:
 
 | Class | Tests | Root cause | Next step |
 |---|---|---|---|
-| openat2 | 4 | Not implemented. | Add the `RESOLVE_*` flags to the path.c resolver. |
-| `/proc/<pid>/task/<tid>/syscall` | 3 | The file reads EACCES, so a test cannot see a sibling blocked in a syscall. | Synthesize it from the guest syscall number and arguments the emulator holds. |
-| signalfd and guest RT signals 63/64 | 2, plus a hang | Guest signals 63 and 64 are remapped on the host. sigtimedwait finds them, but signalfd reads EAGAIN. | Make signalfd consult the emulator's remapped-signal queue. |
-| prlimit on a child | 1 | RLIMIT_NOFILE is virtualized per process, so another process's limit is unreachable and the call returns EPERM. | Publish each process's virtual limits through proctab. |
+| openat2 | 4 | Not implemented. | Fixed (#7). |
+| `/proc/<pid>/task/<tid>/syscall` | 3 | The file reads EACCES, so a test cannot see a sibling blocked in a syscall. | Fixed (#13). |
+| signalfd and guest RT signals 63/64 | 2, plus a hang | Guest signals 63 and 64 are remapped on the host. sigtimedwait finds them, but signalfd reads EAGAIN. | Open; see the known limitations. |
+| prlimit on a child | 1 | RLIMIT_NOFILE is virtualized per process, so another process's limit is unreachable and the call returns EPERM. | Fixed (#14). |
 | sync, syncfs | 2 | Host: a native `sync -f` took 107 s on the loaded host. | None in the emulator; run on an idle host. |
 
 `sched_rr_interval` (2 tests) passes under the emulator but fails natively.
@@ -103,9 +224,9 @@ CPUs. The 149 arm64chroot failures, by cause:
   triage against the native arm64 result.
 
 Besides `openat2`, the only feature reported unsupported was
-`prctl(PR_SET_PTRACER)` (`0x59616d61`). Next step: pass it through or
-model Yama. XSH runs without `--strict` until `openat2` exists, because
-strict mode would stop every test that reaches it.
+`prctl(PR_SET_PTRACER)` (`0x59616d61`). Both are implemented now (#7, #8).
+XSH still runs without `--strict`; see Landlock under the known
+limitations.
 
 `xsht` executes `mrs x8, DIT` and `msr DIT, #1` whenever Rust's feature
 cache reports AES, PMULL and SHA2, without checking for DIT. The emulator's
