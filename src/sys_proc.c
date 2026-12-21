@@ -37,6 +37,9 @@
 #ifndef PR_GET_NO_NEW_PRIVS
 #define PR_GET_NO_NEW_PRIVS 39
 #endif
+#ifndef PR_CAP_AMBIENT
+#define PR_CAP_AMBIENT 47
+#endif
 
 /* States of the de_thread rendezvous (m->dethread_state); the protocol they
  * belong to is documented at dethread_begin, below. Up here because clone()'s
@@ -48,6 +51,7 @@
  * sys_misc.c). Machine is per-process memory, so the private forms apply. */
 #define FUTEX_WAIT_PRIVATE 128
 #define FUTEX_WAKE_PRIVATE 129
+#define GUEST_THREAD_HOST_STACK ((size_t)8 << 20)
 
 static void futex_wake_addr(CPU *c, u64 va);
 
@@ -1980,6 +1984,14 @@ SYSDEF(clone) {
         pthread_attr_t at;
         pthread_attr_init(&at);
         pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        /* A guest thread runs the whole emulator -- syscall handlers with
+         * several PATH_MAX buffers per frame, signal delivery, the JIT -- on
+         * this host stack, so its size cannot be left to the host libc: musl
+         * gives a thread 128 KiB, and a single openat through a --bind needs
+         * more than that (sys_openat alone holds ~78 KiB). 8 MiB is glibc's
+         * default (from RLIMIT_STACK), the size the suite has always run
+         * under; it is reserved address space, committed only as touched. */
+        pthread_attr_setstacksize(&at, GUEST_THREAD_HOST_STACK);
         /* Count the thread before it can run: the retired-backing quarantine
          * is drained only while this address space has one thread, so the
          * count must never lag behind reality. */
@@ -4463,6 +4475,14 @@ SYSDEF(prctl) {
         case PR_CAPBSET_READ:
         case PR_CAPBSET_DROP: {
             long r = prctl(op, (unsigned long)a1);
+            return r < 0 ? host_err() : (u64)r;
+        }
+        /* The ambient set is host-process state like the bounding set; the
+         * kernel validates op and capability, and IS_SET/RAISE/LOWER need
+         * arg4 and arg5 zero, CLEAR_ALL arg3..arg5 (cap_task_prctl). */
+        case PR_CAP_AMBIENT: {
+            long r = prctl(PR_CAP_AMBIENT, (unsigned long)a1, (unsigned long)a2,
+                           (unsigned long)a3, (unsigned long)a4);
             return r < 0 ? host_err() : (u64)r;
         }
         case PR_GET_KEEPCAPS: {
