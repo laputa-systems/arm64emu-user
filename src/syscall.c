@@ -23,7 +23,7 @@ SYSDEF(readlinkat); SYSDEF(getdents64); SYSDEF(ioctl); SYSDEF(fcntl);
 SYSDEF(dup); SYSDEF(dup3); SYSDEF(pipe2); SYSDEF(getcwd); SYSDEF(chdir);
 SYSDEF(fchdir); SYSDEF(chroot); SYSDEF(mknodat); SYSDEF(mkdirat); SYSDEF(unlinkat); SYSDEF(renameat);
 SYSDEF(renameat2); SYSDEF(symlinkat); SYSDEF(linkat); SYSDEF(ftruncate);
-SYSDEF(fchmod); SYSDEF(fchmodat); SYSDEF(fchownat); SYSDEF(fchown);
+SYSDEF(fchmod); SYSDEF(fchmodat); SYSDEF(fchmodat2); SYSDEF(fchownat); SYSDEF(fchown);
 SYSDEF(utimensat); SYSDEF(fsync); SYSDEF(fdatasync); SYSDEF(sendfile);
 SYSDEF(sync); SYSDEF(syncfs); SYSDEF(readahead);
 SYSDEF(mount); SYSDEF(pivot_root); SYSDEF(seccomp); SYSDEF(umount2);
@@ -134,6 +134,7 @@ static const struct {
     { G_NR_umount2, sys_umount2, "umount2" },
     { G_NR_fchmod, sys_fchmod, "fchmod" },
     { G_NR_fchmodat, sys_fchmodat, "fchmodat" },
+    { G_NR_fchmodat2, sys_fchmodat2, "fchmodat2" },
     { G_NR_fchownat, sys_fchownat, "fchownat" },
     { G_NR_fchown, sys_fchown, "fchown" },
     { G_NR_openat, sys_openat, "openat" },
@@ -395,7 +396,7 @@ static const u16 quiet_enosys[] = {
     G_NR_rseq, G_NR_clone3, G_NR_openat2, G_NR_close_range,
     G_NR_io_uring_setup, G_NR_io_uring_enter, G_NR_io_uring_register,
     G_NR_statmount, G_NR_listmount, G_NR_mseal, G_NR_cachestat,
-    G_NR_futex_waitv, G_NR_epoll_pwait2, G_NR_fchmodat2,
+    G_NR_futex_waitv, G_NR_epoll_pwait2,
     G_NR_process_madvise, G_NR_membarrier /* handled, listed for symmetry */,
     G_NR_futex_wake, G_NR_futex_wait, G_NR_futex_requeue,
     /* mount / namespaces (mount/umount2/chroot are emulated in sys_file.c —
@@ -432,7 +433,7 @@ static const struct { u16 nr; const char *name; } sysname_extra[] = {
     { G_NR_clock_settime, "clock_settime" }, { G_NR_clone3, "clone3" },
     { G_NR_close_range, "close_range" }, { G_NR_delete_module, "delete_module" },
     { G_NR_epoll_pwait2, "epoll_pwait2" }, { G_NR_fanotify_init, "fanotify_init" },
-    { G_NR_fchmodat2, "fchmodat2" }, { G_NR_finit_module, "finit_module" },
+    { G_NR_finit_module, "finit_module" },
     { G_NR_fsconfig, "fsconfig" }, { G_NR_fsmount, "fsmount" },
     { G_NR_fsopen, "fsopen" }, { G_NR_fspick, "fspick" },
     { G_NR_futex_requeue, "futex_requeue" }, { G_NR_futex_wait, "futex_wait" },

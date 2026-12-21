@@ -116,6 +116,7 @@ static const struct { u16 nr; u8 t[6]; u8 rt; } argdefs[] = {
     { G_NR_faccessat, { AT_DIRFD, AT_STR, AT_INT }, 0 },
     { G_NR_faccessat2,{ AT_DIRFD, AT_STR, AT_INT, AT_ACCFLAGS }, 0 },
     { G_NR_fchmodat,  { AT_DIRFD, AT_STR, AT_MODE }, 0 },
+    { G_NR_fchmodat2, { AT_DIRFD, AT_STR, AT_MODE, AT_ATFLAGS }, 0 },
     { G_NR_fchmod,    { AT_FD, AT_MODE }, 0 },
     { G_NR_fchownat,  { AT_DIRFD, AT_STR, AT_INT, AT_INT, AT_ATFLAGS }, 0 },
     { G_NR_fchown,    { AT_FD, AT_INT, AT_INT }, 0 },

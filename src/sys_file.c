@@ -5044,31 +5044,84 @@ SYSDEF(fchmod) {
     return chattr_result(c->m, fchmod((int)a0, (mode_t)a1));
 }
 
-SYSDEF(fchmodat) {
-    PathPin pin;
-    int r = resolve_pin(c, (int)(s32)a0, a1, 0, &pin, NULL);
-    if (r < 0) return (u64)(s64)r;
-    if (host_ro(c->m, pin.host)) { path_unpin(&pin); return (u64)(s64)-EROFS; }
+/* chmod of a pinned path: the common tail of fchmodat and fchmodat2. Takes
+ * ownership of `pin`. `nofollow`: the final component was pinned without
+ * following it, and a symlink there is refused the way notify_change refuses
+ * every symlink inode since Linux 6.6 -- EOPNOTSUPP, after the mount's EROFS
+ * and before any permission check. */
+static u64 chmod_pinned(CPU *c, PathPin *pin, u64 mode, int nofollow) {
+    PathPin p = *pin;
+    if (host_ro(c->m, p.host)) { path_unpin(&p); return (u64)(s64)-EROFS; }
+    if (nofollow) {
+        struct stat st;
+        if (fstatat(p.dfd, p.name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode)) {
+            path_unpin(&p);
+            return (u64)(s64)-EOPNOTSUPP;
+        }
+    }
     /* The path spelling of one of our own fds: same object, same answer as
      * fchmod above, and on the host this exists for the path form is refused
      * as flatly as the fd one. */
     if (mfd_chmod_blocked()) {
-        int ofd = proc_own_fd_path(pin.host);
-        if (ofd >= 0 && mfd_chmod_hold(c->m, ofd, (u32)a2)) {
-            path_unpin(&pin);
+        int ofd = proc_own_fd_path(p.host);
+        if (ofd >= 0 && mfd_chmod_hold(c->m, ofd, (u32)mode)) {
+            path_unpin(&p);
             return 0;
         }
     }
-    /* As truncate: fchmodat's AT_SYMLINK_NOFOLLOW is ENOTSUP on Linux, so the
+    /* As truncate: the host's fchmodat has no AT_SYMLINK_NOFOLLOW, so the
      * final component is pinned and reached through its own descriptor. */
-    int ffd = path_pin_final(&pin);
-    path_unpin(&pin);
+    int ffd = path_pin_final(&p);
+    path_unpin(&p);
     if (ffd < 0) return (u64)(s64)ffd;
     char spell[PATH_MAX];
     path_fd_spell(ffd, spell);
-    u64 ret = chattr_result(c->m, chmod(spell, (mode_t)a2));
+    u64 ret = chattr_result(c->m, chmod(spell, (mode_t)mode));
     path_unpin_final(ffd);
     return ret;
+}
+
+SYSDEF(fchmodat) {
+    PathPin pin;
+    int r = resolve_pin(c, (int)(s32)a0, a1, 0, &pin, NULL);
+    if (r < 0) return (u64)(s64)r;
+    return chmod_pinned(c, &pin, a2, 0);
+}
+
+/* fchmodat2 (Linux 6.6): fchmodat with flags. AT_SYMLINK_NOFOLLOW names the
+ * final component itself, which for a symlink is EOPNOTSUPP (chmod_pinned);
+ * AT_EMPTY_PATH with an empty name names dirfd, an O_PATH descriptor
+ * included, which fchmod(2) itself refuses. Emulated rather than forwarded,
+ * so a host whose seccomp policy predates the call never sees it. */
+SYSDEF(fchmodat2) {
+    unsigned gf = (unsigned)a3;
+    if (gf & ~(G_AT_SYMLINK_NOFOLLOW | G_AT_EMPTY_PATH)) return (u64)(s64)-EINVAL;
+    int dirfd = (int)(s32)a0;
+    if (gf & G_AT_EMPTY_PATH) {
+        char gpath[PATH_MAX];
+        long n = copy_str_from_guest(c, gpath, a1, sizeof gpath);
+        if (n < 0) return (u64)(s64)n;
+        if (n == 0) {
+            struct stat st;
+            if (fstat(dirfd, &st) < 0) return host_err();   /* EBADF */
+            if (fd_ro(c->m, dirfd)) return (u64)(s64)-EROFS;
+            if (S_ISLNK(st.st_mode)) return (u64)(s64)-EOPNOTSUPP;
+            int fl = fcntl(dirfd, F_GETFL);
+            if (fl >= 0 && !(fl & O_PATH))
+                return sys_fchmod(c, (u64)(u32)dirfd, a2, 0, 0, 0, 0);
+            char spell[PATH_MAX];
+            path_fd_spell(dirfd, spell);
+            return chattr_result(c->m, chmod(spell, (mode_t)a2));
+        }
+    }
+    int nofollow = (gf & G_AT_SYMLINK_NOFOLLOW) != 0;
+    PathPin pin;
+    int r = resolve_pin(c, dirfd, a1, nofollow ? PATH_NOFOLLOW_LAST : 0, &pin, NULL);
+    if (r < 0) return (u64)(s64)r;
+    /* An emulated hardlink is a symlink only on the host: its mode is the
+     * file's (l2s_deref_pin), as for lchown. */
+    if (nofollow) l2s_deref_pin(c->m, &pin);
+    return chmod_pinned(c, &pin, a2, nofollow);
 }
 
 SYSDEF(fchownat) {
