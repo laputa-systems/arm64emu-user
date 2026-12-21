@@ -11,7 +11,7 @@ A test counts only when its result matches native arm64.
 
 ## Status
 
-Phase 1 (2026-12-21) repaired the blockers, added a native reference and
+Phase 1 (2026-12-21) repaired the initial blockers, added a native reference and
 instrumented startup. The work landed in PRs #2 to #5. Measurements were taken
 on a 32-core x86_64 host at load1 22 to 25, inside a memory-capped cgroup.
 Native arm64 references came from Alpine 3.22 in Docker on an Apple M1 Max
@@ -27,7 +27,7 @@ Native arm64 references came from Alpine 3.22 in Docker on an Apple M1 Max
 | Silent fallbacks | Each unsupported syscall, ioctl, prctl or flag is reported once on stderr. `--strict` (`A64_STRICT=1`) exits 70 at the first one. There is no QEMU fallback. Test: `tests/fixtures/unsupported.c`. |
 | Crabc failures | Failures where native passes dropped from 30 to 14. The open classes are listed below. |
 | `xsht` SIGILL under `-j` | Fixed by implementing FEAT_DIT; see XSH below. |
-| Full XSH suite | Runs. `openat2` is the dominant failure; see XSH below. |
+| XSH suite | Runner works; the measured emulated run is a stride sample. Full emulated qualification remains pending. `openat2` is the dominant failure; see XSH below. |
 
 ### Crabc correctness
 
@@ -188,7 +188,7 @@ issues disabled, and posting any of them needs the owner's consent.
   the i686 interpreter and did not finish in 107 minutes under the i686 JIT,
   so the job hit its 180-minute limit. Upstream's own run on 90fe88c was
   cancelled the same way. Next step: reproduce it in an i386 container, then
-  fix the backend or delete it with the other 32-bit host support in phase 4.
+  retire the 32-bit host backend with the other out-of-scope platforms in phase 2; do not spend fleet compute repairing it.
 - On GitHub's runners (kernel 7.0) every emulator process that lives past
   about 50 ms gains 8 to 9 MB of RSS: pages 0 to 2047 of the shared process
   registry mapping become resident whatever the guest does. It does not
@@ -197,42 +197,145 @@ issues disabled, and posting any of them needs the owner's consent.
   find what touches those pages, since it inflates every short-lived guest
   process on those kernels.
 
-## Sequence
+## Revised sequence — owner decision, 2026-12-21
 
-1. **Repair the C reference; establish correctness and reproducible benchmarks.**
-   - Root-cause and fix what stops the fleet suites (the `xsht test` crash,
-     the Crabc failures, `fchmodat`/`fchmodat2` semantics), each behind a
-     regression test that fails first.
-   - Make every unsupported syscall or feature fail explicitly and visibly; no
-     silent fallback, and no fallback to QEMU in qualification runs.
-   - Native arm64 references: CI on `ubuntu-24.04-arm` runs the pinned corpus
-     natively; x86_64 CI runs the same corpus under `arm64chroot`.
-   - Instrument startup finely (loader and mapping, translation, syscalls,
-     dispatch) so cost is not attributed wholesale to translation.
-   - Re-measure with CPU time, interleaved rounds and recorded host load.
-2. **Extract boundaries**: decoder, guest state, memory, syscall personality,
-   interpreter, JIT. Each boundary gets an interface the differential tests
-   can drive on its own.
-3. **Incremental Rust port**, differential-tested against the pinned C
-   reference at every step. The C reference stays buildable until the last
-   boundary is replaced.
-4. **Specialize for fleet platforms**: static musl aarch64 guests on x86_64
-   Linux hosts. Remove what no fleet workload needs once measurement shows it
-   costs something.
-5. **Optimize beyond the reference**: Zen 5 code generation, startup latency,
-   persistent translation caching, and aggregate CI throughput.
+Treat arm64emu-user as a **CPU translation donor**, not an obligation to
+preserve its entire Android-oriented Linux personality. The recent fixes
+concentrate in path resolution, mount IDs, virtual procfs, signals, ptrace
+and process state, not instruction translation. Specialize before porting.
+Do not make completion of upstream's general-purpose ABI an entry gate
+for the Rust work. Retain a buildable, pinned repaired C reference and its
+regressions; it is an oracle, not the target architecture.
 
-## Research objectives
+### P0 / phase 1 closeout — freeze a repaired reference
 
-- **Persistent translation caching is a core objective**, not an
-  optimization detail. Short processes dominate the fleet suites (an XSH test
-  spawns several), and every process today translates from cold. A cache keyed
-  by guest code identity must be measured for hit latency, invalidation
-  correctness and disk cost.
-- **Forge is redirected to lowering arm64emu-user's linear IR.** The
-  hand-written AMD64 backend stays. A Forge backend must earn its place by
-  measurement (compile latency per block and generated-code quality against
-  the existing backend) before it replaces anything.
+- Integrate and verify the relevant open correctness work (#7–#16 at
+  the time of this decision) on the exact combined head. Keep the native
+  fixtures and tests that expose real semantic gaps; do not grow the legacy
+  personality merely to reach universal Linux compatibility. Changes that
+  duplicate a kernel-backed alternative can remain reference-only.
+- Equalize the native and emulated corpus environment (same ELF bytes,
+  rootfs tools, test selection, resources and declared kernel differences).
+  Report matching pass/fail/skip/timeout separately, and distinguish emulator
+  defects from workload failures and host contention. Run the full XSH and
+  Crabc functional corpus, not just the stride sample; any gaps remain
+  explicitly classified. Native ARM64 release qualification stays separate.
+- Keep musl-host AMD64 interpreter and JIT CI, native ARM64 oracle CI,
+  instruction differential tests and deterministic regressions. Use the
+  existing admission control on shared hosts. Pin the repaired C reference
+  by SHA with a reproducible build and corpus receipt, including known
+  limitations; do not postpone architectural work for out-of-scope bugs.
+
+### P0 / phase 2 — specialize and test the Linux personality architecture
+
+Production target: Linux x86_64 musl host (Crabc when qualified), modern
+fleet kernel, little-endian AArch64 Linux musl ELF64 guest, static and
+static PIE first; dynamic musl ELF follows when a fleet workload needs it.
+Retain the fleet's Armv8-A+crypto CPU floor. Capture the M1 Linux guest
+feature profile before claiming M1 parity; advertise only implemented
+features, with optional extensions selected at runtime. No SVE/SME,
+AArch32, additional host backends, Android/Bionic, Windows, Mach-O or
+system emulation. Do not register binfmt or silently fall back to QEMU.
+
+- Inventory source, dependencies, build variants, tests and actual
+  consumer requirements. Remove unsupported host backends (including
+  i686/ARM32), Android/Termux and proot-specific compatibility obligations
+  from the production path and CI. Keep historical upstream fixtures and
+  the reference revision available, not a permanently maintained second
+  product. Avoid removing shared architectural semantics by accident.
+- **Kernel-backed personality spike:** use actual Linux namespace/rootfs
+  isolation through the fleet's existing approved sandbox mechanism,
+  with native VFS, mount and permission semantics wherever feasible.
+  Compare a thin Linux ABI adapter with the repaired legacy personality
+  using the same pinned AArch64 binaries. Probe real filesystem operations,
+  openat2, mount information, fd-relative paths, exec/child processes,
+  signals and resource limits. Explicit child execution must work without
+  global binfmt; do not change host policy, require privileges on production
+  hosts, or assume that an internal chroot is a security boundary. Run
+  isolated trials; if a required kernel facility is unavailable, report it
+  and keep that lane experimental.
+- Distinguish what can genuinely be delegated from what still needs guest
+  ABI translation: syscall numbers and layouts, guest pointers, signal
+  frames and fault state, TLS, clone/exec lifecycle, guest-visible procfs
+  facts, robust futexes and architecture-specific atomics. No fictitious
+  success for unsupported semantics.
+- **Decision gate:** a kernel-backed vertical slice must match native
+  results on the selected filesystem/process witnesses, run XSH and
+  Crabc representative workloads without silent fallback, show a smaller
+  maintained personality (source, state machines and tests), and report
+  CPU time, wall time and memory against the repaired reference. If it
+  cannot meet these constraints, retain the working reference and adopt
+  only proven delegations; no wholesale rewrite on architectural faith.
+- In parallel, assess direct/reserved guest address mapping versus the
+  existing soft MMU/D-TLB. Keep the reference memory path until the
+  experiment proves guest address-space, protection, mapping, fault,
+  shared-memory and code-invalidation semantics. Measure memory-intensive
+  kernels, startup, RSS and guest page-size behavior. Reject a fast path
+  with weaker correctness or isolation.
+
+### P1 / phase 3 — extract and incrementally port the retained core
+
+- Extract existing `src/core/` decoder and instruction semantics,
+  `predecode.c`, guest state, `src/jit/ir.h`, frontend and AMD64
+  backend as the donor boundaries; define small testable interfaces for
+  memory, ABI and execution lifecycle. Keep the existing C backend and
+  interpreter as differential references. No speculative generic IR.
+- Port retained slices to Rust incrementally, avoiding a line-for-line
+  translation of retired Android and virtual-kernel machinery. Minimize
+  dependencies; isolate and document necessary unsafe code and FFI.
+  Each merge must preserve native and C-reference instruction/ABI results,
+  deterministic faults and the supported workload corpus. Measure build
+  time, binary size, startup, RSS and execution throughput per slice.
+- One coordinator owns shared state, IR/ABI interfaces and integration;
+  one writer per overlapping module. Use existing orchestration/worktrees
+  and small tested merges. Parallelize independent tests, decoder/IR,
+  memory research, ABI vertical slices and backend experiments; do not
+  invent a separate coordination system.
+
+### P1 / parallel research — Forge, cache and tiered execution
+
+Start bounded experiments against stable donor boundaries during phase 2,
+rather than waiting for the complete Rust port. Do not make the production
+path depend on their success.
+
+- **Forge-build and Forge-DBT are distinct.** Qualify building the Rust
+  translator with Forge when a representative Rust slice exists. For DBT,
+  lower a small representative subset of the existing linear IR to Forge's
+  AMD64 codegen; retain the hand-written emitter. Compare identical blocks
+  for final guest state, flags, faults, code size, execution time and
+  compile latency (the measured C baseline is about 1.9 us/block).
+  Investigate pinned state registers, linking/patching and relocation as
+  explicit gaps. Select a fast first tier, optimizing second tier, or AOT
+  use only if measurements warrant it; do not start a new backend project
+  or broaden Forge's scope without evidence.
+- **Persistent translation caching is core R&D.** Prove reuse between
+  independent executions of a pinned ELF with relocatable code, correct
+  identity and invalidation, host CPU feature and translator-version keys,
+  W^X and bounded cache storage. Treat caches as untrusted inputs; keep
+  them isolated from unrelated jobs. Exercise ASLR, modified binaries,
+  code writes, concurrent use and stale entries. Record cold miss, warm
+  hit, startup latency, disk and memory cost, not merely cache hit rate.
+- Evaluate interpreter-first/tiered promotion and file-backed ELF mapping
+  independently. Use phase-1 instrumentation and profile actual XSH
+  process lengths; no assumption that all startup time is translation.
+
+### P2 / phase 4 — optimize and dogfood
+
+- Tune for the existing AMD64 fleet baseline and modern Zen (Zen 5 on
+  Threadripper), retaining a portable baseline path. Profile register
+  pressure, flags, SIMD/crypto, atomics, block chaining and syscall costs
+  before tuning. Measure single-thread and concurrent test throughput on
+  a quiet or reserved host, with paired trials and recorded resource use.
+- Primary metric is native-ARM64-equivalent successful tests per CPU-hour,
+  not raw passes or speed on incomplete suites. Record native baseline
+  failures, unsupported features, test coverage, p50/p95 startup,
+  wall time, RSS and scaling. No missing tests count as faster execution.
+- Production replacement of QEMU-user requires correctness on the
+  supported corpus and at least 2x its useful throughput on a matched
+  benchmark; the gate is not a veto on R&D. Roll out explicit development
+  execution via existing fleet/CI tooling with QEMU as an opt-in separate
+  baseline, never silent fallback. Native ARM64 remains authoritative for
+  release, weak-memory and architectural performance qualification.
 
 ## Targets (proposed, not measured)
 
