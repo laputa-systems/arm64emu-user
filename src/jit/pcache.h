@@ -55,7 +55,12 @@ void pcache_fork_child(void);
 
 #else
 
-typedef struct { int unused; } PCHit;
+typedef struct {
+    const u32 *reloc, *fix;
+    const u8 *code;
+    u64 exit_pc[2];
+    u32 ninsns, code_len, nreloc, nfix, exit_off[2];
+} PCHit;
 static inline int  pcache_active(void) { return 0; }
 static inline int  pcache_verify(void) { return 0; }
 static inline void pcache_image(const char *rootfs, const char *path, int fd, u64 a, u64 b,
