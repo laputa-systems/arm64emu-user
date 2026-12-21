@@ -3020,6 +3020,13 @@ check_fixture execorder $'nonelf_big=e2big\nnonelf_small=enoexec\nscript_big=e2b
 # guest's limit entirely (it answers 0/0/1/0/0 here). The bands were measured
 # against a real kernel with this same program built for the host.
 check_fixture stackrlimit $'tiny=1\nsmall=1\ndefault=1\nlarge=1\nscales=1\ndone'
+# prlimit64 reading a live child's limits: the ones the emulator keeps for the
+# guest (NOFILE, STACK, AS) from what the child published, CORE from the
+# host, the same for its /proc/<pid>/limits, then as a zombie, then ESRCH
+# once reaped. It used to answer EPERM, and /proc/<pid>/limits showed the
+# child's emulator's own open-file limit. The expected block is a real
+# kernel's, taken natively.
+check_fixture prlimitchild $'nofile: cur=77 max=set\nstack: cur=3145728 max=inf\nas: cur=1099511627776 max=inf\ncore: cur=0 max=inf\nown nofile differs=1\nbad resource: -22\nlimits Max open files: soft=77\nlimits Max stack size: soft=3145728\nlimits Max core file size: soft=0\nzombie nofile: cur=77 max=set\nreaped nofile: -3\nno such pid: -3\ndone'
 # A stack grows down to meet a fault in the hole below it (mem.c,
 # as_stack_grow): the main stack from the kernel's initial size to whatever
 # RLIMIT_STACK is at the fault, and a MAP_GROWSDOWN mapping within the guard

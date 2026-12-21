@@ -173,9 +173,9 @@ SYSDEF(getrandom) {
  * own table and never handed to the host: the host process is the emulator, and
  * capping *it* to what the guest asked for kills the emulator where the guest
  * expected one mmap to fail (see struct Machine's rlim[] for the full story and
- * the Bionic numbers that make it unmissable). Everything else is stored in the
- * table too -- so the guest reads back one coherent set -- and also applied to
- * the host, which is what actually enforces those. */
+ * the Bionic numbers that make it unmissable). Everything else is the host's:
+ * read from it and applied to it, since the host is what enforces those, and
+ * that is also how another process's prlimit64 reaches them. */
 static int rlim_virtual(int res) {
     return res == G_RLIMIT_AS || res == G_RLIMIT_DATA || res == G_RLIMIT_STACK ||
            res == G_RLIMIT_NOFILE;
@@ -198,16 +198,67 @@ static void rlim_nofile_unbind(void) {
     setrlimit(RLIMIT_NOFILE, &n);
 }
 
+/* The host's limit `res` of process `pid` (0: this one), read and optionally
+ * set in one step. struct rlimit64 is GRlimit, RLIM64_INFINITY included. */
+static s64 rlim_host(pid_t pid, int res, const GRlimit *set, GRlimit *old) {
+    GRlimit o;
+    if (syscall(SYS_prlimit64, pid, res, set, old ? old : &o) < 0) return -errno;
+    return 0;
+}
+
+static void rlim_host_self(int res, GRlimit *out) {
+    if (rlim_host(0, res, NULL, out) < 0) out->rlim_cur = out->rlim_max = G_RLIM_INFINITY;
+}
+
 u64 rlim_cur(struct Machine *m, int res) {
-    return __atomic_load_n(&m->rlim[res].rlim_cur, __ATOMIC_RELAXED);
+    if (rlim_virtual(res)) return __atomic_load_n(&m->rlim[res].rlim_cur, __ATOMIC_RELAXED);
+    GRlimit h;
+    rlim_host_self(res, &h);
+    return h.rlim_cur;
 }
 u64 rlim_max(struct Machine *m, int res) {
-    return __atomic_load_n(&m->rlim[res].rlim_max, __ATOMIC_RELAXED);
+    if (rlim_virtual(res)) return __atomic_load_n(&m->rlim[res].rlim_max, __ATOMIC_RELAXED);
+    GRlimit h;
+    rlim_host_self(res, &h);
+    return h.rlim_max;
 }
 void rlim_get(struct Machine *m, int res, GRlimit *out) {
+    if (!rlim_virtual(res)) { rlim_host_self(res, out); return; }
     task_lock();
     *out = m->rlim[res];
     task_unlock();
+}
+
+void rlim_snapshot(struct Machine *m, GRlimit *tab) {
+    task_lock();
+    memcpy(tab, m->rlim, sizeof m->rlim);
+    task_unlock();
+    for (int r = 0; r < G_RLIM_NLIMITS; r++)
+        if (!rlim_virtual(r)) rlim_host_self(r, &tab[r]);
+}
+
+/* What other processes read of this one's limits (prlimit64, /proc/<pid>/
+ * limits): the table the guest keeps, published after every change to it
+ * and at every exec. The rest are read from the host's process. */
+void rlim_publish(struct Machine *m) {
+    GRlimit tab[G_RLIM_NLIMITS];
+    task_lock();
+    memcpy(tab, m->rlim, sizeof m->rlim);
+    task_unlock();
+    proctab_rlim_publish(tab);
+}
+
+/* Another guest process's limits, all of them: the four it keeps from what
+ * it published, the rest from its host process. 0 when it has published
+ * nothing. */
+int rlim_of_process(s32 pid, GRlimit *tab) {
+    if (!proctab_rlim_get(pid, tab)) return 0;
+    for (int r = 0; r < G_RLIM_NLIMITS; r++)
+        if (!rlim_virtual(r)) {
+            GRlimit h;
+            if (rlim_host((pid_t)pid, r, NULL, &h) == 0) tab[r] = h;
+        }
+    return 1;
 }
 
 /* Seed the guest's table from the host's, once, at startup -- before a second
@@ -232,31 +283,27 @@ void rlim_init(struct Machine *m) {
 }
 
 /* do_prlimit: read the old limit and apply the new one (either may be
- * absent), as one step under the task lock -- the check against the hard
- * limit, the write, and the old value a prlimit64 hands back all describe the
- * same instant, so two of them racing cannot both be told the same "old".
- * The host is told where the host is the one enforcing it, and the table is
- * left untouched on refusal. Returns 0 or -errno. */
+ * absent), as one step -- the check against the hard limit, the write, and
+ * the old value a prlimit64 hands back all describe the same instant, so two
+ * of them racing cannot both be told the same "old". The guest's own four
+ * are judged and kept here under the task lock, and the table is left
+ * untouched on refusal; the rest are the host's, which judges and applies
+ * them in one prlimit64 of its own. Returns 0 or -errno. */
 static s64 rlim_set(struct Machine *m, int res, const GRlimit *g, GRlimit *old) {
     if (res < 0 || res >= G_RLIM_NLIMITS) return -EINVAL;
     if (g && g->rlim_cur > g->rlim_max) return -EINVAL;
+    if (!rlim_virtual(res)) return rlim_host(0, res, g, old);
     s64 r = 0;
     task_lock();
     /* Only privilege can raise a hard limit, and the guest's fake root is not
      * privilege the host would honour -- so the ceiling is the one it has. */
     if (g && g->rlim_max > m->rlim[res].rlim_max) r = -EPERM;
-    if (r == 0 && g && !rlim_virtual(res)) {
-        struct rlimit h = {
-            g->rlim_cur == G_RLIM_INFINITY ? RLIM_INFINITY : (rlim_t)g->rlim_cur,
-            g->rlim_max == G_RLIM_INFINITY ? RLIM_INFINITY : (rlim_t)g->rlim_max,
-        };
-        if (setrlimit(res, &h) < 0) r = -errno;
-    }
     if (r == 0) {
         if (old) *old = m->rlim[res];
         if (g) m->rlim[res] = *g;
     }
     task_unlock();
+    if (r == 0 && g) rlim_publish(m);
     return r;
 }
 
@@ -281,15 +328,29 @@ SYSDEF(prlimit64) {
     int res = (int)a1;
     struct Machine *m = c->m;
     if (res < 0 || res >= G_RLIM_NLIMITS) return (u64)(s64)-EINVAL;
-    /* pid 0 and our own pid mean this process. Another guest process's limits
-     * would have to come from its Machine, which is not shared -- report the
-     * kernel's answer for a pid we cannot act on rather than silently applying
-     * the change here, which is what handing this to the host used to do. */
-    if (pid != 0 && pid != (pid_t)getpid())
-        return (u64)(s64)(proctab_has((s32)pid) ? -EPERM : -ESRCH);
     GRlimit g, old;
     if (a2 && copy_from_guest(c, &g, a2, sizeof g) < 0) return (u64)(s64)-EFAULT;
-    s64 e = rlim_set(m, res, a2 ? &g : NULL, &old);
+    s64 e;
+    if (pid != 0 && pid != (pid_t)getpid()) {
+        /* Another guest process. The host's limits are its host process's,
+         * and the host judges and applies a change to them exactly as it
+         * would for the guest (check_prlimit_permission: the same real and
+         * saved ids). The four the guest keeps are read from what that
+         * process published, once the host has allowed the same read of
+         * it; changing one would have to reach that process's own table,
+         * which is not shared, so that is refused. */
+        if (!proctab_has((s32)pid)) return (u64)(s64)-ESRCH;
+        if (!rlim_virtual(res)) {
+            e = rlim_host(pid, res, a2 ? &g : NULL, &old);
+        } else {
+            GRlimit tab[G_RLIM_NLIMITS];
+            e = rlim_host(pid, res, NULL, &old);
+            if (e == 0 && a2) e = -EPERM;
+            if (e == 0 && proctab_rlim_get((s32)pid, tab)) old = tab[res];
+        }
+    } else {
+        e = rlim_set(m, res, a2 ? &g : NULL, &old);
+    }
     if (e < 0) return (u64)e;
     if (a3 && copy_to_guest(c, a3, &old, sizeof old) < 0) return (u64)(s64)-EFAULT;
     return 0;
