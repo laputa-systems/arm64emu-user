@@ -64,7 +64,7 @@ all four targets.
   keyring family, which is `-ENOSYS` everywhere unless `--host-keyring` asks
   for the passthrough, and unconditionally so on Bionic). The suite's
   seccomp-mimic rows run the emulator under a trap filter for the Oreo-blocked
-  set (see [android-termux.md](android-termux.md)).
+  set (`tests/seccomp_wrap.c`).
 - **A signal handler must never be a thread's first access to a `__thread`
   variable.** On Bionic the toolchain lowers `__thread` to *emulated TLS*:
   every access goes through `__emutls_get_address`, and the first one a

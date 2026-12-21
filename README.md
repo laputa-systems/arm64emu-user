@@ -3,11 +3,10 @@
 This is Linux user-space emulator for running unprivileged, isolated
 AArch64 chroot environments.
 
-Utility was developed as runtime engine for my other project —
-[terminal app](https://github.com/sylirre/ghostty-android-terminal) for
-Android OS. Being loaded through JNI there is no need even for a single
-`execve()` call, so it falls through SELinux barrier. It can even ignore
-`noexec` mount option and absence of executable bit in file access mode.
+This fork runs AArch64 Linux/musl guests on modern AMD64 Linux/musl hosts; see
+[docs/charter.md](docs/charter.md) for its scope. Upstream,
+[sylirre/arm64emu-user](https://github.com/sylirre/arm64emu-user), was written
+as the runtime engine of an Android terminal app.
 
 Emulator has 2 modes:
 
@@ -281,16 +280,13 @@ that needs an optional extension (FP16, LSE, MOPS, SHA3, ...) declares it in
 a `REQUIRES:` marker and is skipped, with the reason named, on a CPU that
 lacks it.
 
-A host that can neither build the guest programs nor run any oracle — a
-32-bit ARM device, whose CPU cannot execute AArch64 and for which no
-`qemu-aarch64` exists (qemu-user cannot fit a 64-bit guest address space
-into a 32-bit host one) — replays a **recorded** oracle instead:
-`make test-pack` on a dev box runs the suite once with every oracle answer
-captured and bundles it with the built test binaries; unpacked on the target
-at the same commit, `A64_ORACLE=recorded make test` runs everything portable
-against the recorded answers (tests that compare live host state skip, with
-the reason named). See
-[docs/android-termux.md](docs/android-termux.md).
+A host that can neither build the guest programs nor run any oracle replays
+a **recorded** oracle instead: `make test-pack` on a dev box runs the suite
+once with every oracle answer captured and bundles it with the built test
+binaries; unpacked on the target at the same commit,
+`A64_ORACLE=recorded make test` runs everything portable against the
+recorded answers (tests that compare live host state skip, with the reason
+named).
 
 `make test` provisions the Alpine (busybox/bash) and glibc rootfs it needs
 from scratch into a repo-local cache (`tests/.cache/`) on first run. The
@@ -324,15 +320,6 @@ make CC=aarch64-linux-gnu-gcc  -static arm64chroot      # 64-bit ARM host
 
 Requires only a C11 compiler and libc (`-lm -lpthread`, plus `-latomic`
 where the host needs it for wide atomics — added automatically).
-
-### Termux
-
-```sh
-pkg install clang make
-make CC=clang
-```
-
-The emulator is engineered to survive Android's app seccomp configuration.
 
 ## Design
 
