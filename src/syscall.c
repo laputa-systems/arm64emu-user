@@ -406,7 +406,7 @@ u64 emu_unsupported(CPU *c, const char *kind, u64 id, const char *name, s64 err)
  * — on Android most are seccomp-blocked and would SIGSYS. */
 static const u16 quiet_enosys[] = {
     /* libc probe-and-fallback */
-    G_NR_rseq, G_NR_clone3, G_NR_openat2, G_NR_close_range,
+    G_NR_rseq, G_NR_clone3, G_NR_close_range,
     G_NR_io_uring_setup, G_NR_io_uring_enter, G_NR_io_uring_register,
     G_NR_statmount, G_NR_listmount, G_NR_mseal, G_NR_cachestat,
     G_NR_futex_waitv, G_NR_epoll_pwait2,
