@@ -251,6 +251,9 @@ static void help(void) {
                         "emulator sessions within same rootfs."},
         {"    --no-dev", "Disable the synthesized /dev."},
         {"    --no-proc", "Disable the synthesized /proc."},
+        {"    --kernel-paths", "Experimental. The rootfs is \"/\" of a kernel-backed "
+                        "mount namespace: hand guest paths outside /proc and "
+                        "/dev to the host kernel instead of resolving them."},
         {"-b, --bind SRC:DST[:ro]", "Expose host directory SRC at guest path "
                         "DST (repeatable). Append :ro for a read-only mount. "
                         "Host paths may not contain ':'."},
@@ -794,6 +797,7 @@ int main(int argc, char **argv)
             else if (!strcmp(n, "shared-proc"))  { if (val) opt_no_value(arg); m->shared_proc = 1; }
             else if (!strcmp(n, "no-dev"))       { if (val) opt_no_value(arg); m->no_dev = 1; }
             else if (!strcmp(n, "no-proc"))      { if (val) opt_no_value(arg); m->no_proc = 1; }
+            else if (!strcmp(n, "kernel-paths")) { if (val) opt_no_value(arg); m->kernel_paths = 1; }
             else if (!strcmp(n, "share-abstract-sockets")) { if (val) opt_no_value(arg); m->share_abstract = 1; }
             else if (!strcmp(n, "keep-fds"))     { if (val) opt_no_value(arg); m->keep_fds = 1; }
             else if (!strcmp(n, "host-keyring")) { if (val) opt_no_value(arg); m->host_keyring = 1; }
@@ -860,6 +864,11 @@ int main(int argc, char **argv)
         return 126;
     }
     if (!strcmp(m->rootfs, "/")) m->rootfs[0] = 0;   /* rootfs "/": no prefix */
+    if (m->kernel_paths && m->rootfs[0]) {
+        fprintf(stderr, "arm64chroot: --kernel-paths needs the rootfs to be \"/\": "
+                        "run it as the root of a mount namespace (bwrap --bind ROOTFS /)\n");
+        return 2;
+    }
 
     /* Per-rootfs tag spliced into guest abstract AF_UNIX socket names to isolate
      * them from the host and from other rootfs instances (sys_net.c). Same

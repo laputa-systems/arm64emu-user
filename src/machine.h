@@ -462,6 +462,8 @@ struct Machine {
     u8 no_dev;                /* --no-dev: disable the built-in /dev device-node
                                * passthrough; /dev is served from the rootfs (or
                                * a --bind) only, with no node synthesis */
+    u8 kernel_paths;          /* --kernel-paths: the root is a kernel-backed
+                               * mount namespace (path.c, kpath_direct) */
     u8 no_proc;               /* --no-proc: disable the synthesized /proc; /proc
                                * is served from the rootfs (or a --bind) only */
     u8 share_abstract;        /* --share-abstract-sockets: opt out of per-rootfs
@@ -1148,6 +1150,17 @@ void exec_close_image(int fd);
 int path_resolve(struct Machine *m, int dirfd, const char *gpath,
                  unsigned flags, char *host_out, char *canon_out);
 
+/* --kernel-paths: 1 when the host kernel can resolve (dirfd, gpath) for the
+ * guest as it is -- the rootfs is the root of a kernel-backed mount namespace,
+ * the path stays out of the synthesized /proc and /dev, and the guest has made
+ * no emulated mount or chroot. Writes the path's spelling from the root or
+ * the cwd (a descriptor's path joined with gpath when dirfd is one) to spell
+ * (PATH_MAX) and, when abs is not NULL, the lexical absolute path to abs
+ * (PATH_MAX). PATH_LEGACY keeps a path on the resolver. */
+#define PATH_LEGACY 512
+int kpath_direct(struct Machine *m, int dirfd, const char *gpath, char *spell,
+                 char *abs);
+
 /* path.c: the resolved target, named to the kernel in a way no concurrent
  * rename or symlink can redirect. A host path string is re-resolved by the
  * kernel when the syscall runs, and between the walk and the syscall another
@@ -1180,6 +1193,7 @@ typedef struct {
      * open at once and ends one above where it started. -1 when nothing was
      * opened. */
     int  lowfd;
+    int  kernel;           /* 1: `name` is the guest's own spelling (--kernel-paths) */
     char host[PATH_MAX];   /* the host path, as path_resolve produced it */
     char base[256];        /* storage behind `name` when pinned */
     int  slash;            /* the guest path ended in '/' */

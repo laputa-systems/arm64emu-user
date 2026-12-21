@@ -979,6 +979,26 @@ static const char *proc_zone_canon(const char *canon, const char *host) {
          : (proc_zone_path(host) ? host : NULL);
 }
 
+/* --kernel-paths: the kernel takes the descriptor before the lookup, so an open
+ * with no descriptor to return creates nothing. 1 when the lowest free number
+ * is at or above the guest's ceiling. */
+static int kpath_fd_exhausted(CPU *c) {
+    int probe = open("/", O_PATH | O_CLOEXEC);
+    if (probe < 0) return errno == EMFILE;
+    close(probe);
+    return probe >= fd_nofile_cap(c->m);
+}
+
+/* --kernel-paths: an open the host kernel resolved into the host's own /proc
+ * (through a symlink such as /etc/mtab) has to serve the guest's synthesized
+ * view, so the caller closes it here and redoes the open on the resolver. */
+static int kpath_landed_in_proc(int fd) {
+    struct statfs sf;
+    if (fstatfs(fd, &sf) != 0 || sf.f_type != 0x9fa0 /* PROC_SUPER_MAGIC */) return 0;
+    close(fd);
+    return 1;
+}
+
 /* openat and openat2 after their own argument checks: `scope` carries
  * openat2's RESOLVE_* rules as PATH_* walk flags (machine.h). */
 static u64 open_at(CPU *c, int dirfd, u64 path_va, int gflags, mode_t mode,
@@ -1004,7 +1024,8 @@ static u64 open_at(CPU *c, int dirfd, u64 path_va, int gflags, mode_t mode,
      * a kernel would never have made. (`lowfd`, not `dfd`: the per-component
      * tier walks with two descriptors open at once and ends one above where it
      * started, which would refuse a guest that still had a slot.) */
-    if (pin.pinned && pin.lowfd >= 0 && pin.lowfd >= fd_nofile_cap(c->m)) {
+    if ((pin.pinned && pin.lowfd >= 0 && pin.lowfd >= fd_nofile_cap(c->m)) ||
+        (pin.kernel && (gflags & O_CREAT) && kpath_fd_exhausted(c))) {
         path_unpin(&pin);
         return (u64)(s64)-EMFILE;
     }
@@ -1072,8 +1093,12 @@ static u64 open_at(CPU *c, int dirfd, u64 path_va, int gflags, mode_t mode,
     /* The name went missing between the look above and the open: still the
      * create a read-only mount refuses. */
     if (fd < 0 && errno == ENOENT && ro && (gflags & O_CREAT)) errno = EROFS;
+    if (fd >= 0 && pin.kernel && kpath_landed_in_proc(fd)) {
+        path_unpin(&pin);
+        return open_at(c, dirfd, path_va, gflags, mode, scope | PATH_LEGACY);
+    }
     {   /* Close the pin before anything else allocates a descriptor. */
-        int e = errno, dfd = pin.dfd;
+        int e = errno, dfd = pin.kernel ? -1 : pin.dfd;
         path_unpin(&pin);
         if (fd >= 0 && dfd >= 0 && fd > dfd) fd = fd_relower(fd, gflags & O_CLOEXEC);
         errno = e;
@@ -1165,6 +1190,27 @@ SYSDEF(openat2) {
     if ((resolve & G_RESOLVE_CACHED) && (f & (G_O_TRUNC | G_O_CREAT | G_O_TMPFILE)))
         return (u64)(s64)-EAGAIN;
     unsigned scope = 0;
+    {
+        char gpath[PATH_MAX], spell[PATH_MAX];
+        long n = copy_str_from_guest(c, gpath, a1, sizeof gpath);
+        if (n < 0) return (u64)(s64)n;
+        if (kpath_direct(c->m, (int)(s32)a0, gpath, spell, NULL)) {
+            if ((f & G_O_CREAT) && kpath_fd_exhausted(c)) return (u64)(s64)-EMFILE;
+            /* The RESOLVE_* rules are the host kernel's own here: it walks
+             * from the guest's dirfd exactly as the guest's kernel would. */
+            struct { u64 flags, mode, resolve; } hhow = {
+                (u64)(u32)oflags_g2h((int)gflags), mode, resolve };
+            int fd = (int)syscall(SYS_openat2, (int)(s32)a0, gpath, &hhow, sizeof hhow);
+            if (fd < 0) return host_err();
+            if (!kpath_landed_in_proc(fd)) {
+                if (!fd_within_limit(c, fd)) return (u64)(s64)-EMFILE;
+                mfd_track_close(fd);
+                fdname_note(fd, NULL);
+                return (u64)fd;
+            }
+            scope = PATH_LEGACY;
+        }
+    }
     if (resolve & G_RESOLVE_NO_XDEV)       scope |= PATH_NO_XDEV;
     if (resolve & G_RESOLVE_NO_MAGICLINKS) scope |= PATH_NO_MAGICLINKS;
     if (resolve & G_RESOLVE_NO_SYMLINKS)   scope |= PATH_NO_SYMLINKS;
@@ -1530,9 +1576,10 @@ out:;
  *
  * `eff` picks the identity the kernel picks: access(2) and faccessat(2) ask
  * about the real ids, faccessat2's AT_EACCESS about the effective ones. */
-static u64 access_faked(struct Machine *m, const PathPin *p, int mode, int eff) {
+static u64 access_faked(struct Machine *m, const PathPin *p, int mode, int eff,
+                        int nofollow) {
     struct stat st;
-    if (fstatat(p->dfd, p->name, &st, p->pinned ? AT_SYMLINK_NOFOLLOW : 0) < 0)
+    if (fstatat(p->dfd, p->name, &st, p->pinned || nofollow ? AT_SYMLINK_NOFOLLOW : 0) < 0)
         return host_err();                          /* keep ENOENT etc. */
     /* The same mode every other guest-visible stat of this file reports: a
      * memfd whose mode the host would not hold is the registry's (sys_misc.c). */
@@ -1546,14 +1593,14 @@ static u64 access_faked(struct Machine *m, const PathPin *p, int mode, int eff) 
                            remap_gid(m, (u32)st.st_gid),
                            (u32)st.st_mode, mode);
     if (r < 0) return (u64)(s64)r;
-    if (access_pinned(p, mode) == 0) return 0;
+    if (access_pinned(p, mode, nofollow) == 0) return 0;
     return (errno == EACCES || errno == EPERM) ? 0 : host_err();
 }
 
 /* The host's own answer, for a guest running on the emulator's real identity:
  * access(2) then names the very credentials the guest has, ACLs and all. */
-static u64 access_host(const PathPin *p, int mode) {
-    return access_pinned(p, mode) == 0 ? 0 : host_err();
+static u64 access_host(const PathPin *p, int mode, int nofollow) {
+    return access_pinned(p, mode, nofollow) == 0 ? 0 : host_err();
 }
 
 /* access(2) of a synthesized /proc file the host would not judge (see
@@ -1590,8 +1637,8 @@ SYSDEF(faccessat) {
     char canon[PATH_MAX];
     int r = resolve_pin(c, (int)(s32)a0, a1, 0, &pin, canon);
     if (r < 0) return (u64)(s64)r;
-    u64 ret = c->m->fake_id ? access_faked(c->m, &pin, (int)a2, 0)
-                            : access_host(&pin, (int)a2);
+    u64 ret = c->m->fake_id ? access_faked(c->m, &pin, (int)a2, 0, 0)
+                            : access_host(&pin, (int)a2, 0);
     const char *pcanon = proc_zone_canon(canon, pin.host);
     if (pcanon) ret = access_synth(c, pcanon, 0, (int)a2, 0, ret);
     path_unpin(&pin);
@@ -1617,9 +1664,12 @@ SYSDEF(faccessat2) {
     unsigned rf = (gf & G_AT_SYMLINK_NOFOLLOW) ? PATH_NOFOLLOW_LAST : 0;
     int r = resolve_pin(c, (int)(s32)a0, a1, rf, &pin, canon);
     if (r < 0) return (u64)(s64)r;
+    /* An unpinned name under --kernel-paths is the guest's own path, so the
+     * kernel must see the guest's AT_SYMLINK_NOFOLLOW. */
+    int knf = pin.kernel && (gf & G_AT_SYMLINK_NOFOLLOW);
     u64 ret = c->m->fake_id
-                  ? access_faked(c->m, &pin, (int)a2, (gf & G_AT_EACCESS) != 0)
-                  : access_host(&pin, (int)a2);
+                  ? access_faked(c->m, &pin, (int)a2, (gf & G_AT_EACCESS) != 0, knf)
+                  : access_host(&pin, (int)a2, knf);
     const char *pcanon = proc_zone_canon(canon, pin.host);
     if (pcanon)
         ret = access_synth(c, pcanon, (gf & G_AT_SYMLINK_NOFOLLOW) != 0, (int)a2,
@@ -3241,7 +3291,8 @@ SYSDEF(chdir) {
     if (dfd >= 0 && fchdir(dfd) < 0) { e = errno; close(dfd); dfd = -1; }
     else if (dfd >= 0) close(dfd);
     fdwin_leave();
-    if (dfd >= 0) cwd_publish_locked(c->m, canon);   /* keep /proc/<pid>/cwd live */
+    if (dfd >= 0 && c->m->kernel_paths) cwd_current_locked(c->m, canon, NULL);
+    else if (dfd >= 0) cwd_publish_locked(c->m, canon);   /* keep /proc/<pid>/cwd live */
     task_unlock();
     path_unpin(&pin);
     return dfd < 0 ? (u64)(s64)-e : 0;
@@ -4264,6 +4315,9 @@ SYSDEF(statx) {
             if (r == 0) statx_from_stat(buf, &st);
         }
         if (r == 0) mfd_statx_fixup(c->m, (int)(s32)a0, buf);
+    } else if (kpath_direct(c->m, (int)(s32)a0, gpath, host, mcanon)) {
+        unsigned hf = gf & (G_AT_SYMLINK_NOFOLLOW | G_AT_NO_AUTOMOUNT | G_AT_STATX_SYNC_TYPE);
+        r = host_statx(gpath[0] == '/' ? AT_FDCWD : (int)(s32)a0, gpath, (int)hf, (unsigned)a3, buf);
     } else {
         unsigned rf = (gf & G_AT_SYMLINK_NOFOLLOW) ? PATH_NOFOLLOW_LAST : 0;
         char canon[PATH_MAX];
