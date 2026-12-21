@@ -654,6 +654,48 @@ static void st_rdx_sized(Emit *e, unsigned szlog, int reg) {
     e8(e, (u8)(((reg & 7) << 3) | 2));           /* [rdx] */
 }
 
+/* Measurement only (A64_JIT_COUNTMEM, A64_JIT_PROBE_DUP): count a D-TLB
+ * probe, or run an extra copy of it whose result is discarded (DUP=1), or
+ * emit that copy and jump over it (DUP=2), or run it with the access
+ * address made to depend on its result (DUP=3, its latency on the critical
+ * path), so its execution cost can be read off as a difference. Clobbers rax, rcx, rdx and the flags, as
+ * the probe that follows does. */
+static void probe_measure(BE *be, s32 lastoff, int need) {
+    Emit *e = be->e;
+    if (be->env->countmem) {                     /* inc qword [r15+memops] */
+        e8(e, 0x49); e8(e, 0xFF); e8(e, 0x87);
+        s32 d = (s32)offsetof(JitEnv, memops);
+        e8(e, (u8)d); e8(e, (u8)(d >> 8)); e8(e, (u8)(d >> 16)); e8(e, (u8)(d >> 24));
+    }
+    if (!be->env->probedup) return;
+    u8 *skip = be->env->probedup == 2 ? jmp_fwd(e) : NULL; /* emit cost only */
+    if (lastoff) lea_rbd(e, RAX, RSI, lastoff);
+    else         mov_rr(e, 1, RAX, RSI);
+    shift_ri(e, 1, 5, RAX, 12);
+    mov_rr(e, 0, RCX, RSI);
+    shift_ri(e, 0, 5, RCX, 12);
+    alu_ri32(e, 0, 4, RCX, A64_DTLB_ENTRIES - 1);
+    shift_ri(e, 0, 4, RCX, 4);
+    op_rm(e, 1, 0x03, RCX, R15, (s32)offsetof(JitEnv, dtlb));
+    op_rm(e, 1, 0x39, RAX, RCX, 0);
+    u8 *m1 = jcc_fwd(e, CC_NE);
+    ld64(e, RDX, RCX, 8);
+    e8(e, 0xF6); e8(e, 0xC2); e8(e, (u8)need);
+    u8 *m2 = jcc_fwd(e, CC_E);
+    alu_ri32(e, 1, 4, RDX, 0xFFFFFFF8u);
+    mov_rr(e, 0, RAX, RSI);
+    alu_ri32(e, 0, 4, RAX, 0xfff);
+    op_rr(e, 1, 0x01, RAX, RDX);
+    fwd_here(e, m1);
+    fwd_here(e, m2);
+    fwd_here(e, skip);
+    if (be->env->probedup == 3) {                /* serialize: rsi += 0 & rdx */
+        mov_rr(e, 1, RAX, RDX);
+        alu_ri32(e, 1, 4, RAX, 0);
+        op_rr(e, 1, 0x01, RAX, RSI);
+    }
+}
+
 /* Inline memory op. Fast path = probe + access only: operands and results
  * live in allocated host registers, and no guest state is written. The slow
  * branch carries the whole cost instead: it stores every dirty mapped vreg
@@ -699,6 +741,7 @@ static void emit_mem(BE *be, const IRBlock *ir, int i) {
         slow0 = jmp_fwd(e);                      /* bisection: helper always */
         goto fast;
     }
+    probe_measure(be, (s32)(sz - 1), need);
     /* cmp-page -> rax ; ent ptr -> rcx. The tag compare uses the LAST byte's
      * page while the index (and the stored tag) come from the first byte's:
      * a page-crossing access mismatches and falls to the slow helper, so no
@@ -905,6 +948,7 @@ static void emit_mem_run(BE *be, const IRBlock *ir, int i, int k) {
         slow0 = jmp_fwd(e);
         goto fast;
     }
+    probe_measure(be, (s32)(hi - lo - 1), need);
     /* the probe compares the SPAN's last byte's page against the tag
      * stored for va0's page: any crossing of the whole run mismatches */
     lea_rbd(e, RAX, RSI, (s32)(hi - lo - 1));
@@ -3270,6 +3314,7 @@ static void emit_atomic(BE *be, const IRBlock *ir, int i) {
             e8(e, 0x40); e8(e, 0xF6); e8(e, 0xC6); e8(e, (u8)(sz - 1));
             slow1 = jcc_fwd(e, CC_NE);           /* test sil, sz-1 ; jnz */
         }
+        probe_measure(be, 0, need);
         mov_rr(e, 1, RAX, RSI);                  /* aligned: never crosses */
         shift_ri(e, 1, 5, RAX, 12);
         mov_rr(e, 0, RCX, RSI);

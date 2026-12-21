@@ -88,6 +88,7 @@ static __attribute__((noreturn)) void process_exit(CPU *c) {
     tmpfs_session_cleanup(m);   /* session root only: drop emulated tmpfs trees */
     proctab_unregister((s32)getpid());
     ptrace_wake_waiters();      /* wake a parent polling in wait4 */
+    jit_memops_flush();
     jit_stats_flush();
     sprof_report("exit");
     _exit(code);                /* terminates the whole process (all threads) */
