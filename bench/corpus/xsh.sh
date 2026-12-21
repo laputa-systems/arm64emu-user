@@ -1,9 +1,9 @@
 #!/bin/sh
 # xsh.sh native|chroot CORPUS OUT [STRIDE] [ROOTFS EMU]: run every STRIDE-th
 # XSH test of the pinned release (default 10), natively on an aarch64 host or
-# under arm64chroot -j on any other. Writes OUT/xsh.log. Not --strict: xsht
-# itself reaches openat2, so --strict would end the whole run at the first
-# test; each unsupported feature is still reported once in the log.
+# under arm64chroot -j --strict on any other. Writes OUT/xsh.log. --strict ends
+# a guest process at its first unsupported feature (exit status 70), so a test
+# that reaches one fails instead of reading an emulator ENOSYS as the kernel's.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/pins.sh"
@@ -30,7 +30,7 @@ native)
 chroot)
     rootfs=$5 emu=$6
     mkdir -p "$rootfs$C" "$rootfs$out"
-    "$emu" -j -b "$C:$C" -b "$out:$out" -w "$S" -E HOME=/home/fleet -E TMPDIR=/tmp \
+    "$emu" -j --strict -b "$C:$C" -b "$out:$out" -w "$S" -E HOME=/home/fleet -E TMPDIR=/tmp \
         -E "CARGO_BIN_EXE_xsh=$B/xsh.a64" -E "CARGO_BIN_EXE_xsht=$B/xsht.a64" \
         "$rootfs" "$B/xsht.a64" test --jobs "$jobs" --timeout 600s --exact-ids-file "$ids" \
         > "$out/xsh.log" 2>&1 ;;
