@@ -244,7 +244,9 @@ int emu_loop(CPU *c) {
                         c->pc -= 4;
                         break;
                     }
+                    sysrec_enter(c);
                     syscall_dispatch(c);
+                    sysrec_leave();
                     g_sig_in_syscall = 0;
                     break;
                 case EC_DABORT_LOWER:

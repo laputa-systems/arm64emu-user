@@ -2930,6 +2930,14 @@ check_fixture hugemap $'anon_priv ok\nanon_shared ok\nfile_priv ok\nfile_shared 
 # EINVAL/EXDEV for a splice or copy_file_range into a proc file, EACCES then
 # ENODEV/EIO for a mapping).
 check_fixture procmode $'unshare=0\nuid_ro_open=1\nuid_ro_write=EBADF\nuid_ro_pwrite=EBADF\nuid_ro_writev=EBADF\nuid_ro_pwritev=EBADF\nuid_ro_read=0\nsg_pwritev=5\nsg_readback=deny\ngid_wo_open=1\ngid_wo_read=EBADF\ngid_wo_pread=EBADF\ngid_wo_write=9\ngid_readback=         0       1000          1\nuid_rw_read=0\nuid_rw_write=9\nuid_rw_readback=         0       1000          1\nmaps_wo_open=EACCES\nmaps_write=EBADF\nmaps_pwrite=EBADF\nmaps_sendfile=EBADF\nmaps_splice=EBADF\nmaps_cfr=EBADF\nmaps_mmap=ENODEV\nmaps_unchanged=1\ngid_wo_sendfile=EINVAL\ngid_wo_cfr=EXDEV\ngid_wo_mmap=EACCES\nloadavg_mmap=EIO\nloadavg_write=EBADF\ndone'
+# /proc/<pid>/task/<tid>/syscall of this process's threads, every spelling:
+# the syscall a sibling is blocked in (read, clock_nanosleep, futex) with its
+# arguments, a stack pointer on that thread's stack and a return address in
+# the program's text; "running" for a thread executing user code; the
+# reader's own read or pread for its own file, generated when the read
+# starts; mode 0400; ENOENT once the thread is joined. It used to read
+# EACCES. The expected block is a real kernel's, taken natively.
+check_fixture tasksyscall $'read: seen=1 fields=9 fd_ok=1 buf_ok=1 count=512 sp_ok=1 pc_ok=1\nspellings_agree=1\nclock_nanosleep: seen=1 fields=9 clock=1 flags=0 req_ok=1 rem_ok=1 sp_ok=1 pc_ok=1\nfutex: seen=1 fields=9 addr_ok=1 op=128 val=7 timeout=0 sp_ok=1 pc_ok=1\nspinner: running=1\nown: nr=63 fields=9 fd_ok=1 buf_ok=1 count=255\nown pread: nr=67 fields=9 offset=0\nmode=400\njoined: open=-2\ndone'
 # The guest's own memory footprint, as its own /proc reports it -- and as
 # another guest process's /proc reports that one. Self-checking:
 # status/statm/stat are host-passthrough unless synthesized, and the host
@@ -3020,6 +3028,7 @@ check_fixture execorder $'nonelf_big=e2big\nnonelf_small=enoexec\nscript_big=e2b
 # guest's limit entirely (it answers 0/0/1/0/0 here). The bands were measured
 # against a real kernel with this same program built for the host.
 check_fixture stackrlimit $'tiny=1\nsmall=1\ndefault=1\nlarge=1\nscales=1\ndone'
+check_fixture ioprio $'set self be7: 0\nget self: 0x4007\nget self by pid: 0x4007\nset child idle: 0\nget child: 0x6000\nbad class: -22\nbad which get: -22\nbad which set: -22\nno such pid get: -3\nno such pid set: -3\nset pgrp be5: 0\nchild after pgrp set: 0x4005\nself after pgrp set: 0x4005\nget pgrp, child idle: 0x4005\nget pgrp, child be1: 0x4001\nget pgrp none: -3\nset pgrp none: -3\nget other user: -3\nset other user: -3\nreaped child get: -3\ndone'
 check_fixture procsigdisp $'forked: ign=0000000000001000 cgt=0000000000004000\ninstalled: ign=0000000000001800 cgt=0000000000000201\nafter resethand: ign=0000000000001800 cgt=0000000000000200\nafter exec: ign=0000000000001800 cgt=0000000000000000\nexit=0\ndone'
 # prlimit64 reading a live child's limits: the ones the emulator keeps for the
 # guest (NOFILE, STACK, AS) from what the child published, CORE from the

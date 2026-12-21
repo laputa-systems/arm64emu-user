@@ -34,6 +34,8 @@
 #define G_NR_inotify_add_watch 27
 #define G_NR_inotify_rm_watch  28
 #define G_NR_ioctl             29
+#define G_NR_ioprio_set        30
+#define G_NR_ioprio_get        31
 #define G_NR_flock             32
 #define G_NR_mknodat           33
 #define G_NR_mkdirat           34
