@@ -66,7 +66,7 @@ enum {
     PF_ENVIRON, PF_MOUNTSTATS, PF_AUXV,
     PF_UIDMAP, PF_GIDMAP, PF_SETGROUPS,
     PF_OVERFLOWID, PF_STATUS, PF_LIMITS, PF_STATM, PF_PIDSTAT, PF_CPUINFO,
-    PF_LOCKS, PF_PERS,
+    PF_LOCKS, PF_PERS, PF_SYSCALL,
     PF_SNAPSHOT,   /* an open-time snapshot with no refresh of its own */
 };
 
@@ -1072,7 +1072,7 @@ static int pf_refreshes(int kind) {
     switch (kind) {
     case PF_LOADAVG: case PF_UPTIME: case PF_STAT: case PF_LIMITS: case PF_LOCKS:
     case PF_UIDMAP: case PF_GIDMAP: case PF_SETGROUPS:
-    case PF_STATUS: case PF_STATM: case PF_PIDSTAT: case PF_PERS:
+    case PF_STATUS: case PF_STATM: case PF_PIDSTAT: case PF_PERS: case PF_SYSCALL:
         return 1;
     default:
         return 0;
@@ -1207,8 +1207,9 @@ static s32 pers_num(const char **pp) {
     return (s32)n;
 }
 
-/* Does canon name a personality file? Its task and that task's group. */
-static int pers_target(const char *canon, s32 *tgid, s32 *tid) {
+/* Does canon name the per-task file `leaf` (personality, syscall)? Its task
+ * and that task's group. */
+static int task_leaf_target(const char *canon, const char *leaf, s32 *tgid, s32 *tid) {
     if (strncmp(canon, "/proc/", 6)) return 0;
     const char *p = canon + 6;
     s32 t, g = 0;
@@ -1219,7 +1220,7 @@ static int pers_target(const char *canon, s32 *tgid, s32 *tid) {
         t = g_tls.tid;
         g = (s32)getpid();
         p += 12;
-        if (strcmp(p, "personality")) return 0;
+        if (strcmp(p, leaf)) return 0;
         *tgid = g; *tid = t;
         return 1;
     } else if (!(t = pers_num(&p))) {
@@ -1232,7 +1233,7 @@ static int pers_target(const char *canon, s32 *tgid, s32 *tid) {
         if (!g) g = pers_group_of(t);
         t = n;
     }
-    if (strcmp(p, "personality")) return 0;
+    if (strcmp(p, leaf)) return 0;
     if (!g) g = pers_group_of(t);
     if (g <= 0) return 0;
     *tgid = g; *tid = t;
@@ -1255,6 +1256,30 @@ static int put_pers(int fd, struct Machine *m, s32 tid, int self) {
             return -ESRCH;
     }
     dprintf(fd, "%08x\n", v);
+    return 0;
+}
+
+/* ---- /proc/<pid>/task/<tid>/syscall -----------------------------------------
+ *
+ * proc_pid_syscall's text for a thread of this process: the guest syscall it
+ * is blocked in -- number, six arguments, stack pointer and return address,
+ * from the record the run loop keeps (sysrec_enter) -- or "running" for one
+ * executing guest code. The host's file describes the emulator's own host
+ * syscall. A main thread parked after its own exit(2) is the kernel's zombie
+ * leader, which has no stack to report. -ESRCH once the thread is gone. */
+static int put_syscall(int fd, struct Machine *m, s32 tid) {
+    SysRec r;
+    if (!thr_reg_syscall(tid, &r)) return -ESRCH;
+    if (!r.in || (tid == (s32)getpid() &&
+                  __atomic_load_n(&m->leader_parked, __ATOMIC_ACQUIRE))) {
+        dprintf(fd, "running\n");
+        return 0;
+    }
+    dprintf(fd, "%d 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx 0x%llx\n", (int)r.nr,
+            (unsigned long long)r.args[0], (unsigned long long)r.args[1],
+            (unsigned long long)r.args[2], (unsigned long long)r.args[3],
+            (unsigned long long)r.args[4], (unsigned long long)r.args[5],
+            (unsigned long long)r.sp, (unsigned long long)r.pc);
     return 0;
 }
 
@@ -1345,6 +1370,11 @@ int procfs_pre_read(CPU *c, int fd, s64 off, s64 *ret) {
     /* The task's personality now: a personality() since the open shows. */
     case PF_PERS:
         gone = put_pers(fd, m, m->pf_fds[i].pid, m->pf_fds[i].self);
+        break;
+    /* Generated when the read starts, as the kernel's is: a sibling's
+     * current syscall, and for the reader's own file the read itself. */
+    case PF_SYSCALL:
+        gone = put_syscall(fd, m, m->pf_fds[i].pid);
         break;
     }
     lseek(fd, 0, SEEK_SET);
@@ -2224,7 +2254,7 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret) {
      * the file is 0400 and has no write method, and the host's answer to a
      * write open is the one to give. */
     s32 ptgid, ptid;
-    if (pers_target(canon, &ptgid, &ptid)) {
+    if (task_leaf_target(canon, "personality", &ptgid, &ptid)) {
         if ((gflags & O_ACCMODE) != O_RDONLY) return 0;
         if (gflags & G_O_DIRECTORY) { *ret = -ENOTDIR; return 1; }
         if (!pers_host_readable(canon)) return 0;   /* the host's refusal stands */
@@ -2236,6 +2266,22 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret) {
             return 0;   /* gone in between: the host file says so exactly */
         }
         return pf_hand(m, fd, PF_PERS, ptid, self, gflags, ret);
+    }
+
+    /* /proc/<pid>/task/<tid>/syscall of one of this process's threads, every
+     * spelling (see put_syscall). Another process's stays refused above. */
+    s32 stgid, stid;
+    if (task_leaf_target(canon, "syscall", &stgid, &stid) && stgid == (s32)getpid()) {
+        if ((gflags & O_ACCMODE) != O_RDONLY) { *ret = -EACCES; return 1; }
+        if (gflags & G_O_DIRECTORY) { *ret = -ENOTDIR; return 1; }
+        int fd = synth_memfd();
+        if (fd < 0) { *ret = synth_denied(); return 1; }
+        if (put_syscall(fd, m, stid) < 0) {
+            fdheld_close(fd);
+            *ret = -ENOENT;   /* not a thread of this process */
+            return 1;
+        }
+        return pf_hand(m, fd, PF_SYSCALL, stid, 1, gflags, ret);
     }
 
     /* /proc/<pid>/status: several of its lines describe the emulator and not
@@ -2453,7 +2499,7 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret) {
 /* What a kernel's procfs reports as the mode of each kind of file. */
 static mode_t synth_mode(int kind) {
     switch (kind) {
-    case PF_ENVIRON: case PF_AUXV: case PF_PERS: case PF_MOUNTSTATS:
+    case PF_ENVIRON: case PF_AUXV: case PF_PERS: case PF_MOUNTSTATS: case PF_SYSCALL:
         return 0400;
     case PF_UIDMAP: case PF_GIDMAP: case PF_SETGROUPS: case PF_OVERFLOWID:
         return 0644;
