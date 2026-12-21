@@ -2,7 +2,11 @@
  * and glibc issue it for fchmodat(..., AT_SYMLINK_NOFOLLOW) before falling
  * back, so a designed ENOSYS here sent every such call down the fallback,
  * and under --strict stopped it. Since Linux 6.6 a symlink inode refuses
- * any mode change with EOPNOTSUPP. */
+ * any mode change with EOPNOTSUPP.
+ * Self-checking rather than differential: qemu-user 8.2, Ubuntu 24.04's,
+ * answers ENOSYS for fchmodat2. Errors print as numbers because the libc
+ * that builds the fixture chooses the strerror text.
+ * WANTS-SCRATCH */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -23,7 +27,7 @@ static long fchmodat2(int dirfd, const char *path, mode_t mode, int flags) {
 
 static void show(const char *what, long r, const char *path) {
     struct stat st;
-    if (r < 0) { printf("%s: %s\n", what, strerror(errno)); return; }
+    if (r < 0) { printf("%s: errno=%d\n", what, errno); return; }
     if (path && lstat(path, &st) == 0 && !S_ISLNK(st.st_mode))
         printf("%s: 0 mode=%o\n", what, (unsigned)(st.st_mode & 07777));
     else
@@ -69,5 +73,6 @@ int main(void) {
     unlink(file); unlink(link); unlink(dangling);
     close(dfd);
     rmdir(dir);
+    printf("done\n");
     return 0;
 }
