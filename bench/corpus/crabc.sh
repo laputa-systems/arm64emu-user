@@ -15,7 +15,7 @@ for b in "$C"/crabc-bin/tests_*.rs; do
     set +e
     case $mode in
     native) (cd "$cwd" && timeout -k 10 300 "$b" --test-threads=1) > "$o/$n.txt" 2>&1 < /dev/null ;;
-    chroot) timeout -k 10 300 "$5" --strict -b "$C:$C" -w "$cwd" "$4" "$b" --test-threads=1 \
+    chroot) timeout -k 10 300 "$5" -j --strict -b "$C:$C" -w "$cwd" "$4" "$b" --test-threads=1 \
                 > "$o/$n.txt" 2>&1 < /dev/null ;;
     esac
     printf '%s\t%s\n' "$n" "$?" >> "$o/exits.tsv"

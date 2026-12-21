@@ -62,9 +62,9 @@ jobs:
         with:
           name: crabc-bin
           path: /home/runner/work/_temp/corpus/crabc-bin
-      - name: XSH (arm64chroot --strict)
+      - name: XSH (arm64chroot -j)
         run: sh bench/corpus/xsh.sh chroot "$CORPUS" out/chroot "$XSH_STRIDE" "$RUNNER_TEMP/rootfs" "$PWD/arm64chroot"
-      - name: crabc-rs (arm64chroot --strict)
+      - name: crabc-rs (arm64chroot -j --strict)
         if: always()
         run: sh bench/corpus/crabc.sh chroot "$CORPUS" out/chroot "$RUNNER_TEMP/rootfs" "$PWD/arm64chroot"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
