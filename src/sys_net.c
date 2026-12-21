@@ -491,15 +491,15 @@ SYSDEF(recvfrom) {
     int tcp_trunc = n > 0 && ((int)a3 & MSG_TRUNC) && sock_is_tcp((int)a0);
     u64 e = xfer_finish(c, &x, tcp_trunc ? 0 : n);
     if ((s64)e < 0) return e;
-    if (tcp_trunc) return (u64)n;
     /* Turn the refusal of a request against a faked network namespace into the
      * kernel's own ack, before the guest sees the reply. MSG_TRUNC reports the
      * untruncated length, so clamp to what the buffer actually holds. */
-    if (n > 0) nlr_fix_gvec(c, (int)a0, &g, 1, (size_t)n < room ? (size_t)n : room,
-                            (int)a3 & MSG_PEEK);
+    if (n > 0 && !tcp_trunc)
+        nlr_fix_gvec(c, (int)a0, &g, 1, (size_t)n < room ? (size_t)n : room,
+                     (int)a3 & MSG_PEEK);
     u64 ae = addr_out(c, a4, a5, &ss, sl, 1);
     if ((s64)ae < 0) return ae;
-    return e;
+    return tcp_trunc ? (u64)n : e;
 }
 
 SYSDEF(shutdown) {

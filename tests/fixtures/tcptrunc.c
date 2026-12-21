@@ -31,6 +31,10 @@ int main(void) {
     unsigned char b[4];
     memset(b, 0xa5, 4);
     dump("tcp_peek_trunc", recv(r, b, 4, MSG_TRUNC | MSG_PEEK), b);
+    struct sockaddr_storage from;
+    socklen_t fl = sizeof from;
+    long fn = recvfrom(r, b, 4, MSG_TRUNC | MSG_PEEK, (struct sockaddr *)&from, &fl);
+    printf("tcp_trunc_from=%ld addrlen=%u\n", fn, (unsigned)fl);
     memset(b, 0xa5, 4);
     dump("tcp_trunc", recv(r, b, 4, MSG_TRUNC), b);
     memset(b, 0xa5, 4);
