@@ -19,6 +19,14 @@ These rules take precedence over the upstream guidance below where they differ.
   `docs/upstream-drafts/`; posting one needs the owner's consent for that post.
 - Keep the upstream `LICENSE` and `NOTICE`. The fork's files are Apache-2.0.
 - Never register the emulator with binfmt_misc. Invoke it by name.
+- Production scope is modern AMD64 Linux/musl hosting little-endian AArch64
+  Linux/musl guests. Specialize before porting; Android/Termux, proot and
+  non-AMD64 host compatibility instructions below describe the pinned donor,
+  not ongoing fleet obligations. Retain its regression evidence. Do not
+  expand the legacy Linux personality to satisfy out-of-scope fixtures.
+- Kernel-backed delegation and direct-mapping experiments are gated on
+  native differential correctness, isolation and measured simplification.
+  Keep the existing reference until those gates pass.
 - Unsupported syscalls, sub-operations and ioctls must be visible. Never
   answer one with a plausible errno and no report.
 - A regression test that fails on the base comes before each fix.
