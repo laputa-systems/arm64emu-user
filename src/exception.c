@@ -11,6 +11,7 @@ u32 cpu_pack_spsr(CPU *c) {
     u32 s = c->nzcv & (PS_N | PS_Z | PS_C | PS_V);
     s |= c->daif & (PS_D | PS_A | PS_I | PS_F);
     s |= ((u32)c->el << 2) | (c->sp_sel ? 1u : 0u);
+    if (c->dit) s |= PS_DIT;
     return s;
 }
 
@@ -20,6 +21,7 @@ void cpu_unpack_spsr(CPU *c, u32 spsr) {
     unsigned m = spsr & 0xf;
     c->el = (m >> 2) & 3;
     c->sp_sel = m & 1u;
+    c->dit = (spsr & PS_DIT) != 0;
 }
 
 __thread ThreadState g_tls;

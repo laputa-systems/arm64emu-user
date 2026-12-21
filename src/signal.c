@@ -4188,6 +4188,7 @@ void sig_return(CPU *c) {
     c->pc = v;
     if (copy_from_guest(c, &v, frame + MC_PSTATE, 8) < 0) goto bad;
     c->nzcv = (u32)v & (PS_N | PS_Z | PS_C | PS_V);
+    c->dit = (v & PS_DIT) != 0;
     if (copy_from_guest(c, &v, frame + UC_SIGMASK, 8) < 0) goto bad;
     g_tls.sigmask = v & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
     sig_sync_host_mask(c->m);
