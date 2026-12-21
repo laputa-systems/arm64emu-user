@@ -13,6 +13,12 @@ A test counts only when its result matches native arm64.
 
 Phase 1 is in progress.
 
+- CI no longer runs `make test32-jit`. At the fork point the `sigtramp`
+  fixture hangs under the i686 JIT backend until the job's 180-minute limit;
+  upstream's own run on 90fe88c was cancelled the same way. Next step:
+  reproduce it in an i386 container, then fix the backend or delete it with
+  the other 32-bit host support in phase 4.
+
 ## Sequence
 
 1. **Repair the C reference; establish correctness and reproducible benchmarks.**
