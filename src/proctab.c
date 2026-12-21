@@ -155,6 +155,15 @@ struct ProcEnt {
      * rewritten by the owner's own registration at every execve. */
     u32 pers_main, pers_base, pers_npub;
 
+    /* The owner's resource limits as the guest has them (sys_misc.c's table),
+     * for another process's prlimit64 and /proc/<pid>/limits: the host's
+     * describe the emulator, whose NOFILE runs at its hard limit and whose
+     * AS, DATA and STACK are never the guest's. A block read as one, under
+     * its own seqlock (rl_seq, 0 = never published); owner-written on every
+     * change, and seeded into a fork child's reservation by its parent. */
+    u32 rl_seq;
+    GRlimit rlim[G_RLIM_NLIMITS];
+
     /* Whose signals the owner sends (proctab_ident): its real uid as the
      * guest knows it -- the fake one under --fake-id, which a setuid moves --
      * since the siginfo of a signal it sends, and the notice of its death,
@@ -3730,6 +3739,43 @@ int proctab_mem_get(s32 pid, ProcMem *out) {
         if (__atomic_load_n(&e->seq, __ATOMIC_RELAXED) != s0) continue;
         if (!tmp.size) return 0;
         *out = tmp;
+        return 1;
+    }
+    return 0;
+}
+
+static void rlim_store(struct ProcEnt *e, const GRlimit *tab) {
+    u32 s = __atomic_load_n(&e->rl_seq, __ATOMIC_RELAXED);
+    if (!s) s = 2;   /* 0 means never published */
+    __atomic_store_n(&e->rl_seq, s + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    memcpy(e->rlim, tab, sizeof e->rlim);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&e->rl_seq, s + 2, __ATOMIC_RELEASE);
+}
+
+void proctab_rlim_publish(const GRlimit *tab) {
+    struct ProcEnt *e = own_entry();
+    if (e) rlim_store(e, tab);
+}
+
+void proctab_rlim_seed(int slot, const GRlimit *tab) {
+    if (!g_tab || slot < 0 || slot >= g_tab_n) return;
+    rlim_store(&g_tab[slot], tab);
+}
+
+int proctab_rlim_get(s32 pid, GRlimit *tab) {
+    struct ProcEnt *e = resolve_entry(pid);
+    if (!e) return 0;
+    for (int try = 0; try < 8; try++) {
+        u32 s0 = __atomic_load_n(&e->rl_seq, __ATOMIC_ACQUIRE);
+        if (!s0) return 0;
+        if (s0 & 1) continue;
+        GRlimit tmp[G_RLIM_NLIMITS];
+        memcpy(tmp, e->rlim, sizeof tmp);
+        __atomic_thread_fence(__ATOMIC_ACQUIRE);
+        if (__atomic_load_n(&e->rl_seq, __ATOMIC_RELAXED) != s0) continue;
+        memcpy(tab, tmp, sizeof tmp);
         return 1;
     }
     return 0;

@@ -24,7 +24,7 @@ option (`-EINVAL`) and an ioctl command with no table entry (`-ENOTTY`). Under
 with exit status 70, so a qualification run cannot read an emulator gap as the
 guest's own behavior.
 
-**Designed-ENOSYS set.** Some numbers (`rseq`, `clone3`, `openat2`,
+**Designed-ENOSYS set.** Some numbers (`rseq`, `clone3`,
 `io_uring_*`, `statmount`, `close_range`, …) return `-ENOSYS` *silently*: libc
 probes them and falls back, so ENOSYS is the correct emulated answer, not a stub.
 `--strict` reports and stops on these too: a guest that probes and falls back
@@ -42,7 +42,7 @@ common structs (`stat`, `timespec`, `timeval`, `rlimit`, `utsname`, `sockaddr`).
 Plain `--strace` keeps its compact, qemu-diffable column layout.
 
 Both modes label every *known* syscall by name — including the unimplemented ones
-that resolve to `-ENOSYS` (`rseq`, `clone3`, `openat2`, …), which have no handler in
+that resolve to `-ENOSYS` (`rseq`, `clone3`, …), which have no handler in
 `defs[]` but are named via the `sysname_extra[]` table beside it. A number with no
 name at all (a gap in the defines, or `>= G_NR_MAX`) prints `syscall_<nr>` rather
 than a bare `?`.
@@ -630,6 +630,26 @@ tree, since the two walks run at different instants and a guest racing its own
 mounts (`tests/fixtures/bindrace.c`) makes them differ for a reason that is not
 a bug; the suite runs one such check over a deliberately quiescent workload.
 
+### The guest's `openat2`
+
+A guest `openat2` is the same walk with its `RESOLVE_*` rules applied while
+it runs, never handed to the host's `openat2`, whose answers would be about
+host paths. `RESOLVE_BENEATH` and `RESOLVE_IN_ROOT` make the starting
+directory the walk's root: the first answers `EXDEV` to an absolute path or
+symlink, a `..` at that root and a magic link, the second re-roots and clamps
+there. `RESOLVE_NO_SYMLINKS` answers `ELOOP` to every symlink the walk would
+follow, `RESOLVE_NO_MAGICLINKS` to the `/proc` magic links (synthesized or
+passed through), and an emulated hardlink is neither. `RESOLVE_NO_XDEV`
+compares each step's mount: the host mount ID under its host path, with the
+`--bind` covering it, because a bind whose source shares the rootfs's host mount
+is still a mount to the guest. Only `RESOLVE_NO_XDEV` leaves the optimistic
+route, which cannot see mounts; the other rules hold trivially for a path the
+pin certified symlink-free. `RESOLVE_CACHED` refuses what Linux refuses
+(`O_CREAT`, `O_TRUNC`, `O_TMPFILE`) and otherwise answers as a lookup that
+was cached. The `open_how` checks follow `build_open_flags`, including that the
+flags are read as an `int`; `tests/fixtures/openat2.c` holds the answers
+recorded on a native arm64 Linux 7.3 kernel.
+
 ### What the pin costs the guest: `RLIMIT_NOFILE`
 
 Naming the target by a descriptor means a path syscall *holds* one while it
@@ -658,6 +678,22 @@ descriptors a `recvmsg` installs — which are trimmed the way `scm_detach_fds`
 trims them, keeping the ones that fit and raising `MSG_CTRUNC`. Two calls let
 the guest *name* the number, and there the limit is a plain argument check with
 its own errno: `dup3` above the limit is `EBADF`, `fcntl(F_DUPFD)` is `EINVAL`.
+
+### Another process's limits
+
+`prlimit64` on another guest process reads the four limits the guest keeps
+(`NOFILE`, `AS`, `DATA`, `STACK`) from the registry, where each process
+publishes its table at every exec and every change (`proctab_rlim_publish`,
+seeded into a fork child's reservation by its parent). The rest are the host's
+in every process, read from it and applied to it. Another process's are its
+host process's, which the host reads, changes and refuses by the kernel's own
+rule (`check_prlimit_permission`). Every read of one of the four first asks
+the host for the same limit, so the host's refusal applies to them too.
+Changing one of the four in another process is refused with `EPERM`: it lives
+in that process's own table, which is not shared. `/proc/<pid>/limits` of
+another guest process is served the same way, where the host file showed that
+process's emulator, whose open-file limit runs at its hard limit
+(`tests/fixtures/prlimitchild.c`).
 
 What the pin must *not* cost is a descriptor in a fork child: the parent's
 whole table is duplicated, and a pin a sibling thread held at that instant
@@ -1075,8 +1111,7 @@ topmost mount: the wrong one for a descriptor opened through `/oldroot`, and
 for a zone node none that names the mount at all. bubblewrap 0.10+ cannot live
 with that. It opens every source and destination through an `O_PATH` fd, reads
 `/proc/self/fd/N` back and dies (`Can't open source /dev/null: Not a
-directory`) unless the answer starts with `/oldroot/` or `/newroot/` — its
-fallback for a kernel without `openat2`, which is what a guest is told — and
+directory`) unless the answer starts with `/oldroot/` or `/newroot/`, and
 then resolves further names against those fds.
 
 A kernel's descriptor carries its mount; ours cannot, so `openat` remembers the

@@ -1694,7 +1694,14 @@ void sig_jc_untraced(struct Machine *m) {
      * stop is over. */
     int model = (proctab_jc_word((s32)getpid()) & JCW_MODEL) != 0;
     if (model) proctab_jc_art_set(JCA_STOP_CHLD | JCA_STOP_WAIT);
-    kill(getpid(), SIGSTOP);
+    /* Directed at this thread, so that it dequeues the stop itself on the way
+     * out of the call and is stopped before tgkill returns. kill(2) would hand
+     * the signal to the main thread (complete_signal prefers the target task),
+     * and this thread -- the one whose detach ended the traced stop, perhaps
+     * not the main one -- would return to guest code until the main thread's
+     * do_signal_stop reached it. A stop signal stops the whole group however
+     * it is directed. */
+    syscall(SYS_tgkill, (pid_t)getpid(), (pid_t)g_tls.tid, SIGSTOP);
     if (model) {
         proctab_jc_art_set(0);
         proctab_jc_set(0, (s32)getppid());   /* continued: the host told it so */

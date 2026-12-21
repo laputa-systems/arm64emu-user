@@ -702,6 +702,7 @@ int load_elf(struct Machine *m, int fd, int interp_fd, const char *canon,
     /* ...and the dispositions it starts with: execve's reset, or those the
      * emulator was launched with. */
     sig_disp_publish(m);
+    rlim_publish(m);   /* the limits, which execve keeps, into the new slot */
     /* Present the guest program's name as this process's comm, so
      * /proc/<pid>/comm, status Name: and stat field 2 — which pass through to
      * the host — are right for every guest process, and host-side ps shows

@@ -71,7 +71,7 @@ unfiltered:
   (`--host-keyring` opts a glibc host back into the passthrough; on Bionic the
   option cannot be honoured, since the Oreo filter kills a forwarded call);
   `set_robust_list`/`get_robust_list` are answered from per-thread emulator
-  state; guest probes of post-Oreo syscalls (`rseq`, `clone3`, `openat2`, …)
+  state; guest probes of post-Oreo syscalls (`rseq`, `clone3`, …)
   are quiet `-ENOSYS` dispatcher entries and never reach the host.
 * **Netlink emulation**: where the host denies `AF_NETLINK` sockets (common
   under SELinux app policy), `NETLINK_ROUTE` is emulated in-process, so guest
