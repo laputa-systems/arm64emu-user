@@ -1,7 +1,9 @@
 #!/bin/sh
 # xsh.sh native|chroot CORPUS OUT [STRIDE] [ROOTFS EMU]: run every STRIDE-th
 # XSH test of the pinned release (default 10), natively on an aarch64 host or
-# under arm64chroot --strict on any other. Writes OUT/xsh.log.
+# under arm64chroot on any other. Writes OUT/xsh.log. Not --strict: xsht
+# itself reaches openat2, so --strict would end the whole run at the first
+# test; each unsupported feature is still reported once in the log.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/pins.sh"
@@ -27,7 +29,8 @@ native)
         "$B/xsht.a64" test --jobs "$jobs" --timeout 600s --exact-ids-file "$ids") > "$out/xsh.log" 2>&1 ;;
 chroot)
     rootfs=$5 emu=$6
-    "$emu" --strict -b "$C:$C" -b "$out:$out" -w "$S" -E HOME=/home/fleet -E TMPDIR=/tmp \
+    mkdir -p "$rootfs$C" "$rootfs$out"
+    "$emu" -b "$C:$C" -b "$out:$out" -w "$S" -E HOME=/home/fleet -E TMPDIR=/tmp \
         -E "CARGO_BIN_EXE_xsh=$B/xsh.a64" -E "CARGO_BIN_EXE_xsht=$B/xsht.a64" \
         "$rootfs" "$B/xsht.a64" test --jobs "$jobs" --timeout 600s --exact-ids-file "$ids" \
         > "$out/xsh.log" 2>&1 ;;

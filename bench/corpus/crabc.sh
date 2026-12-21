@@ -9,6 +9,7 @@ mkdir -p "$o"
 : > "$o/exits.tsv"
 cwd=$C/crabc-src/crabc-rs
 chmod +x "$C"/crabc-bin/*
+[ "$mode" = chroot ] && mkdir -p "$4$C"
 for b in "$C"/crabc-bin/tests_*.rs; do
     n=$(basename "$b")
     set +e

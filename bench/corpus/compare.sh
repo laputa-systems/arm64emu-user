@@ -1,6 +1,7 @@
 #!/bin/sh
 # compare.sh NATIVE CHROOT: a Markdown summary of both runs and of the tests
-# that pass natively and fail (or never report) under arm64chroot.
+# that pass natively and fail (or never report) under arm64chroot, and the
+# unsupported features arm64chroot reported.
 set -eu
 nat=$1 emu=$2
 crabc() { # dir -> "binary::test result" lines
@@ -30,4 +31,10 @@ for s in crabc xsh; do
     echo '```'
     echo
 done
+echo "### unsupported features reported by arm64chroot"
+echo
+echo '```'
+cat "$emu/xsh.log" "$emu"/crabc/*.txt 2>/dev/null |
+    sed -n 's/^arm64chroot: \(unsupported .*\) at pc=.*/\1/p' | sort | uniq -c | sort -rn
+echo '```'
 rm -rf "$tmp"
