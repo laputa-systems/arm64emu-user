@@ -1841,6 +1841,31 @@ void thr_reg_del(s32 tid);
 void thr_reg_set_pers(s32 tid, u32 pers);
 int  thr_reg_pers(s32 tid, u32 *pers);
 void thr_fork_child(void);
+/* The syscall a guest thread is in, for this process's
+ * /proc/<pid>/task/<tid>/syscall (sys_procfs.c): the run loop records the
+ * number, arguments, stack and return address at the SVC (sysrec_enter) and
+ * clears `in` when the dispatcher returns. `seq` is odd while the record is
+ * being written. Each thread's lives in its TLS and is registered with it in
+ * the thread registry. thr_reg_syscall copies a thread's record (in = 0: not
+ * in a syscall) and answers 0 for a tid the registry does not hold. */
+typedef struct { u32 seq, in; s32 nr; u64 args[6], sp, pc; } SysRec;
+extern __thread SysRec g_sysrec;
+int thr_reg_syscall(s32 tid, SysRec *out);
+static inline void sysrec_enter(CPU *c) {
+    SysRec *r = &g_sysrec;
+    u32 s = r->seq;
+    __atomic_store_n(&r->seq, s + 1, __ATOMIC_RELAXED);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __atomic_store_n(&r->nr, (s32)c->x[8], __ATOMIC_RELAXED);
+    for (int i = 0; i < 6; i++) __atomic_store_n(&r->args[i], c->x[i], __ATOMIC_RELAXED);
+    __atomic_store_n(&r->sp, *cpu_cur_sp(c), __ATOMIC_RELAXED);
+    __atomic_store_n(&r->pc, c->pc, __ATOMIC_RELAXED);
+    __atomic_store_n(&r->in, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&r->seq, s + 2, __ATOMIC_RELEASE);
+}
+static inline void sysrec_leave(void) {
+    __atomic_store_n(&g_sysrec.in, 0, __ATOMIC_RELEASE);
+}
 /* personality(2) (sys_proc.c): the value a process started from the host
  * begins with; the calling thread taking a new one (registry, host, and
  * other processes' /proc all told); and a thread taking back what it

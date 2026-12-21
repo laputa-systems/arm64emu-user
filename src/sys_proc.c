@@ -386,13 +386,18 @@ SYSDEF(set_tid_address) {
  * Every live guest thread of this process, by tid, with what other threads
  * have to be able to read of it: its robust-list head (walked for it when the
  * whole group dies, below) and its personality (another thread's
- * /proc/<pid>/task/<tid>/personality, sys_procfs.c). It is also the list of
+ * /proc/<pid>/task/<tid>/personality, sys_procfs.c) and where its syscall
+ * record lives (its /proc/<pid>/task/<tid>/syscall). It is also the list of
  * threads execve's de_thread calls out. A thread enters at its start
  * (thread_entry; main() for the first) and leaves at its exit -- a main
  * thread parked after its own exit(2) stays, as the kernel's zombie leader
  * stays a task -- and a fork child keeps only itself. */
 static pthread_mutex_t thr_lock = PTHREAD_MUTEX_INITIALIZER;
-static struct ThrEnt { s32 tid; u32 pers; u64 head; u8 parked; u32 jcpart; } *thr_tab;
+static struct ThrEnt {
+    s32 tid; u32 pers; u64 head; u8 parked; u32 jcpart;
+    SysRec *sys;   /* the thread's own g_sysrec, valid while it is registered */
+} *thr_tab;
+__thread SysRec g_sysrec;
 static int thr_n, thr_cap;
 
 void thr_locks_take(void)   { pthread_mutex_lock(&thr_lock); }
@@ -410,15 +415,17 @@ static struct ThrEnt *thr_ent(s32 tid) {
         thr_cap = nc;
     }
     struct ThrEnt *e = &thr_tab[thr_n++];
-    e->tid = tid; e->pers = 0; e->head = 0; e->parked = 0; e->jcpart = 0;
+    e->tid = tid; e->pers = 0; e->head = 0; e->parked = 0; e->jcpart = 0; e->sys = NULL;
     return e;
 }
 
+/* Called by the thread itself, whose syscall record is registered with it. */
 void thr_reg_add(s32 tid, u32 pers) {
     EMU_LOCK(&thr_lock, EMU_LK_THR);
     struct ThrEnt *e = thr_ent(tid);
     e->pers = pers;
     e->head = 0;
+    e->sys = &g_sysrec;
     EMU_UNLOCK(&thr_lock, EMU_LK_THR);
 }
 
@@ -440,6 +447,35 @@ int thr_reg_pers(s32 tid, u32 *pers) {
     EMU_LOCK(&thr_lock, EMU_LK_THR);
     for (int i = 0; i < thr_n; i++)
         if (thr_tab[i].tid == tid) { *pers = thr_tab[i].pers; found = 1; break; }
+    EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+    return found;
+}
+
+int thr_reg_syscall(s32 tid, SysRec *out) {
+    int found = 0;
+    memset(out, 0, sizeof *out);
+    EMU_LOCK(&thr_lock, EMU_LK_THR);
+    for (int i = 0; i < thr_n; i++) {
+        if (thr_tab[i].tid != tid) continue;
+        found = 1;
+        const SysRec *r = thr_tab[i].sys;
+        for (int tries = 0; r && tries < 64; tries++) {
+            u32 s = __atomic_load_n(&r->seq, __ATOMIC_ACQUIRE);
+            if (s & 1) continue;
+            SysRec v;
+            v.in = __atomic_load_n(&r->in, __ATOMIC_RELAXED);
+            v.nr = __atomic_load_n(&r->nr, __ATOMIC_RELAXED);
+            for (int k = 0; k < 6; k++) v.args[k] = __atomic_load_n(&r->args[k], __ATOMIC_RELAXED);
+            v.sp = __atomic_load_n(&r->sp, __ATOMIC_RELAXED);
+            v.pc = __atomic_load_n(&r->pc, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            if (__atomic_load_n(&r->seq, __ATOMIC_RELAXED) != s) continue;
+            v.seq = s;
+            *out = v;
+            break;
+        }
+        break;
+    }
     EMU_UNLOCK(&thr_lock, EMU_LK_THR);
     return found;
 }

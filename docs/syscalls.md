@@ -2038,8 +2038,12 @@ then make the consequences the caller depends on true:
   `maps`/`smaps`/`numa_maps`, zero sizes, `smaps_rollup` `ESRCH`), `environ`
   and `auxv` root's alone, `mounts` `EINVAL`, its `exe`/`cwd`/`root` `ENOENT`
   (`proctab_zombie`). **This process's own are
-  refused the same way**, `maps` excepted: that one is synthesized from the
-  guest address space, and the rest have no guest answer either, so passing them
+  refused the same way**, `maps` and `syscall` excepted: `maps` is
+  synthesized from the guest address space, and each thread's `syscall` from
+  the record the run loop keeps of the guest syscall that thread is in (the
+  number, six arguments, stack pointer and return address, or `running`;
+  generated when a read starts, so the reader's own file shows its own read;
+  `tests/fixtures/tasksyscall.c`). The rest have no guest answer either, so passing them
   through handed the guest `/proc/self/mem` — not a description of the
   emulator's address space but that address space itself, opened read-write by
   name — and `/proc/self/map_files/`, whose symlinks reopen whatever the
