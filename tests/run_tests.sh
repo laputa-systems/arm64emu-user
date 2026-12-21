@@ -3524,6 +3524,13 @@ if [ -d "$ALPINE/tmp" ] && [ -n "$AGCC" ] &&
     rm -f "$ALPINE/tmp/ci_proctid"
     fx_rm tests/fixtures/proctid.bin
 fi
+# capset for a guest holding no capabilities: the version is judged first
+# (the preferred one written back), then the pid, then the data; the empty
+# sets are accepted, any held bit is EPERM, and bits past CAP_LAST_CAP are
+# dropped rather than judged. It used to refuse every call, so setpriv could
+# not even empty the inheritable set. The expected block is a real kernel's,
+# taken natively as uid 1000 with no capabilities.
+check_fixture capset $'badver=-22 version_is_v3=1\nnull_data=-14\nother_pid_null_data=-1\nnegative_pid=-1\nempty=0\nempty_own_pid=0\nempty_v1=0\nv1_ignores_second_word=0\nraise_inh=-1\nraise_perm=-1\nraise_eff=-1\nraise_cap40=-1\nraise_cap41=0\nraise_cap63=0\nafter rc=0 eff=0,0 perm=0,0 inh=0,0\ndone'
 # The prctl operations a guest process owns because it is a host process
 # (subreaper, timer slack, THP, MCE, timing, speculation, securebits), the
 # parent-death signal translated both ways (32/33 ride a carrier), the tid

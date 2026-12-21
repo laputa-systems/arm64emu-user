@@ -894,12 +894,31 @@ SYSDEF(personality) {
 #define G_CAP_VER_1 0x19980330u
 #define G_CAP_VER_2 0x20071026u
 #define G_CAP_VER_3 0x20080522u   /* what the kernel prefers, and reports */
+#define G_CAP_LAST_CAP 40         /* CAP_CHECKPOINT_RESTORE; capset drops higher bits */
+
+typedef struct { u32 version; s32 pid; } GCapHeader;
+typedef struct { u32 eff, perm, inh; } GCapData;
+
+/* cap_validate_magic: the number of data words the header's version takes,
+ * or 0 for a version the kernel does not know, whose header then gets the
+ * preferred version written back. */
+static long cap_header(CPU *c, u64 ghdr, GCapHeader *hdr) {
+    if (copy_from_guest(c, hdr, ghdr, sizeof *hdr) < 0) return -EFAULT;
+    switch (hdr->version) {
+        case G_CAP_VER_1: return 1;
+        case G_CAP_VER_2:
+        case G_CAP_VER_3: return 2;
+    }
+    u32 pref = G_CAP_VER_3;
+    return copy_to_guest(c, ghdr, &pref, 4) < 0 ? -EFAULT : 0;
+}
 
 SYSDEF(capget) {
     /* header {version, pid}. Report the full capability set for fake-root,
      * otherwise none. */
-    struct { u32 version; s32 pid; } hdr;
-    if (copy_from_guest(c, &hdr, a0, sizeof hdr) < 0) return (u64)(s64)-EFAULT;
+    GCapHeader hdr;
+    long nsets = cap_header(c, a0, &hdr);
+    if (nsets < 0) return (u64)(s64)nsets;
 
     /* Version negotiation, as cap_validate_magic does. A version the kernel
      * does not know is answered by writing the preferred one *back into the
@@ -909,17 +928,7 @@ SYSDEF(capget) {
      * its own zero, so libcap could not tell which layout to use. The kernel
      * reports success for the NULL-data probe and EINVAL when data was really
      * wanted. */
-    unsigned nsets;
-    switch (hdr.version) {
-        case G_CAP_VER_1: nsets = 1; break;
-        case G_CAP_VER_2:
-        case G_CAP_VER_3: nsets = 2; break;
-        default: {
-            u32 pref = G_CAP_VER_3;
-            if (copy_to_guest(c, a0, &pref, 4) < 0) return (u64)(s64)-EFAULT;
-            return a1 ? (u64)(s64)-EINVAL : 0;
-        }
-    }
+    if (nsets == 0) return a1 ? (u64)(s64)-EINVAL : 0;
 
     /* The header's pid was ignored outright, so asking about a process that
      * does not exist reported a capability set for it. Asking the HOST whether
@@ -933,7 +942,7 @@ SYSDEF(capget) {
         return (u64)(s64)-ESRCH;
 
     if (a1) {
-        struct { u32 eff, perm, inh; } d[2];
+        GCapData d[2];
         u32 all = fake_root(c->m) ? 0xffffffffu : 0;
         for (int i = 0; i < 2; i++) { d[i].eff = all; d[i].perm = all; d[i].inh = 0; }
         if (copy_to_guest(c, a1, d, sizeof(d[0]) * (size_t)nsets) < 0)
@@ -943,10 +952,24 @@ SYSDEF(capget) {
 }
 
 SYSDEF(capset) {
-    /* Accept capability changes under fake-root; otherwise deny like the host. */
-    (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
+    /* The kernel's order: the version, then the pid (only the calling thread
+     * may be changed), then the data. Under fake-root every change is
+     * accepted; otherwise the guest holds no capabilities, as capget reports,
+     * so cap_capset allows exactly the empty sets. */
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    GCapHeader hdr;
+    long nsets = cap_header(c, a0, &hdr);
+    if (nsets < 0) return (u64)(s64)nsets;
+    if (nsets == 0) return (u64)(s64)-EINVAL;
+    if (hdr.pid && hdr.pid != (s32)g_tls.tid) return (u64)(s64)-EPERM;
+    GCapData d[2] = { { 0, 0, 0 }, { 0, 0, 0 } };
+    if (copy_from_guest(c, d, a1, sizeof(d[0]) * (size_t)nsets) < 0)
+        return (u64)(s64)-EFAULT;
     if (fake_root(c->m)) return 0;
-    return (u64)(s64)-EPERM;
+    u32 hi = (1u << (G_CAP_LAST_CAP - 31)) - 1;
+    if (d[0].eff | d[0].perm | d[0].inh || (d[1].eff | d[1].perm | d[1].inh) & hi)
+        return (u64)(s64)-EPERM;
+    return 0;
 }
 
 /* ---- kernel key management.
