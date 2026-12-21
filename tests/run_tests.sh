@@ -3031,6 +3031,7 @@ check_fixture execorder $'nonelf_big=e2big\nnonelf_small=enoexec\nscript_big=e2b
 # against a real kernel with this same program built for the host.
 check_fixture stackrlimit $'tiny=1\nsmall=1\ndefault=1\nlarge=1\nscales=1\ndone'
 check_fixture ioprio $'set self be7: 0\nget self: 0x4007\nget self by pid: 0x4007\nset child idle: 0\nget child: 0x6000\nbad class: -22\nbad which get: -22\nbad which set: -22\nno such pid get: -3\nno such pid set: -3\nset pgrp be5: 0\nchild after pgrp set: 0x4005\nself after pgrp set: 0x4005\nget pgrp, child idle: 0x4005\nget pgrp, child be1: 0x4001\nget pgrp none: -3\nset pgrp none: -3\nget other user: -3\nset other user: -3\nreaped child get: -3\ndone'
+check_fixture procsigdisp $'forked: ign=0000000000001000 cgt=0000000000004000\ninstalled: ign=0000000000001800 cgt=0000000000000201\nafter resethand: ign=0000000000001800 cgt=0000000000000200\nafter exec: ign=0000000000001800 cgt=0000000000000000\nexit=0\ndone'
 # prlimit64 reading a live child's limits: the ones the emulator keeps for the
 # guest (NOFILE, STACK, AS) from what the child published, CORE from the
 # host, the same for its /proc/<pid>/limits, then as a zombie, then ESRCH

@@ -1770,6 +1770,10 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
     /* Guest signal state. The kernel's mask spelling puts signal N in bit N-1,
      * which is the guest sigset layout too, so these transfer as they are. */
     u64 blk = 0, ign = 0, cgt = 0, pnd = 0;
+    /* Another guest process's dispositions are what it published; its mask
+     * and pending set are per-thread state of that process and stay the
+     * host's. */
+    int disp = self || proctab_sigdisp_get(tgid ? tgid : tid, &ign, &cgt);
     if (self) {
         blk = g_tls.sigmask;
         /* Our capture ring is per-thread, so everything queued is private to
@@ -1893,12 +1897,14 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
                 goto next_line;
             }
         }
+        if (disp) {
+            if (is_key(p, "SigIgn")) { dprintf(fd, "SigIgn:\t%016llx\n", (unsigned long long)ign); goto next_line; }
+            if (is_key(p, "SigCgt")) { dprintf(fd, "SigCgt:\t%016llx\n", (unsigned long long)cgt); goto next_line; }
+        }
         if (self) {
             if (is_key(p, "SigPnd")) { dprintf(fd, "SigPnd:\t%016llx\n", (unsigned long long)pnd); goto next_line; }
             if (is_key(p, "ShdPnd")) { dprintf(fd, "ShdPnd:\t%016llx\n", 0ULL); goto next_line; }
             if (is_key(p, "SigBlk")) { dprintf(fd, "SigBlk:\t%016llx\n", (unsigned long long)blk); goto next_line; }
-            if (is_key(p, "SigIgn")) { dprintf(fd, "SigIgn:\t%016llx\n", (unsigned long long)ign); goto next_line; }
-            if (is_key(p, "SigCgt")) { dprintf(fd, "SigCgt:\t%016llx\n", (unsigned long long)cgt); goto next_line; }
             if (is_key(p, "NoNewPrivs")) { dprintf(fd, "NoNewPrivs:\t%d\n", m->no_new_privs ? 1 : 0); goto next_line; }
         }
         if (fakeroot) {

@@ -672,6 +672,11 @@ void sig_action_swap(struct Machine *m, int sig, const GSigAction *act,
                      GSigAction *old);
 /* The handler word of `sig`'s disposition, read under the same lock. */
 u64 sig_action_handler(struct Machine *m, int sig);
+/* The ignored and caught sets of the guest's dispositions, in the kernel's
+ * SigIgn/SigCgt layout (signal N in bit N-1); _publish puts them where
+ * another process's /proc/<pid>/status reads them (proctab_sigdisp_get). */
+void sig_disp_sets(struct Machine *m, u64 *ign, u64 *cgt);
+void sig_disp_publish(struct Machine *m);
 /* Re-mirror every disposition (call when a process becomes / stops being a ptrace
  * tracee): a tracee gets host catchers for default-terminate signals so its tracer
  * sees the signal-delivery-stop and the WIFSIGNALED death. */
@@ -1695,6 +1700,9 @@ void proctab_fork_child(void);
 
 void proctab_seccomp_set(u8 mode, u32 nfilters);
 void proctab_seccomp_seed(int slot, u8 mode, u32 nfilters); /* pre-fork */
+void proctab_sigdisp_publish(u64 ign, u64 cgt);
+void proctab_sigdisp_seed(int slot, u64 ign, u64 cgt);       /* pre-fork */
+int  proctab_sigdisp_get(s32 pid, u64 *ign, u64 *cgt);
 int  proctab_seccomp_get(s32 pid, u8 *mode, u32 *nfilters);
 
 /* personality(2) for other processes' /proc (proctab.c, REQ_PERS): the main

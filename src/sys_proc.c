@@ -2141,6 +2141,12 @@ SYSDEF(clone) {
     /* ...and so is the forking thread's personality, which becomes the
      * child's main thread's and its base. */
     proctab_pers_seed(rsv, g_tls.personality);
+    /* ...and its signal dispositions, which fork copies. */
+    {
+        u64 ign, cgt;
+        sig_disp_sets(m, &ign, &cgt);
+        proctab_sigdisp_seed(rsv, ign, cgt);
+    }
     /* ...and the resource limits, which a fork copies. */
     {
         GRlimit tab[G_RLIM_NLIMITS];

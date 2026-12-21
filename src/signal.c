@@ -3710,6 +3710,33 @@ static void sig_action_snapshot(struct Machine *m, int sig, GSigAction *out) {
     EMU_UNLOCK(&sigact_lock, EMU_LK_SIGACT);
 }
 
+static void sig_disp_sets_locked(struct Machine *m, u64 *ign, u64 *cgt) {
+    *ign = *cgt = 0;
+    for (int s = 1; s <= 64; s++) {
+        u64 h = m->sigact[s].handler;
+        if (h == GSIG_IGN) *ign |= 1ull << (s - 1);
+        else if (h != GSIG_DFL) *cgt |= 1ull << (s - 1);
+    }
+}
+
+static void sig_disp_publish_locked(struct Machine *m) {
+    u64 ign, cgt;
+    sig_disp_sets_locked(m, &ign, &cgt);
+    proctab_sigdisp_publish(ign, cgt);
+}
+
+void sig_disp_sets(struct Machine *m, u64 *ign, u64 *cgt) {
+    EMU_LOCK(&sigact_lock, EMU_LK_SIGACT);
+    sig_disp_sets_locked(m, ign, cgt);
+    EMU_UNLOCK(&sigact_lock, EMU_LK_SIGACT);
+}
+
+void sig_disp_publish(struct Machine *m) {
+    EMU_LOCK(&sigact_lock, EMU_LK_SIGACT);
+    sig_disp_publish_locked(m);
+    EMU_UNLOCK(&sigact_lock, EMU_LK_SIGACT);
+}
+
 void sig_action_swap(struct Machine *m, int sig, const GSigAction *act,
                      GSigAction *old) {
     EMU_LOCK(&sigact_lock, EMU_LK_SIGACT);
@@ -3722,6 +3749,7 @@ void sig_action_swap(struct Machine *m, int sig, const GSigAction *act,
          * answer instead of the bits the caller happened to pass in. */
         m->sigact[sig].mask &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
         sig_host_update_locked(m, sig);
+        sig_disp_publish_locked(m);
     }
     EMU_UNLOCK(&sigact_lock, EMU_LK_SIGACT);
 }
@@ -4176,6 +4204,7 @@ static void deliver_to_handler(CPU *c, int sig, const PendSig *info) {
             m->sigact[sig].handler = GSIG_DFL;
             m->sigact[sig].flags = 0;
             sig_host_update_locked(m, sig);
+            sig_disp_publish_locked(m);
         }
         EMU_UNLOCK(&sigact_lock, EMU_LK_SIGACT);
     }
