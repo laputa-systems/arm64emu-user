@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <sched.h>
 #include <sys/ioctl.h>
+#include <linux/capability.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -669,6 +670,15 @@ static int bind_into(const char *src, const char *root, const char *dst, int ro)
 static void kpath_enter_ns(struct Machine *m) {
     char hcwd[PATH_MAX], uidmap[64], gidmap[64];
     if (!getcwd(hcwd, sizeof hcwd)) hcwd[0] = 0;
+    /* A new user namespace hands its creator every capability in it: without
+     * putting back the caller's own sets, a guest of an ordinary user could
+     * read a mode-000 file through CAP_DAC_OVERRIDE. */
+    struct __user_cap_header_struct ch = { _LINUX_CAPABILITY_VERSION_3, 0 };
+    struct __user_cap_data_struct cd[2];
+    if (syscall(SYS_capget, &ch, cd) < 0) {
+        perror("arm64chroot: --kernel-paths: capget");
+        exit(126);
+    }
     snprintf(uidmap, sizeof uidmap, "%u %u 1\n", (unsigned)getuid(), (unsigned)getuid());
     snprintf(gidmap, sizeof gidmap, "%u %u 1\n", (unsigned)getgid(), (unsigned)getgid());
     const char *step = "unshare";
@@ -700,6 +710,10 @@ static void kpath_enter_ns(struct Machine *m) {
         step = "pivot_root";
         if (chdir(root) < 0 || syscall(SYS_pivot_root, ".", ".") < 0 ||
             umount2(".", MNT_DETACH) < 0 || chdir("/") < 0) r = -errno;
+    }
+    if (!r) {
+        step = "capset";
+        if (syscall(SYS_capset, &ch, cd) < 0) r = -errno;
     }
     if (r) {
         fprintf(stderr, "arm64chroot: --kernel-paths: %s: %s\n", step, strerror(-r));
