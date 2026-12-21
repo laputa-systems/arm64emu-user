@@ -108,6 +108,10 @@ int  ptrace_task_trapped(s32 tid);   /* in a ptrace stop: /proc's 't' */
 int  ptrace_traced(void);
 /* Parent side of a followed clone: report the event stop, msg = new child pid. */
 void ptrace_report_event(CPU *c, int event, u64 msg);
+/* Creator side of a followed CLONE_THREAD clone: the PTRACE_EVENT_CLONE stop,
+ * msg = the new tid. `published` is set to 1 and futex-woken once that stop
+ * is visible to the tracer's wait, or at once if there is no stop to report. */
+void ptrace_report_thread_clone(CPU *c, u64 tid, volatile u32 *published);
 /* New CLONE_THREAD guest thread whose creator's tracer follows thread creation
  * (PTRACE_O_TRACECLONE): the two halves of the kernel's child auto-attach,
  * called on the new host thread (tracer <= 0 leaves it untraced).
