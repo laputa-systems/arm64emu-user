@@ -2061,11 +2061,13 @@ static const char *proc_zone_canon(const char *canon, const char *host) {
          : (proc_zone_path(host) ? host : NULL);
 }
 
-SYSDEF(openat) {
+/* openat and openat2 after their own argument checks: `scope` carries
+ * openat2's RESOLVE_* rules as PATH_* walk flags (machine.h). */
+static u64 open_at(CPU *c, int dirfd, u64 path_va, int gflags, mode_t mode,
+                   unsigned scope) {
     PathPin pin;
     char canon[PATH_MAX];
-    int gflags = (int)a2;
-    unsigned rf = (gflags & G_O_NOFOLLOW) ? PATH_NOFOLLOW_LAST : 0;
+    unsigned rf = scope | ((gflags & G_O_NOFOLLOW) ? PATH_NOFOLLOW_LAST : 0);
     if (gflags & O_CREAT) rf |= PATH_CREATING;   /* "/nope/" -> EISDIR, not ENOENT */
     /* O_CREAT|O_EXCL never follows a final symlink (the kernel's LOOKUP_EXCL):
      * finding one there is EEXIST, whether or not it points anywhere. Following
@@ -2073,7 +2075,7 @@ SYSDEF(openat) {
      * exactly the race O_EXCL exists to prevent -- and a dangling link made the
      * open succeed where the kernel refuses it. */
     if ((gflags & (O_CREAT | O_EXCL)) == (O_CREAT | O_EXCL)) rf |= PATH_NOFOLLOW_LAST;
-    int r = resolve_pin(c, (int)(s32)a0, a1, rf, &pin, canon);
+    int r = resolve_pin(c, dirfd, path_va, rf, &pin, canon);
     if (r < 0) return (u64)(s64)r;
     /* The kernel takes the descriptor FIRST (get_unused_fd_flags, ahead of the
      * lookup), so an open that has no descriptor to return creates nothing.
@@ -2148,7 +2150,7 @@ SYSDEF(openat) {
                       * component; a symlink standing there now is the race,
                       * and O_NOFOLLOW is what refuses to walk into it. */
                      hflags | (pin.pinned ? O_NOFOLLOW : 0),
-                     (mode_t)a3);
+                     mode);
     /* The name went missing between the look above and the open: still the
      * create a read-only mount refuses. */
     if (fd < 0 && errno == ENOENT && ro && (gflags & O_CREAT)) errno = EROFS;
@@ -2160,7 +2162,7 @@ SYSDEF(openat) {
      * followed the link and the pin already names the backing. */
     if (fd < 0 && errno == ELOOP && (gflags & G_O_NOFOLLOW) &&
         l2s_deref_pin(c->m, &pin))
-        fd = openat(pin.dfd, pin.name, hflags | O_NOFOLLOW, (mode_t)a3);
+        fd = openat(pin.dfd, pin.name, hflags | O_NOFOLLOW, mode);
     {   /* Close the pin before anything else allocates a descriptor. */
         int e = errno, dfd = pin.dfd;
         path_unpin(&pin);
@@ -2209,6 +2211,57 @@ SYSDEF(openat) {
         }
     }
     return fd < 0 ? host_err() : (u64)fd;
+}
+
+SYSDEF(openat) {
+    return open_at(c, (int)(s32)a0, a1, (int)a2, (mode_t)a3, 0);
+}
+
+/* openat2 judges every argument before it reads the path (build_open_flags):
+ * struct open_how {u64 flags, mode, resolve}, of which a larger caller's tail
+ * must be zero (copy_struct_from_user). The flags are taken as an int, so bits
+ * above 31 are ignored, as on Linux 7.3; RESOLVE_CACHED is otherwise honoured
+ * by answering as if every lookup were cached. */
+SYSDEF(openat2) {
+    u64 how[3];
+    if (a3 < sizeof how) return (u64)(s64)-EINVAL;
+    if (a3 > 4096) return (u64)(s64)-E2BIG;
+    if (copy_from_guest(c, how, a2, sizeof how) < 0) return (u64)(s64)-EFAULT;
+    for (u64 off = sizeof how; off < a3; ) {
+        u8 tail[256];
+        size_t n = a3 - off < sizeof tail ? (size_t)(a3 - off) : sizeof tail;
+        if (copy_from_guest(c, tail, a2 + off, n) < 0) return (u64)(s64)-EFAULT;
+        for (size_t i = 0; i < n; i++)
+            if (tail[i]) return (u64)(s64)-E2BIG;
+        off += n;
+    }
+    u32 gflags = (u32)how[0];
+    u32 f = gflags & ~(u32)G_O_CLOEXEC;
+    u64 mode = how[1], resolve = how[2];
+    if (f & ~(u32)G_O_VALID) return (u64)(s64)-EINVAL;
+    if (resolve & ~(u64)0x3f) return (u64)(s64)-EINVAL;
+    if ((resolve & G_RESOLVE_BENEATH) && (resolve & G_RESOLVE_IN_ROOT))
+        return (u64)(s64)-EINVAL;
+    if (f & (G_O_CREAT | G_O_TMPFILE)) {
+        if (mode & ~(u64)07777) return (u64)(s64)-EINVAL;
+    } else if (mode) {
+        return (u64)(s64)-EINVAL;
+    }
+    if ((f & (G_O_DIRECTORY | G_O_CREAT)) == (G_O_DIRECTORY | G_O_CREAT))
+        return (u64)(s64)-EINVAL;
+    if ((f & G_O_TMPFILE) && (!(f & G_O_DIRECTORY) || !(f & O_ACCMODE)))
+        return (u64)(s64)-EINVAL;
+    if ((f & G_O_PATH) && (f & ~(u32)(G_O_PATH | G_O_DIRECTORY | G_O_NOFOLLOW)))
+        return (u64)(s64)-EINVAL;
+    if ((resolve & G_RESOLVE_CACHED) && (f & (G_O_TRUNC | G_O_CREAT | G_O_TMPFILE)))
+        return (u64)(s64)-EAGAIN;
+    unsigned scope = 0;
+    if (resolve & G_RESOLVE_NO_XDEV)       scope |= PATH_NO_XDEV;
+    if (resolve & G_RESOLVE_NO_MAGICLINKS) scope |= PATH_NO_MAGICLINKS;
+    if (resolve & G_RESOLVE_NO_SYMLINKS)   scope |= PATH_NO_SYMLINKS;
+    if (resolve & G_RESOLVE_BENEATH)       scope |= PATH_BENEATH;
+    if (resolve & G_RESOLVE_IN_ROOT)       scope |= PATH_IN_ROOT;
+    return open_at(c, (int)(s32)a0, a1, (int)gflags, (mode_t)mode, scope);
 }
 
 /* The two routes by which a descriptor NUMBER starts or stops naming a

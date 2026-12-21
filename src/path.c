@@ -102,8 +102,7 @@ int host_fd_guest_path(struct Machine *m, const char *hostpath, char *out,
  * (sys.h, fd_track_dup / fd_track_close). bubblewrap >= 0.10 needs it: it opens
  * every source and destination through an O_PATH fd, reads
  * /proc/self/fd/N back and refuses anything that does not start with
- * /oldroot/ or /newroot/ (its fallback for a kernel without openat2, which is
- * what a guest is told), and builds each mount from those spellings.
+ * /oldroot/ or /newroot/, and builds each mount from those spellings.
  *
  * It is a HINT, never an authority. It is used only when the mount table, as
  * it is NOW, still maps the remembered name to the very host path the
@@ -1852,6 +1851,54 @@ static int zone_prefix(const struct Machine *m, const char *canon) {
     return 0;
 }
 
+/* The mount a canonical guest path is on, for PATH_NO_XDEV: the host mount
+ * under its host path, told apart by the --bind covering it, since a bind whose
+ * source shares the rootfs's host mount is still a mount to the guest. */
+typedef struct { u64 mnt; int bind; int known; } PathMount;
+
+static void path_mount(struct Machine *m, const char *canon, PathMount *out) {
+    char host[PATH_MAX];
+    out->known = 0;
+    if (canon_to_host(m, canon, host, NULL, NULL) < 0) return;
+#ifdef SYS_statx
+    u8 stx[256];
+    if (syscall(SYS_statx, AT_FDCWD, host, AT_SYMLINK_NOFOLLOW,
+                0x1000u /* STATX_MNT_ID */, stx) == 0) {
+        u32 mask;
+        memcpy(&mask, stx, sizeof mask);
+        if (mask & 0x1000u) {
+            memcpy(&out->mnt, stx + 144, sizeof out->mnt);
+            out->bind = bind_slot_of_canon(canon);
+            out->known = 1;
+            return;
+        }
+    }
+#endif
+    struct stat st;
+    if (lstat(host, &st) != 0) return;
+    out->mnt = (u64)st.st_dev;
+    out->bind = bind_slot_of_canon(canon);
+    out->known = 1;
+}
+
+/* Move the PATH_NO_XDEV walk to `canon`: EXDEV when it is on another mount
+ * than the step before. A name that does not exist yet is on no mount. */
+static int path_mount_step(struct Machine *m, const char *canon, PathMount *here) {
+    PathMount next;
+    path_mount(m, canon, &next);
+    if (!next.known) return 0;
+    if (here->known && (next.mnt != here->mnt || next.bind != here->bind)) return -EXDEV;
+    *here = next;
+    return 0;
+}
+
+/* A symlink in the passthrough /proc zone is magic below a process directory
+ * (/proc/<pid>/fd/N, cwd, ns/...); the ones directly in /proc (self,
+ * thread-self, mounts, net) are ordinary links. */
+static int proc_zone_magic(const char *host) {
+    return proc_zone_path(host) && host[5] == '/' && strchr(host + 6, '/');
+}
+
 /* The walk. `fast`, when non-NULL, is the optimistic mode (see
  * path_resolve_pin): the same fold, with the per-component readlink left out on
  * the assumption that no component is a symlink -- an assumption the caller
@@ -1880,19 +1927,28 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
 
     if (!gpath[0]) return -ENOENT;   /* AT_EMPTY_PATH handled by callers */
 
+    /* A scoped walk starts at the dirfd (or the cwd) whatever the path says,
+     * and treats it as the root; BENEATH refuses an absolute path before it
+     * looks at the dirfd, as the kernel's path_init does. */
+    int scoped = (flags & (PATH_BENEATH | PATH_IN_ROOT)) != 0;
+    if (gpath[0] == '/' && (flags & PATH_BENEATH)) return -EXDEV;
+    int from_dir = gpath[0] != '/' || scoped;
     int cwd_gone = 0;
     task_lock();
     strcpy(croot, m->chroot_base[0] ? m->chroot_base : "/");
-    if (gpath[0] == '/') {
+    if (!from_dir) {
         strcpy(canon, croot);        /* absolute path is relative to the chroot */
     } else if (dirfd == G_AT_FDCWD) {
         cwd_current_locked(m, canon, &cwd_gone);   /* the host's cwd, as the kernel has it */
     }
     task_unlock();
-    if (gpath[0] != '/' && dirfd != G_AT_FDCWD) {
+    if (from_dir && dirfd != G_AT_FDCWD) {
         int r = dirfd_guest_path(m, dirfd, canon);
         if (r < 0) return r;
     }
+    if (scoped) strcpy(croot, canon);
+    PathMount here = { 0, -1, 0 };
+    if (flags & PATH_NO_XDEV) path_mount(m, canon, &here);
     if (strlen(gpath) + 1 > sizeof rest) return -ENAMETOOLONG;
     strcpy(rest, gpath);
 
@@ -1931,6 +1987,7 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         if (cwd_gone && strcmp(comp, "..")) return -ENOENT;
         cwd_gone = 0;   /* ".." has left it */
         if (!strcmp(comp, "..")) {
+            if ((flags & PATH_BENEATH) && !strcmp(canon, croot)) return -EXDEV;
             /* The optimistic route cannot fold a ".." that actually removes a
              * component. Its whole warrant is that the PIN certifies the fold,
              * and the pin walks the components the fold LEFT -- a component
@@ -1964,6 +2021,8 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
                 }
                 canon_pop(canon);                        /* clamp at chroot root */
                 if (--depth < trusted) trusted = depth;
+                if ((flags & PATH_NO_XDEV) && (r = path_mount_step(m, canon, &here)) < 0)
+                    return r;
             }
             continue;
         }
@@ -1976,6 +2035,8 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
             if (zone_prefix(m, canon)) { *fast = 0; return 0; }
             continue;                     /* assumed: not a symlink */
         }
+        if ((flags & PATH_NO_XDEV) && (r = path_mount_step(m, canon, &here)) < 0)
+            return r;
 
         /* Follow symlinks (last component only if the caller wants it). A
          * trailing slash overrides that: the kernel follows a final symlink
@@ -1995,7 +2056,11 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         int magic = path_proc_magic(m, canon, tgt, &gone);
         if (magic == 0 && proc_zone_path(hostbuf))
             magic = path_proc_magic(m, hostbuf, tgt, &gone);
+        if (magic && (flags & PATH_NO_SYMLINKS)) return -ELOOP;
         if (magic < 0) return magic;      /* guest process, no guest target */
+        if (magic > 0 && (flags & PATH_NO_MAGICLINKS)) return -ELOOP;
+        if (magic > 0 && scoped) return -EXDEV;
+        int hidden = 0;                   /* an emulated hardlink: no symlink to the guest */
         if (magic > 0 && gone) {
             /* Our cwd link, and the directory has been unlinked: the link
              * resolves to the inode, which no path names any more. Take the
@@ -2016,6 +2081,14 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
             tn = readlink(hostbuf, tgt, sizeof tgt - 1);
             if (tn < 0) continue;         /* not a symlink (or missing) */
             tgt[tn] = 0;
+#ifdef L2S_ENABLED
+            hidden = m->link2symlink && l2s_member_target(m, tgt);
+#endif
+            if (!hidden && (flags & PATH_NO_SYMLINKS)) return -ELOOP;
+            if (proc_zone_magic(hostbuf)) {
+                if (flags & PATH_NO_MAGICLINKS) return -ELOOP;
+                if (scoped) return -EXDEV;
+            }
             /* A link in the passthrough /proc zone (/proc/<pid>/fd/N, and the
              * /dev/fd/N and /dev/std* that resolve there) names a HOST path, so
              * its target cannot enter the guest walk as-is: re-rooting it would
@@ -2064,7 +2137,13 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         p = rest;
         canon_pop(canon);                 /* the link itself is replaced */
         if (--depth < trusted) trusted = depth;
-        if (tgt[0] == '/') { strcpy(canon, croot); depth = trusted = 0; }   /* absolute link: re-root at chroot */
+        if (tgt[0] == '/') {              /* absolute link: re-root at chroot */
+            if ((flags & PATH_BENEATH) && !hidden) return -EXDEV;
+            strcpy(canon, croot);
+            depth = trusted = 0;
+            if ((flags & PATH_NO_XDEV) && (r = path_mount_step(m, canon, &here)) < 0)
+                return r;
+        }
     }
 
     if (cwd_gone) {
@@ -2171,7 +2250,7 @@ int path_resolve_pin(struct Machine *m, int dirfd, const char *gpath,
     pin->host[0] = 0;
     size_t glen = strlen(gpath);
     pin->slash = glen && gpath[glen - 1] == '/';
-    int fast = !pathfast_off();
+    int fast = !pathfast_off() && !(flags & PATH_NO_XDEV);
     if (fast) {
         int r = path_walk(m, dirfd, gpath, flags, pin->host, canon, &fast);
         /* A pin is what certifies the assumption, so an unpinned answer is an
