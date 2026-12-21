@@ -664,6 +664,8 @@ typedef struct {
 #define G_PR_SET_TAGGED_ADDR_CTRL 55
 #define G_PR_GET_TAGGED_ADDR_CTRL 56
 #define G_PR_TAGGED_ADDR_ENABLE   1
+#define G_PR_SET_PTRACER          0x59616d61
+#define G_PR_SET_PTRACER_ANY      (~(u64)0)
 
 /* SETOPTIONS bits. */
 #define G_PTRACE_O_TRACESYSGOOD   0x00000001
