@@ -641,7 +641,7 @@ host_missing_features() {   # host_missing_features <source-file> -> missing nam
 #                   holds pending signals in queues of its own, or a host
 #                   without that file, cannot say.
 #
-# And two name what the host lets the emulator do at all:
+# And three name what the host lets the emulator do at all:
 #
 #   pidfd           pidfd_open works: a kernel since 5.3, and no sandbox that
 #                   refuses it -- the Android app sandbox's seccomp filter
@@ -649,6 +649,12 @@ host_missing_features() {   # host_missing_features <source-file> -> missing nam
 #                   probes run too (A64_EMU_WRAP). Where it is refused the
 #                   emulator answers the guest's pidfd_open ENOSYS, and a test
 #                   of what a pidfd does has nothing to compare.
+#
+#   mqueue          POSIX message queues reach the kernel. Android's app
+#                   seccomp filter traps every mq_* call (and so does
+#                   `make test-seccomp`'s), which the emulator answers with
+#                   ENOSYS, so a test of what a queue does has nothing to
+#                   compare.
 #
 #   set-ids         setgid/setuid reach the kernel at all. Android's app
 #                   seccomp filter traps both (host syscalls 144 and 146 on
@@ -1006,6 +1012,21 @@ int main(void) {
 #else
     return 1;
 #endif
+}
+EOF
+        ;;
+    mqueue) cat <<'EOF'
+#include <fcntl.h>
+#include <stdio.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+int main(void) {
+    char name[64];
+    snprintf(name, sizeof name, "a64emu-probe-%d", (int)getpid());
+    long q = syscall(SYS_mq_open, name, O_RDWR | O_CREAT | O_EXCL, 0600, NULL);
+    if (q < 0) return 1;
+    close((int)q);
+    return syscall(SYS_mq_unlink, name) < 0;
 }
 EOF
         ;;
