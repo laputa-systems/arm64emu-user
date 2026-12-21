@@ -16,7 +16,7 @@
 #include "ptrace.h"
 
 /* sys_file.c */
-SYSDEF(openat); SYSDEF(close); SYSDEF(read); SYSDEF(write);
+SYSDEF(openat); SYSDEF(openat2); SYSDEF(close); SYSDEF(read); SYSDEF(write);
 SYSDEF(readv); SYSDEF(writev); SYSDEF(pread64); SYSDEF(pwrite64);
 SYSDEF(preadv); SYSDEF(pwritev); SYSDEF(preadv2); SYSDEF(pwritev2);
 SYSDEF(lseek); SYSDEF(fstat); SYSDEF(newfstatat); SYSDEF(faccessat);
@@ -141,6 +141,7 @@ static const struct {
     { G_NR_fchownat, sys_fchownat, "fchownat" },
     { G_NR_fchown, sys_fchown, "fchown" },
     { G_NR_openat, sys_openat, "openat" },
+    { G_NR_openat2, sys_openat2, "openat2" },
     { G_NR_close, sys_close, "close" },
     { G_NR_pipe2, sys_pipe2, "pipe2" },
     { G_NR_getdents64, sys_getdents64, "getdents64" },
@@ -439,7 +440,7 @@ static const u16 quiet_enosys[] = {
 
 /* Trace names for known syscalls that have no handler (they resolve to -ENOSYS,
  * so they are absent from defs[]). Without this the trace would label them "?";
- * with it a guest probing e.g. rseq/clone3/openat2 shows the real name. This is
+ * with it a guest probing e.g. rseq/clone3 shows the real name. This is
  * display-only — it grants no handler and does not change ENOSYS behavior. The
  * name is just the G_NR_ suffix; adding a real handler later moves the syscall
  * into defs[] (which carries its own name), so drop its row here then. */
@@ -467,7 +468,7 @@ static const struct { u16 nr; const char *name; } sysname_extra[] = {
     { G_NR_memfd_secret, "memfd_secret" }, { G_NR_mount_setattr, "mount_setattr" },
     { G_NR_move_mount, "move_mount" },
     { G_NR_mseal, "mseal" },
-    { G_NR_name_to_handle_at, "name_to_handle_at" }, { G_NR_openat2, "openat2" },
+    { G_NR_name_to_handle_at, "name_to_handle_at" },
     { G_NR_open_tree, "open_tree" },
     { G_NR_pkey_mprotect, "pkey_mprotect" }, { G_NR_process_madvise, "process_madvise" },
     { G_NR_process_mrelease, "process_mrelease" },

@@ -140,6 +140,32 @@ file returns -1 ENOSYS on the base. It returns 0 natively and with the
 fork's implementation
 (laputa-systems/arm64emu-user@e29c1e5d3dbd965857a1cb71e9e030fa95aa55ab, test `tests/c/fchmodat2.c`).
 
+## fix(ptrace): a followed thread's exec can swallow its creation event
+
+**Summary.** With `PTRACE_O_TRACECLONE`, a new thread can publish its initial attach stop before its creator has reported `PTRACE_EVENT_CLONE`. In `sys_clone`, the new host thread wakes the creator through the startup futex and then parks in its initial stop at once (`ptrace_thread_child_stop`, src/sys_proc.c:878). The creator reports the clone event only after it returns from its futex wait (src/sys_proc.c:2001).
+
+A tracer can therefore collect and resume the new thread first. If that thread then calls `execve`, the exec's takeover on the main thread releases the main thread's link, along with the clone stop it had not yet reported. The tracer never hears of the creation.
+
+A kernel tracer sees the clone event first: the kernel's creator stops right after it wakes the new task, and the new task still has its `SIGSTOP` to take.
+
+**Environment.** A static aarch64 build of arm64chroot (musl) on a native aarch64 host: an Apple M1 Max running Linux containers, with a `debian:stable-slim` container as uid 1000.
+
+**Reproduction.** Run upstream's own `tests/ptrace/mtexec.c` in parallel loops. Built as a static aarch64 binary and run 1,000 times in 10 parallel loops, it failed once with `FAIL: not every thread creation was reported`. The fork's base failed 7 of 2,340 runs; some runs instead failed with `GETEVENTMSG is not the exec'ing thread's tid`, when the tracer read the event message after the takeover.
+
+**Fix.** The new thread waits until the creator's clone stop is visible to the tracer's wait, and only then publishes its own initial stop. The creator's `clone()` still never waits for the tracer. The fixed build passed 3,000 of 3,000 runs (laputa-systems/arm64emu-user@7343c112cf2e8bf5c2bc5311433ec332e2369f02).
+
+## fix(signal): a detached thread runs on through a group stop
+
+**Summary.** When the last traced thread leaves a group stop that is still in force, `sig_jc_untraced` (src/signal.c:1687) hands the stop to the host with `kill(getpid(), SIGSTOP)` (src/signal.c:1697). That can happen through a detach or through the tracer's death.
+
+`kill(2)` delivers the signal to the main thread, because `complete_signal` prefers the target task. A detaching thread other than the main thread therefore returns from `kill` and finds `jc_active` already cleared. It then runs guest code until the main thread's `do_signal_stop` reaches it. The kernel never lets a detached thread out of a group stop that is in force.
+
+**Environment.** As above.
+
+**Reproduction.** Run upstream's own `tests/ptrace/mtjobctl.c` in parallel loops. Built as a static aarch64 binary and run 240 times in 8 parallel loops, it failed 7 times with `counter after detach moving` (want `still`). Every failure was in the mode with both threads traced, and the counter had moved exactly once. The fork's base failed 11 of 480 paired runs.
+
+**Fix.** Direct the `SIGSTOP` at the calling thread with `tgkill`. That thread dequeues it on its way out of the call, and a stop signal stops the whole group however it is directed. The fixed build passed 960 of 960 runs (laputa-systems/arm64emu-user@40d80f7ffe3160eda9fb685e7b014d788616979b).
+
 ## perf(proctab): every emulator start faults in the whole process registry
 
 **Summary.** The shared process registry is `PROCTAB_MAX` (4096,

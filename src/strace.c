@@ -93,6 +93,7 @@ enum {
 static const struct { u16 nr; u8 t[6]; u8 rt; } argdefs[] = {
     /* file & fd */
     { G_NR_openat,    { AT_DIRFD, AT_STR, AT_OFLAGS, AT_MODE }, 0 },
+    { G_NR_openat2,   { AT_DIRFD, AT_STR, AT_PTR, AT_UINT }, 0 },
     { G_NR_close,     { AT_FD }, 0 },
     { G_NR_read,      { AT_FD, AT_BUF_OUT, AT_UINT }, 0 },
     { G_NR_write,     { AT_FD, AT_BUF_IN, AT_UINT }, 0 },
