@@ -2886,7 +2886,7 @@ check_fixture posixmq $'open=0\nopen_excl=-1 errno=17\nopen_missing=-1 errno=2\n
 # recv(MSG_TRUNC) on TCP counts or discards without writing the buffer; the
 # staged bytes used to be copied out as zeros. Self-checking; the expected
 # output is a real kernel's.
-check_fixture tcptrunc $'tcp_peek_trunc=4 buf=a5a5a5a5\ntcp_trunc=4 buf=a5a5a5a5\ntcp_read=4 buf=65666768\nudp_trunc=8 buf=61626364\ndone'
+check_fixture tcptrunc $'tcp_peek_trunc=4 buf=a5a5a5a5\ntcp_trunc_from=4 addrlen=0\ntcp_trunc=4 buf=a5a5a5a5\ntcp_read=4 buf=65666768\nudp_trunc=8 buf=61626364\ndone'
 check_fixture settime $'realtime=-1 errno=1\nrealtime_bad_nsec=-1 errno=22\nrealtime_negative=-1 errno=22\nrealtime_null=-1 errno=14\nmonotonic=-1 errno=22\nmonotonic_null=-1 errno=22\nboottime=-1 errno=22\nprocess_cputime=-1 errno=22\nthread_cputime=-1 errno=22\nunknown_clock_99=-1 errno=22\nsettimeofday=-1 errno=1\nsettimeofday_bad_usec=-1 errno=22\nsettimeofday_tz=-1 errno=1\nsettimeofday_bad_tz=-1 errno=1\nsettimeofday_null_null=-1 errno=1\nrealtime_untouched=1\ntee: w=7 t=7 a=teedata/7 b=teedata/7\ntee_from_non-pipe=-1 errno=22\ntiocexcl=0\ntiocgexcl=0\nexcl_state=1\ntiocnxcl=0\nexcl_state_after=0\ntiocexcl_non-tty=-1 errno=25\ndone'
 # AT_EXECFN and comm: the path execve was GIVEN, not the one it resolved to.
 # Through a symlink, a relative path or a script a kernel keeps the name as
