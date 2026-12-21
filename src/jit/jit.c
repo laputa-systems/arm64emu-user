@@ -62,7 +62,7 @@ static inline u8 jit_fpmode(const CPU *c) {
 }
 
 /* ---- backend stubs for hosts without a code generator ---- */
-#if !defined(__x86_64__) && !defined(__aarch64__)
+#if !defined(__x86_64__)
 int  be_available(void) { return 0; }
 void be_emit_thunks(Emit *e, JitEnv *env) { (void)e; (void)env; }
 int  be_emit_block(Emit *e, JitEnv *env, JBlock *b, const struct IRBlock *ir) {
@@ -303,7 +303,7 @@ static void jstat_dump(void) {
  * disassembly line up with file offsets — plus one text line per block in
  * <prefix>.<pid>.<tid>.map (pc, offset, length, the guest words).
  * Disassemble a block with:
- *   objdump -D -b binary -m i386:x86-64 (or aarch64) \
+ *   objdump -D -b binary -m i386:x86-64 \
  *     --start-address=0x<off> --stop-address=0x<off+len> <...>.code
  * After a cache flush offsets are reused; correlate .map lines in order. */
 static const char *g_jdump_prefix;           /* NULL = off */

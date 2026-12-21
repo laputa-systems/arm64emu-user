@@ -238,9 +238,8 @@ static void help(void) {
         {"    --strace-full", "Like --strace, but decode arguments strace-style: "
                         "symbolic flags, quoted strings, structs, errno returns."},
         {"-d, --debug", "Per-instruction trace. Very verbose, disables JIT."},
-        {"-j, --jit",   "Translate hot basic blocks to native code on AArch64 "
-                        "and x86-64 hosts. Falls back to the interpreter "
-                        "elsewhere."},
+        {"-j, --jit",   "Translate hot basic blocks to native code on x86-64 "
+                        "hosts. Falls back to the interpreter elsewhere."},
         {"    --no-predecode", "Disable the decoded-instruction cache "
                         "(diagnostic, slower)."},
         {"    --strict", "Stop the guest process with exit status 70 at the "
@@ -304,7 +303,6 @@ static void help(void) {
         {"A64_JIT_SLOWMEM", "Force every inline memory op down its slow helper "
                         "branch."},
         {"A64_JIT_NOFUSE", "Disable instruction / D-TLB-probe fusion."},
-        {"A64_JIT_NOFP16", "Disable FP16 native codegen (AArch64 backend)."},
         {"A64_JIT_NOVRA", "Disable the V-register cache."},
         {"A64_JIT_SSE=2", "Force SSE2-baseline capability answers (x86-64)."},
         {"A64_PROCSTAT_FORCE_SYNTH", "Force the synthetic /proc/stat fallback."},

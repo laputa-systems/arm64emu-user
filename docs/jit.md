@@ -2,7 +2,7 @@
 
 The emulator is an interpreter by default. Passing **`--jit`** turns on a
 translating JIT that compiles guest AArch64 basic blocks to native host code.
-It exists for AArch64 and x86-64 hosts; on any other host (or under a
+It exists for x86-64 hosts; on any other host (or under a
 per-instruction debug flag) `--jit` prints a notice and the interpreter runs
 instead. The interpreter stays the source of truth: anything the translator
 does not handle natively is executed by calling `exec_a64`, and the whole
@@ -41,8 +41,7 @@ size (default 32, max 128).
 `mem_ifetch` → `pd_fill` (the predecode classifier, reused as the JIT's
 decoder) → a small linear IR (`src/jit/ir.h`) → one backward liveness pass
 (dead-flag elimination, producer/consumer flag fusion) → single-pass emission
-with greedy per-block register allocation (`backend_x86_64.c` /
-`backend_a64.c`). Anything the frontend does not recognize becomes a call to
+with greedy per-block register allocation (`backend_x86_64.c`). Anything the frontend does not recognize becomes a call to
 `exec_a64` (`IRO_CALL1`), exactly the `PD_GENERIC` fallback the interpreter's
 fast path already uses.
 
@@ -63,23 +62,20 @@ that a heavily-threaded guest re-translates hot code per thread.
 are cached in host registers within a block (a pinned register holds `CPU*`,
 another holds `JitEnv*`). Guest V registers are cached the same way — a
 second block-local LRU allocator over a disjoint host vector-register pool
-(x86-64 `xmm5`–`xmm15`, AArch64 `v18`–`v29`, leaving the low scratch registers
-and the ABI-callee-saved `v8`–`v15` alone), with `c->v[]` as their home between
+(`xmm5`–`xmm15`, leaving the low scratch registers alone), with `c->v[]` as their home between
 blocks; the inline vector/FP recipes read operands and commit results through
 it (`A64_JIT_NOVRA=1` disables it). Guest `NZCV` maps onto host condition flags:
-the AArch64 backend uses them natively (`adds`/`b.cond`/`ccmp`); the x86-64
-backend keeps a producer's flags in `EFLAGS` and materializes the architectural
+the backend keeps a producer's flags in `EFLAGS` and materializes the architectural
 `NZCV` word only when it must, inverting the carry sense on subtraction (ARM `C`
-= NOT x86 borrow). Both backends look *through* flag-transparent ops (moves and
+= NOT x86 borrow). It looks *through* flag-transparent ops (moves and
 the non-flag ALU forms) to decide a producer's fate: if a `cc`-consumer or an
-exit will read the flags first they stay live in host flags (the x86 backend
+exit will read the flags first they stay live in host flags (the backend
 even emits `lea`-based `ADD/SUB` so a `SUBS; …; B.cond` window never leaves
 `EFLAGS`); if an `S`-op will redefine them unread first, the recompose is
 skipped entirely.
 
 `ADC/ADCS/SBC/SBCS` (and the `NGC` aliases) consume the guest carry inline:
-the AArch64 backend emits native `adc`/`sbc` (guest `NZCV` is already in host
-flags); the x86-64 backend recovers `CF = C` (or `!C` for the `sbb` forms, since
+the backend recovers `CF = C` (or `!C` for the `sbb` forms, since
 ARM `SBC = a + ~b + C`) from whichever lazy-flag state is live — for a
 `SUBS; SBCS; …` multi-precision chain that costs no setup at all — then `adc`/
 `sbb`, whose carry-out and overflow are exactly the ARM `C`/`V`, so the chain
@@ -122,8 +118,7 @@ committed and *j*'s destination unwritten, exactly the interpreter's rule).
 **Inline atomics.** LDXR/LDAXR record the exclusive monitor and STXR/STLXR
 resolve it with a host compare-and-swap against the recorded value (the
 interpreter's SMP-correct scheme, inlined); LSE `LDADD/LDCLR/LDEOR/LDSET/SWP/
-CAS` become host lock-prefixed RMW ops (x86-64) or `ldaxr/stlxr` loops
-(AArch64), `LDSMAX..LDUMIN` become compare-and-swap loops with a
+CAS` become host lock-prefixed RMW ops, `LDSMAX..LDUMIN` become compare-and-swap loops with a
 compare-select at the access width, and `LDAR/LDAPR/STLR` become
 single-copy-atomic ordered accesses. Guest `DMB/DSB` emit one host fence
 inline, and `MRS/MSR TPIDR_EL0` (TLS) is a CPU-struct move — none of these
@@ -141,21 +136,11 @@ discards it and re-runs the instruction in the interpreter — every non-NaN
 result is order-independent IEEE arithmetic and stays inline. The gate makes
 the equivalence robust against toolchain changes; `tests/run_consist.sh`
 (random bit patterns through every inline FP class, jit vs. interpreter on
-the same host) enforces it on both backends.
+the same host) enforces it.
 
-**Flush-to-zero depends on whether the host has it.** The equivalence above is
-"host FP == interpreter FP", and `FPCR.FZ`/`FZ16` break it unless the host can
-be made to flush too.
-
-On an **AArch64 host** it can: the host's own FPCR implements the same two
-modes, so `exec_fpsimd.c` mirrors the guest's bits into it and every native
-instruction the backends emit flushes exactly as the guest asked. Nothing is
-withdrawn. The single exception is `VC_H3` (scalar half FMADD), the
-one recipe that does not replay the guest instruction: it widens to double,
-does a double FMA and narrows, and `FCVT` ignores `FZ16` by architecture, so
-it goes back to the helper while `FZ16` is set.
-
-**Everywhere else** there is nothing to lean on. The first time a thread's
+**Flush-to-zero withdraws the sensitive classes.** The equivalence above is
+"host FP == interpreter FP", and `FPCR.FZ`/`FZ16` break it: the x86-64 host
+has no equivalent mode to lean on. The first time a thread's
 guest sets either bit the code cache is dropped and every class that unpacks
 or rounds an FP value (`vop_fpcr_sensitive()` in `ir.h` — everything but the
 bit moves, the integer classes and int→FP conversion) goes back to the
@@ -164,26 +149,21 @@ already-translated inline FP runs after it; the decision is sticky, so a guest
 that toggles the mode pays the flush once rather than on every toggle. The
 cost lands on exactly the programs that asked for speed — `-ffast-math`
 startup code sets `FZ`. Measured on the `fpcr_ftz` workload: 12% of retired
-instructions take the helper on x86-64, 0.00% on an AArch64 host.
-
-`vop_fpcr_blocked()` (`ir.h`) is the single predicate, and it is compiled per
-host; the mirror itself is maintained by the three places that read `c->fpcr`
-before running guest FP — the interpreter's per-instruction latch, `jit_exec1`
-and `jit_run`'s dispatch loop — rather than by hooking every write to the
-register.
+instructions take the helper. `vop_fpcr_blocked()` (`ir.h`) is the single
+predicate.
 
 Being NaN-gated and being in `IRBlock.ninsns` are mutually exclusive. The
 slow arm re-runs the instruction through `jit_exec1`, which counts what it
 executes, so a gated class that is *also* in `ninsns` has the exit stub count
 it a second time — it retires once and counts twice. `vop_self_counted()`
-(`ir.h`) is the single predicate the frontend and both backends consult, and
+(`ir.h`) is the single predicate the frontend and the backend consult, and
 it takes the instruction word rather than just the class because `VC_F1` is
 only partly gated: FSQRT is (a negative operand is an invalid operation and
 the host's DefaultNaN has the wrong sign), FMOV/FABS/FNEG are pure sign-bit
 ops that never need the interpreter. `tests/fixtures/icount_gate.S` pins it,
 built twice from one source so the only difference is whether the gate fires.
 
-Inlined per a per-host fidelity table (`be_vop_ok`):
+Inlined per the backend's fidelity table (`be_vop_ok`):
 
 - **integer vectors**: bitwise (AND/BIC/ORR/EOR/BSL/BIT/BIF), ADD/SUB, MUL,
   all register compares (CMEQ/CMGT/CMGE/CMHI/CMHS/CMTST) including the 64-bit
@@ -191,72 +171,44 @@ Inlined per a per-host fidelity table (`be_vop_ok`):
   MIN/MAX-P (glibc's strlen/memchr inner loop), across-lanes ADDV/MINV/MAXV,
   ABS/NEG/NOT, CNT/RBIT/REV, S/UADDLP, XTN(2), shifts by immediate including
   the accumulating S/USRA, the narrowing SHRN(2) and widening USHLL/SSHLL(2),
-  MOVI/MVNI, DUP/INS/UMOV/SMOV lane moves. The AArch64 backend re-emits these
-  by construction; on x86-64 the vector MUL/reductions/64-bit-compares/byte-
-  shifts and the `pshufb`-based CNT/RBIT/REV are open-coded, some gated on
-  SSSE3/SSE4.1/SSE4.2 (`__builtin_cpu_supports`, forced off by `A64_JIT_SSE=2`)
-  with a helper fallback on older CPUs.
+  MOVI/MVNI, DUP/INS/UMOV/SMOV lane moves. The vector MUL/reductions/64-bit-
+  compares/byte-shifts and the `pshufb`-based CNT/RBIT/REV are open-coded,
+  some gated on SSSE3/SSE4.1/SSE4.2 (`__builtin_cpu_supports`, forced off by
+  `A64_JIT_SSE=2`) with a helper fallback on older CPUs.
 - **scalar AdvSIMD** (`0x5E`/`0x7E` D-form): integer ADD/SUB and the six
   compares, and the shifts SHL/SSHR/USHR plus the accumulating SSRA/USRA —
   glibc/gcc emit `add d,d,d` + `usra` shapes in hash/checksum loops.
 - **vector FP**: FADD/FSUB/FMUL/FDIV/FABD and FADDP (NaN-gated), FMLA/FMLS
-  fused exactly like the interpreter's `__builtin_fma` (AArch64 replays the
-  word; x86-64 needs **FMA3** — `vfmadd231ps` — and declines to the helper
-  without it), the mask compares FCMEQ/FCMGE/FCMGT/FACGE/FACGT, and the
-  FMULX/FRECPS/FRSQRTS step family (AArch64-only: the fused step and its
-  `0·∞` special cases match hardware; x86-64 keeps the helper). The
-  two-register-misc FP page inlines too: FABS/FNEG (pure sign ops for the
-  double form; the single form is gated because the interpreter's
-  widen-through-double quiets SNaN lanes), FSQRT, the FCMxx-#0 masks, every
-  FRINT mode (x86-64 via SSE4.1 `roundps`, except FRINTA — no ties-away
-  encoding — and with FRINTX/FRINTI gated on `FPCR.RMode == RN`, since the
-  interpreter honors the guest mode in software while native code runs in
-  the host's round-to-nearest), and FRECPE/FRSQRTE (AArch64-only,
-  architected-table exact). The by-element forms FMLA/FMLS/FMUL/FMULX
-  inline as well: AArch64 replays; x86-64 broadcasts the element with
-  `pshufd` and uses `mulps`/FMA3, declining FMULX.
+  fused exactly like the interpreter's `__builtin_fma` (needs **FMA3** —
+  `vfmadd231ps` — and declines to the helper without it), and the mask
+  compares FCMEQ/FCMGE/FCMGT/FACGE/FACGT. The two-register-misc FP page
+  inlines too: FABS/FNEG (pure sign ops for the double form; the single form
+  is gated because the interpreter's widen-through-double quiets SNaN lanes),
+  FSQRT, the FCMxx-#0 masks, and every FRINT mode via SSE4.1 `roundps`
+  except FRINTA (no ties-away encoding), with FRINTX/FRINTI gated on
+  `FPCR.RMode == RN`, since the interpreter honors the guest mode in
+  software while native code runs in the host's round-to-nearest. The
+  by-element FMLA/FMLS/FMUL broadcast the element with `pshufd` and use
+  `mulps`/FMA3. The FMULX/FRECPS/FRSQRTS step family and FRECPE/FRSQRTE
+  keep the helper.
 - **scalar FP**: FADD/FSUB/FMUL/FDIV/FNMUL, the FMADD/FMSUB/FNMADD/FNMSUB
-  family — fused (AArch64 replays `fmadd`; x86-64 uses FMA3 231-forms with
-  the addend preloaded, helper without FMA3), FSQRT/FABS/FNEG/FMOV(+imm,
-  +gpr), FMAX/FMIN(NM) (x86-64: `maxsd` *is* the interpreter's ternary),
-  FCMP/FCMPE, FCCMP/FCCMPE, FCSEL, every scalar FRINT mode (same FRINTA and
-  RMode rules as the vector forms), and the conversions SCVTF/UCVTF,
-  FCVTZS/FCVTZU and FCVT S↔D. On x86-64 FCVTZS/FCVTZU
-  NaN-gate to 0 before the saturation clamps, matching the interpreter's
-  architectural `FPToFixed(NaN) = 0` (the a64 backend replays the native
-  convert, which already returns 0). The rounding-variant conversions
-  (FCVTNS/…), fixed-point forms and everything saturating stay helpers.
-  The scalar AdvSIMD FP pages inline on AArch64 (x86-64 inlines only where
-  noted): three-same FMULX/FRECPS/FRSQRTS/FABD and its mask compares,
-  pairwise ADDP.d and FADDP (both hosts), the FRECPE/FRSQRTE/FRECPX
-  two-misc page (FRECPX gates on a source NaN in the integer domain — the
-  interpreter raises no flag for it, so an SNaN must not reach the native
-  op), and the S/D by-element forms (x86-64: element load by offset +
-  `mulss`/FMA3, FMULX declined).
+  family — fused through FMA3 231-forms with the addend preloaded, helper
+  without FMA3 — FSQRT/FABS/FNEG/FMOV(+imm, +gpr), FMAX/FMIN(NM) (`maxsd`
+  *is* the interpreter's ternary), FCMP/FCMPE, FCCMP/FCCMPE, FCSEL, every
+  scalar FRINT mode (same FRINTA and RMode rules as the vector forms), and the
+  conversions SCVTF/UCVTF, FCVTZS/FCVTZU and FCVT S↔D. FCVTZS/FCVTZU NaN-gate
+  to 0 before the saturation clamps, matching the interpreter's architectural
+  `FPToFixed(NaN) = 0`. The rounding-variant conversions (FCVTNS/…),
+  fixed-point forms and everything saturating stay helpers. Of the scalar
+  AdvSIMD FP pages, pairwise ADDP.d and FADDP and the S/D by-element forms
+  (element load by offset + `mulss`/FMA3, FMULX declined) inline.
 - **half-precision (FP16)**: the FCVT half↔single/double converts (and
-  FCVTL/FCVTN) inline on the base ISA, always. The half arithmetic surface —
-  scalar and vector FADD/FSUB/FMUL/FDIV, the FMULX/FRECPE/FRSQRTE estimates, the
-  mask compares, and the two-register-misc page — is gated per host: the AArch64
-  backend replays the native FEAT_FP16 instructions (advertised by the
-  FPHP+ASIMDHP HWCAP pair; `cpu_has_fp16`, `A64_JIT_NOFP16` forces the helper),
-  while the x86-64 backend widens each half operand to single through **F16C**,
-  computes, and narrows back (`cpu_has_f16c`, disabled together with the rest of
-  the SSE surface by `A64_JIT_SSE=2`). The AArch64 backend additionally
-  replays vector half FMLA/FMLS (native half `fmla` matches the
-  interpreter's compute-in-double: within half's finite range an addend is
-  never below half a double-ULP of the product, so the 53→11-bit double
-  rounding never diverges), FRECPS/FRSQRTS, FADDP, the FRINT modes (RMode
-  gate as above), the half by-element forms, and the scalar half FRINT and
-  FRECPE/FRSQRTE/FRECPX pages — all x86-64-declined. As with the s/d forms,
-  half `FMAX/FMIN(NM)` and the MIN/MAX-flavored pairwise reductions
-  stay interpreter helpers so ARM's NaN propagation and ±0 ordering are
-  exact.
-
-The AArch64 backend re-emits the guest word itself with the register fields
-renumbered onto the V-register cache's host registers, so its semantics are the
-guest's by construction — including the fused families, the steps and the
-estimates; only the NaN-result (and, for FRINTX/I, rounding-mode) gates wrap
-the replay.
+  FCVTL/FCVTN) inline on the base ISA, always. The half arithmetic surface
+  widens each half operand to single through **F16C**, computes, and narrows
+  back (`cpu_has_f16c`, disabled together with the rest of the SSE surface
+  by `A64_JIT_SSE=2`). As with the s/d forms, half `FMAX/FMIN(NM)`, the
+  MIN/MAX-flavored pairwise reductions and the half FRINT modes stay
+  interpreter helpers.
 
 **Finding what still falls back.** `A64_JIT_STATS=1` (or `=/path/to/file`)
 counts every instruction executed through the `exec_a64` helper and dumps the
@@ -340,8 +292,7 @@ the same pages; the descriptor is closed as soon as both are mapped — guest fd
 neither works — `memfd_create` may itself be seccomp-blocked
 on old Android, which the process-lifetime SIGSYS net turns into `-ENOSYS` —
 `--jit` warns once and the interpreter runs. Any new raw syscall here is subject
-to the same Android Oreo allow-list audit as the rest of the tree. On AArch64 hosts every emitted or patched range is
-flushed with `__builtin___clear_cache` (both views when dual-mapped).
+to the same Android Oreo allow-list audit as the rest of the tree.
 
 ## Testing
 
@@ -357,26 +308,6 @@ flushed with `__builtin___clear_cache` (both views when dual-mapped).
   NaN-gated FMLA.
 - `make test` (interpreter) must stay green: the JIT only adds a run-loop rung
   and leaves the default path untouched.
-- AArch64-host coverage means running `make test-jit` on an AArch64 machine —
-  that is the only configuration in which `backend_a64.c` is compiled in and
-  therefore the only one that executes it (CI job `build + test (aarch64
-  host)`). There, guest programs are built by the system `cc` and the
-  differential oracle is the CPU rather than qemu, so the emitted code is
-  checked against the hardware it was written for. A cross build run under
-  `qemu-aarch64` from an x86 host exercises the same emitter, and qemu executes
-  what it emits faithfully, but the ISA it is emitting *for* is then also
-  qemu's.
-- That run has a second use worth stating outright: **on an AArch64 host the
-  JIT is an oracle for the interpreter.** Wherever the a64 backend replays a
-  native instruction rather than calling a helper — the whole FEAT_FP16 surface,
-  most of the FP arithmetic — a `run_consist.sh` mismatch is the silicon
-  disagreeing with `exec_fpsimd.c`, and the interpreter is as likely to be the
-  wrong side as the JIT. It has been: the subnormal `FRECPE`/`FRSQRTE`
-  normalisation was wrong in all three precisions for as long as it had existed,
-  reachable from x86 only through qemu and never exercised there because the
-  tests reached for round numbers. `A64_JIT_NOFP16=1` splits the two halves
-  apart — if it makes the mismatch go away, the disagreement is in the FP16
-  path, whichever side owns it.
 
 Debug/bisection knobs (all off by default):
 
@@ -395,8 +326,7 @@ Debug/bisection knobs (all off by default):
   slow helper branch — it separates fast-path codegen bugs from the surrounding
   register-sync machinery.
 - `A64_JIT_NOVRA=1` disables the V-register cache (recipes load/store `c->v[]`
-  per op); `A64_JIT_NOFUSE=1` disables D-TLB probe sharing; `A64_JIT_NOFP16=1`
-  (AArch64) forces the half-precision surface through the interpreter helper;
-  `A64_JIT_SSE=2` (x86-64) forces the SSE2-baseline capability answers (which
+  per op); `A64_JIT_NOFUSE=1` disables D-TLB probe sharing;
+  `A64_JIT_SSE=2` forces the SSE2-baseline capability answers (which
   also disables the F16C half-precision path). Each isolates its feature's
   codegen from the rest, and the full suite must pass under every one.

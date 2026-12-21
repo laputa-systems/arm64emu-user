@@ -23,10 +23,7 @@
 #define JIT_INSN_MAX_BYTES  64
 #define JIT_BLOCK_MAX_BYTES (JIT_MAX_BLOCK_INSNS * JIT_INSN_MAX_BYTES + 256)
 
-/* Largest per-thread code cache a host's direct branch can span, in MiB: the
- * exit stubs and the chain patches are plain branches from anywhere in the cache
- * to anywhere else. x86 rel32 covers any size; AArch64's B imm26 reaches
- * +-128 MiB. */
+/* Largest per-thread code cache, in MiB. */
 #define JIT_CACHE_MAX_MB 128
 
 #define JIT_HASH_BITS 14                      /* block table buckets/thread */
@@ -150,21 +147,8 @@ typedef struct JitEnv {
     struct { u64 page; u32 count; } thrash[JIT_THRASH_SLOTS];
 } JitEnv;
 
-/* The AArch64 backend reaches these structs from generated code with
- * immediate-offset forms whose ranges are not checked at emission time:
- * enc_ldr/enc_str build an LDR/STR imm12 scaled by the access size, and the
- * jcache probe folds offsetof(JitEnv, jcache) into an ADD imm12 that it
- * masks to 12 bits — a struct that outgrew the range would not fail to
- * compile, it would silently address the wrong field. Bound them here so
- * adding a member ahead of jcache, or widening CPU, is a build error on
- * every host rather than a miscompile on one. */
-_Static_assert(offsetof(JitEnv, jcache) < 4096,
-               "JitEnv fields before jcache must stay in ADD/LDR imm12 reach");
 _Static_assert(sizeof(struct JCEnt) == 16,
                "the jump cache is indexed by generated code with a shift");
-_Static_assert(offsetof(CPU, v) + 16 * 32 <= 65520 &&
-               offsetof(CPU, icount) <= 32760,
-               "CPU fields generated code touches must stay in imm12 reach");
 
 extern __thread JitEnv g_jit_env;
 
@@ -178,7 +162,7 @@ typedef struct Emit {
     int overflow;
 } Emit;
 
-/* ---- backend surface (backend_x86_64.c / backend_a64.c) ---- */
+/* ---- backend surface (backend_x86_64.c) ---- */
 
 struct IRBlock;
 
