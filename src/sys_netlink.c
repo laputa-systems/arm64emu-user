@@ -1935,7 +1935,7 @@ int nl_maybe_ifreq_ioctl(CPU *c, u32 cmd, u64 arg, u64 *ret)
         int ie = errno;
         fdwin_leave();
         errno = ie;
-        if (idx > 0 && found_nm == NULL) {
+        if (found_nm == NULL) {
             if (idx != 1) { *ret = (u64)(s64) -ENODEV; return 1; }
             strcpy(nm, "lo");                        /* loopback is index 1 */
         }

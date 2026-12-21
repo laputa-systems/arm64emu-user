@@ -749,6 +749,49 @@ else
     skip_build "fixtures/bindlong"
 fi
 
+# ---- unsupported features are reported, and --strict stops on them
+# (self-checking: qemu has no such mode). Each reached feature prints one
+# "unsupported" line on stderr per process however often it is called, and is
+# answered with the kernel's errno for an absent feature; under --strict or
+# A64_STRICT=1 the process exits 70 at the first one. The designed-ENOSYS set
+# stays quiet unless strict. ----
+if [ ! -x tests/fixtures/unsupported.bin ] && [ -n "$AGCC" ]; then
+    "$AGCC" -static -O2 -o tests/fixtures/unsupported.bin \
+        tests/fixtures/unsupported.c $A64_TESTLIBS 2>/dev/null || true
+fi
+if [ -x tests/fixtures/unsupported.bin ]; then
+    check_unsup() {   # check_unsup <label> <want-rc> <want-stdout> <want-lines> <strict-env> <emu args...>
+        local label="$1" wrc="$2" wout="$3" wlines="$4" senv="$5"; shift 5
+        local errf out rc lines
+        errf=$(mktemp)
+        out=$(A64_STRICT="$senv" timeout -k 5 60 "$EMU" "$@" 2>"$errf"); rc=$?
+        lines=$(grep -c 'arm64chroot: unsupported' "$errf")
+        if [ "$rc" = "$wrc" ] && [ "$out" = "$wout" ] && [ "$lines" = "$wlines" ]; then
+            pass=$((pass+1)); echo "PASS unsupported: $label"
+        else
+            fail=$((fail+1))
+            echo "FAIL unsupported: $label (rc=$rc want $wrc, lines=$lines want $wlines)"
+            printf '%s\n' "$out" | head -4 | sed 's/^/     /'
+            head -4 "$errf" | sed 's/^/     /'
+        fi
+        rm -f "$errf"
+    }
+    UB=tests/fixtures/unsupported.bin
+    check_unsup "syscall reported once"  0  $'syscall=-1 errno=38\nsyscall=-1 errno=38\nafter' 1 "" / "$UB" syscall
+    check_unsup "prctl reported once"    0  $'prctl=-1 errno=22\nprctl=-1 errno=22\nafter' 1 "" / "$UB" prctl
+    check_unsup "ioctl reported once"    0  $'ioctl=-1 errno=25\nioctl=-1 errno=25\nafter' 1 "" / "$UB" ioctl
+    check_unsup "designed ENOSYS quiet"  0  $'quiet=-1 errno=38\nquiet=-1 errno=38\nafter' 0 "" / "$UB" quiet
+    check_unsup "openat2 reported once"  0  $'openat2=-1 errno=38\nopenat2=-1 errno=38\nafter' 1 "" / "$UB" openat2
+    check_unsup "strict syscall"         70 "" 1 "" --strict / "$UB" syscall
+    check_unsup "strict prctl"           70 "" 1 "" --strict / "$UB" prctl
+    check_unsup "strict ioctl"           70 "" 1 "" --strict / "$UB" ioctl
+    check_unsup "strict designed ENOSYS" 70 "" 1 "" --strict / "$UB" quiet
+    check_unsup "A64_STRICT=1"           70 "" 1 1 / "$UB" syscall
+    fx_rm "$UB"
+else
+    skip_build "fixtures/unsupported"
+fi
+
 # ---- /dev node listing + --no-dev / --no-proc (self-checking; qemu has no
 # passthrough or synthesis concept). The passthrough /dev nodes now show up in
 # `ls /dev` (getdents dev_inject_dents); --no-dev / --no-proc disable each
@@ -2831,6 +2874,22 @@ check_fixture ptsioctl $'softcar_get0=0\nsoftcar_set1=0 errno=0\nsoftcar_now=1 c
 # output is a real kernel's.
 check_fixture ioctlorder $'pipe_tcsets=-1 errno=25\npipe_tiocswinsz=-1 errno=25\npipe_tiocspgrp=-1 errno=25\nsock_tcsets=-1 errno=25\nclosed_tcsets=-1 errno=9\nclosed_fionbio=-1 errno=9\nopath_tcsets=-1 errno=9\nslave_tiocmset=-1 errno=25\nslave_tiocmbis=-1 errno=25\nslave_tiocpkt=-1 errno=25\nslave_tiocsptlck=-1 errno=25\nslave_tcsets=-1 errno=14\nslave_tiocswinsz=-1 errno=14\nslave_tiocssoftcar=-1 errno=14\nmaster_tiocpkt=-1 errno=14\npipe_fionbio=-1 errno=14\npipe_tcgets=-1 errno=25\nslave_tcgets=-1 errno=14\nslave_tiocgsoftcar=-1 errno=14\nsock_tiocoutq=-1 errno=14\ndone' \
     "A64_TTYIOCTL_FORCE_DENY=1" "denied tier"
+# Setting a clock unprivileged (the kernel's errnos in its order, the clock
+# untouched), tee(2) between pipes, and the pty exclusive-mode ioctls.
+# Self-checking: qemu-user answers several of the clock rows itself. The
+# expected output is a real kernel's.
+# POSIX message queues through the raw syscalls (attributes, priority order,
+# full and empty queues, deadlines, notification registration, unlink), the
+# invalid-index SIOCGIFNAME, chroot's lookup errors ahead of EPERM,
+# remap_file_pages on a private mapping and vmsplice both ways. Self-checking;
+# the expected output is a real kernel's.
+check_fixture posixmq $'open=0\nopen_excl=-1 errno=17\nopen_missing=-1 errno=2\ngetattr=0\nattr: flags_nonblock=1 maxmsg=2 msgsize=16 curmsgs=0\nsend_lo=0\nsend_hi=0\nsend_full=-1 errno=11\nsend_big=-1 errno=90\nsend_prio=-1 errno=22\nsend_bad_ptr=-1 errno=14\nrecv_small=-1 errno=90\nrecv1=4\nrecv1: high prio=9\nrecv2=3\nrecv2: low\nrecv_empty=-1 errno=11\nsetattr_block=0\nold_nonblock=1\nrecv_deadline=-1 errno=110\nrecv_badns=-1 errno=22\nnotify_none=0\nnotify_busy=-1 errno=16\nnotify_clear=0\nnotify_bad=-1 errno=14\nsend_badfd=-1 errno=9\nunlink=0\nunlink_again=-1 errno=2\nifname_0=-1 errno=19\nifname_-1=-1 errno=19\nifname_99999=-1 errno=19\nchroot_missing=-1 errno=2\nchroot_file=-1 errno=20\nchroot_dir=-1 errno=1\nremap_private_anon=-1 errno=22\nremap_prot=-1 errno=22\nvmsplice_to_pipe=8\nvmsplice_from_pipe=7\nfrom_pipe: vm|splic\nvmsplice_not_pipe=-1 errno=9\ndone'
+# recv(MSG_TRUNC) on TCP counts or discards without writing the buffer; the
+# staged bytes used to be copied out as zeros. Self-checking; the expected
+# output is a real kernel's.
+check_fixture tcptrunc $'tcp_peek_trunc=4 buf=a5a5a5a5\ntcp_trunc_from=4 addrlen=0\ntcp_trunc=4 buf=a5a5a5a5\ntcp_read=4 buf=65666768\nudp_trunc=8 buf=61626364\ndone'
+check_fixture fchmodat2 $'file nofollow: 0 mode=600\nfile follow: 0 mode=640\nlink nofollow: errno=95\nlink follow: 0 mode=604\ndangling nofollow: errno=95\ndangling follow: errno=2\nmissing: errno=2\nempty path, no flag: errno=2\nbad flag: errno=22\nO_PATH file, empty path: 0 mode=620\nO_RDONLY file, empty path: 0 mode=644\nO_PATH symlink, empty path: errno=95\nO_PATH symlink, empty path, nofollow: errno=95\nbad fd, empty path: errno=9\nlibc fchmodat nofollow: 0 mode=610\ndone'
+check_fixture settime $'realtime=-1 errno=1\nrealtime_bad_nsec=-1 errno=22\nrealtime_negative=-1 errno=22\nrealtime_null=-1 errno=14\nmonotonic=-1 errno=22\nmonotonic_null=-1 errno=22\nboottime=-1 errno=22\nprocess_cputime=-1 errno=22\nthread_cputime=-1 errno=22\nunknown_clock_99=-1 errno=22\nsettimeofday=-1 errno=1\nsettimeofday_bad_usec=-1 errno=22\nsettimeofday_tz=-1 errno=1\nsettimeofday_bad_tz=-1 errno=1\nsettimeofday_null_null=-1 errno=1\nrealtime_untouched=1\ntee: w=7 t=7 a=teedata/7 b=teedata/7\ntee_from_non-pipe=-1 errno=22\ntiocexcl=0\ntiocgexcl=0\nexcl_state=1\ntiocnxcl=0\nexcl_state_after=0\ntiocexcl_non-tty=-1 errno=25\ndone'
 # AT_EXECFN and comm: the path execve was GIVEN, not the one it resolved to.
 # Through a symlink, a relative path or a script a kernel keeps the name as
 # written; the emulator reported the resolved file's, and uutils' coreutils

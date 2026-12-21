@@ -5,8 +5,10 @@
 #include <signal.h>
 #include <string.h>
 #include <sys/time.h>
+#include <sys/syscall.h>
 #include <sys/timerfd.h>
 #include <time.h>
+#include <unistd.h>
 
 #include "sys.h"
 
@@ -48,6 +50,57 @@ static int clockid_allowed(s32 id) {
     s32 pid = (s32)((u32)~id >> 3);
     if (pid == 0) return 1;                      /* this task */
     return (id & 4 /* PERTHREAD */) ? proctab_has_task(pid) : proctab_has(pid);
+}
+
+/* Linux reads a clock's setter before the timespec (EINVAL, then EFAULT),
+ * and settimeofday(NULL, tz) still reaches the capability check, which libc
+ * wrappers skip, so the host is called through syscall(2). */
+static int settable_clock(s32 clk) {
+    return clk == 0 /*REALTIME*/ || (clk < 0 && clockid_allowed(clk));
+}
+
+/* GTimespec is struct __kernel_timespec. A 32-bit host's plain
+ * SYS_clock_settime takes two 32-bit words, so it uses the time64 call, and
+ * builds the 32-bit pair only for a kernel older than 5.1. settimeofday's
+ * timeval is two longs on every host. */
+SYSDEF(clock_settime) {
+    s32 clk = (s32)a0;
+    if (!settable_clock(clk)) return (u64)(s64)-EINVAL;
+    GTimespec g;
+    if (copy_from_guest(c, &g, a1, sizeof g) < 0) return (u64)(s64)-EFAULT;
+#if defined(SYS_clock_settime64) && __SIZEOF_LONG__ == 4
+    long r = syscall(SYS_clock_settime64, (clockid_t)clk, &g);
+    if (r < 0 && errno == ENOSYS) {
+        if ((s32)g.tv_sec != g.tv_sec) return (u64)(s64)-EOVERFLOW;
+        struct { s32 tv_sec, tv_nsec; } t32 = { (s32)g.tv_sec, (s32)g.tv_nsec };
+        if ((s64)t32.tv_nsec != g.tv_nsec) return (u64)(s64)-EINVAL;
+        r = syscall(SYS_clock_settime, (clockid_t)clk, &t32);
+    }
+#else
+    long r = syscall(SYS_clock_settime, (clockid_t)clk, &g);
+#endif
+    return r < 0 ? host_err() : 0;
+}
+
+SYSDEF(settimeofday) {
+    struct { long tv_sec, tv_usec; } tv;
+    struct timezone tz;
+    if (a0) {
+        s64 g[2];
+        if (copy_from_guest(c, g, a0, sizeof g) < 0) return (u64)(s64)-EFAULT;
+        tv.tv_sec = (long)g[0];
+        tv.tv_usec = (long)g[1];
+        if ((s64)tv.tv_usec != g[1]) return (u64)(s64)-EINVAL;
+        if ((s64)tv.tv_sec != g[0]) return (u64)(s64)-EOVERFLOW;
+    }
+    if (a1) {
+        s32 g[2];
+        if (copy_from_guest(c, g, a1, sizeof g) < 0) return (u64)(s64)-EFAULT;
+        tz.tz_minuteswest = g[0];
+        tz.tz_dsttime = g[1];
+    }
+    long r = syscall(SYS_settimeofday, a0 ? &tv : NULL, a1 ? &tz : NULL);
+    return r < 0 ? host_err() : 0;
 }
 
 SYSDEF(clock_gettime) {

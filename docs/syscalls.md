@@ -16,11 +16,19 @@ typedef u64 (*sysfn)(CPU *c, u64 a0, u64 a1, u64 a2, u64 a3, u64 a4, u64 a5);
 
 Handlers are grouped by area: `sys_file.c`, `sys_mm.c`, `sys_ipc.c`, `sys_proc.c`,
 `sys_sig.c`, `sys_time.c`, `sys_net.c`, `sys_misc.c`. An unregistered number returns `-ENOSYS`
-with a one-shot stderr warning naming it — invaluable during bring-up.
+through `emu_unsupported()` (`syscall.c`), which prints one
+`arm64chroot: unsupported syscall N (name) at pc=…` line per number per process.
+Handlers route what they do not implement through the same call: a `prctl`
+option (`-EINVAL`) and an ioctl command with no table entry (`-ENOTTY`). Under
+`--strict` (or `A64_STRICT=1`) the first such report ends the guest process
+with exit status 70, so a qualification run cannot read an emulator gap as the
+guest's own behavior.
 
 **Designed-ENOSYS set.** Some numbers (`rseq`, `clone3`, `openat2`,
 `io_uring_*`, `statmount`, `close_range`, …) return `-ENOSYS` *silently*: libc
 probes them and falls back, so ENOSYS is the correct emulated answer, not a stub.
+`--strict` reports and stops on these too: a guest that probes and falls back
+runs a path its native run did not.
 
 The `--strace` flag prints one line per syscall in a qemu-compatible format; it is
 the primary bring-up instrument (diff against `qemu-aarch64 -strace`). `--strace-full`
@@ -98,6 +106,26 @@ is not the oracle for most, so the expected block is a native run's):
   `ENOTTY` — and a pointer they cannot copy through (null included) is
   `EFAULT`; they used to be answered on any descriptor, and a fault fell into
   the generic table's `ENOTTY`.
+- `TIOCGPTPEER` opens a pty master's slave by descriptor, its `open(2)` flags
+  translated to the host's `O_*` bits (they differ between arm64 and x86);
+  `SIOCATMARK` (`sockatmark(3)`) is in the table as an int out. Both were
+  missing, so every PTY pair a libc opens through `TIOCGPTPEER` failed
+  `ENOTTY` (`tests/c/ptypeer.c`).
+- `TIOCEXCL`, `TIOCNXCL` and `TIOCGEXCL` (a tty's exclusive mode) are in the
+  table, and `tee(2)` is forwarded to the host. `clock_settime` and
+  `settimeofday` are forwarded after the guest's arguments are read, so the
+  host kernel answers with its own errnos in its own order: a clock with no
+  setter is `EINVAL` before its timespec is read, and an unprivileged caller
+  gets `EPERM`. All five were `ENOSYS` or `ENOTTY` (`tests/fixtures/settime.c`).
+- POSIX message queues (`mq_open`, `mq_unlink`, `mq_timedsend`,
+  `mq_timedreceive`, `mq_notify`, `mq_getsetattr`) are host descriptors and
+  forward to the host's raw syscalls; `mq_notify` takes `SIGEV_NONE` and
+  `SIGEV_SIGNAL` and reports `SIGEV_THREAD` as unsupported. `vmsplice` stages
+  the guest's buffers in a private mapping, so a write to a buffer after it was
+  spliced is not seen by the reader. `remap_file_pages` answers the kernel's
+  `EINVAL` checks and reports rebinding a shared mapping as unsupported.
+  `chroot` checks the caller's privilege after the lookup, and `SIOCGIFNAME`
+  for an index of 0 or less is `ENODEV` (`tests/fixtures/posixmq.c`).
 - The termios2 ioctls — `TCGETS2`, `TCSETS2`, `TCSETSW2`, `TCSETSF2` — are in
   the `ioctl` table beside `TCGETS`/`TCSETS*`, as the 44-byte `struct termios2`
   (the 36-byte termios plus `c_ispeed`/`c_ospeed`, the same layout on every

@@ -6,6 +6,7 @@
  * -ENOSYS set that libcs probe and fall back from). */
 #include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 #include <time.h>
 #include <sys/stat.h>
 
@@ -22,12 +23,12 @@ SYSDEF(readlinkat); SYSDEF(getdents64); SYSDEF(ioctl); SYSDEF(fcntl);
 SYSDEF(dup); SYSDEF(dup3); SYSDEF(pipe2); SYSDEF(getcwd); SYSDEF(chdir);
 SYSDEF(fchdir); SYSDEF(chroot); SYSDEF(mknodat); SYSDEF(mkdirat); SYSDEF(unlinkat); SYSDEF(renameat);
 SYSDEF(renameat2); SYSDEF(symlinkat); SYSDEF(linkat); SYSDEF(ftruncate);
-SYSDEF(fchmod); SYSDEF(fchmodat); SYSDEF(fchownat); SYSDEF(fchown);
+SYSDEF(fchmod); SYSDEF(fchmodat); SYSDEF(fchmodat2); SYSDEF(fchownat); SYSDEF(fchown);
 SYSDEF(utimensat); SYSDEF(fsync); SYSDEF(fdatasync); SYSDEF(sendfile);
 SYSDEF(sync); SYSDEF(syncfs); SYSDEF(readahead);
 SYSDEF(mount); SYSDEF(pivot_root); SYSDEF(seccomp); SYSDEF(umount2);
 SYSDEF(fallocate); SYSDEF(statfs); SYSDEF(fstatfs); SYSDEF(truncate);
-SYSDEF(statx); SYSDEF(ppoll); SYSDEF(pselect6); SYSDEF(splice);
+SYSDEF(statx); SYSDEF(ppoll); SYSDEF(pselect6); SYSDEF(splice); SYSDEF(tee); SYSDEF(vmsplice);
 SYSDEF(copy_file_range); SYSDEF(flock); SYSDEF(faccessat2);
 SYSDEF(sync_file_range); SYSDEF(eventfd2);
 SYSDEF(inotify_init1); SYSDEF(inotify_add_watch); SYSDEF(inotify_rm_watch);
@@ -44,7 +45,9 @@ SYSDEF(mlock); SYSDEF(mlock2); SYSDEF(munlock); SYSDEF(mlockall);
 SYSDEF(shmget); SYSDEF(shmat); SYSDEF(shmdt); SYSDEF(shmctl);
 SYSDEF(semget); SYSDEF(semop); SYSDEF(semtimedop); SYSDEF(semctl);
 SYSDEF(msgget); SYSDEF(msgsnd); SYSDEF(msgrcv); SYSDEF(msgctl);
-SYSDEF(munlockall);
+SYSDEF(munlockall); SYSDEF(remap_file_pages);
+SYSDEF(mq_open); SYSDEF(mq_unlink); SYSDEF(mq_timedsend); SYSDEF(mq_timedreceive);
+SYSDEF(mq_notify); SYSDEF(mq_getsetattr);
 
 /* sys_proc.c */
 SYSDEF(exit); SYSDEF(exit_group); SYSDEF(getpid); SYSDEF(getppid);
@@ -75,7 +78,7 @@ SYSDEF(rt_sigqueueinfo); SYSDEF(rt_tgsigqueueinfo); SYSDEF(pidfd_send_signal);
 SYSDEF(pidfd_open); SYSDEF(pidfd_getfd); SYSDEF(signalfd4);
 
 /* sys_time.c */
-SYSDEF(clock_gettime); SYSDEF(clock_getres); SYSDEF(clock_nanosleep);
+SYSDEF(clock_gettime); SYSDEF(clock_settime); SYSDEF(settimeofday); SYSDEF(clock_getres); SYSDEF(clock_nanosleep);
 SYSDEF(gettimeofday); SYSDEF(nanosleep); SYSDEF(setitimer); SYSDEF(getitimer);
 SYSDEF(timerfd_create); SYSDEF(timerfd_settime); SYSDEF(timerfd_gettime);
 SYSDEF(timer_create); SYSDEF(timer_settime); SYSDEF(timer_gettime);
@@ -133,6 +136,7 @@ static const struct {
     { G_NR_umount2, sys_umount2, "umount2" },
     { G_NR_fchmod, sys_fchmod, "fchmod" },
     { G_NR_fchmodat, sys_fchmodat, "fchmodat" },
+    { G_NR_fchmodat2, sys_fchmodat2, "fchmodat2" },
     { G_NR_fchownat, sys_fchownat, "fchownat" },
     { G_NR_fchown, sys_fchown, "fchown" },
     { G_NR_openat, sys_openat, "openat" },
@@ -154,6 +158,8 @@ static const struct {
     { G_NR_ppoll, sys_ppoll, "ppoll" },
     { G_NR_pselect6, sys_pselect6, "pselect6" },
     { G_NR_splice, sys_splice, "splice" },
+    { G_NR_tee, sys_tee, "tee" },
+    { G_NR_vmsplice, sys_vmsplice, "vmsplice" },
     { G_NR_copy_file_range, sys_copy_file_range, "copy_file_range" },
     { G_NR_readlinkat, sys_readlinkat, "readlinkat" },
     { G_NR_newfstatat, sys_newfstatat, "newfstatat" },
@@ -213,6 +219,13 @@ static const struct {
     { G_NR_munlock, sys_munlock, "munlock" },
     { G_NR_mlockall, sys_mlockall, "mlockall" },
     { G_NR_munlockall, sys_munlockall, "munlockall" },
+    { G_NR_remap_file_pages, sys_remap_file_pages, "remap_file_pages" },
+    { G_NR_mq_open, sys_mq_open, "mq_open" },
+    { G_NR_mq_unlink, sys_mq_unlink, "mq_unlink" },
+    { G_NR_mq_timedsend, sys_mq_timedsend, "mq_timedsend" },
+    { G_NR_mq_timedreceive, sys_mq_timedreceive, "mq_timedreceive" },
+    { G_NR_mq_notify, sys_mq_notify, "mq_notify" },
+    { G_NR_mq_getsetattr, sys_mq_getsetattr, "mq_getsetattr" },
 
     { G_NR_exit, sys_exit, "exit" },
     { G_NR_exit_group, sys_exit_group, "exit_group" },
@@ -288,6 +301,8 @@ static const struct {
     { G_NR_signalfd4, sys_signalfd4, "signalfd4" },
 
     { G_NR_clock_gettime, sys_clock_gettime, "clock_gettime" },
+    { G_NR_clock_settime, sys_clock_settime, "clock_settime" },
+    { G_NR_settimeofday, sys_settimeofday, "settimeofday" },
     { G_NR_clock_getres, sys_clock_getres, "clock_getres" },
     { G_NR_clock_nanosleep, sys_clock_nanosleep, "clock_nanosleep" },
     { G_NR_gettimeofday, sys_gettimeofday, "gettimeofday" },
@@ -345,6 +360,45 @@ static const struct {
 static sysfn table[G_NR_MAX];
 static const char *names[G_NR_MAX];
 
+/* Which (kind, id) pairs this process has reported. The kind is one of a few
+ * string literals, compared by address. Lock-free, because a guest thread may
+ * fork while a sibling reports: a slot is claimed by index, its id written
+ * before its kind is published. A reader that misses a slot still being
+ * written prints the line a second time; a full table prints every time.
+ * Neither drops a report. */
+#define UNSUPPORTED_SLOTS 256
+static const char *unsupported_kind[UNSUPPORTED_SLOTS];
+static u64 unsupported_id[UNSUPPORTED_SLOTS];
+static unsigned unsupported_n;
+
+u64 emu_unsupported(CPU *c, const char *kind, u64 id, const char *name, s64 err) {
+    int strict = c->m->strict, fresh = 1;
+    unsigned n = __atomic_load_n(&unsupported_n, __ATOMIC_ACQUIRE);
+    if (n > UNSUPPORTED_SLOTS) n = UNSUPPORTED_SLOTS;
+    for (unsigned i = 0; i < n; i++)
+        if (__atomic_load_n(&unsupported_kind[i], __ATOMIC_ACQUIRE) == kind &&
+            unsupported_id[i] == id) { fresh = 0; break; }
+    if (fresh) {
+        unsigned slot = __atomic_fetch_add(&unsupported_n, 1, __ATOMIC_ACQ_REL);
+        if (slot < UNSUPPORTED_SLOTS) {
+            unsupported_id[slot] = id;
+            __atomic_store_n(&unsupported_kind[slot], kind, __ATOMIC_RELEASE);
+        }
+    }
+    if (fresh || strict) {
+        fprintf(stderr, "arm64chroot: unsupported %s %llu (0x%llx)%s%s%s at pc=0x%llx%s\n",
+                kind, (unsigned long long)id, (unsigned long long)id,
+                name ? " (" : "", name ? name : "", name ? ")" : "",
+                (unsigned long long)c->pc, strict ? "; --strict: exiting" : "");
+        fflush(stderr);
+    }
+    if (strict) {
+        sys_exit_group(c, A64_EXIT_UNSUPPORTED, 0, 0, 0, 0, 0);
+        _exit(A64_EXIT_UNSUPPORTED);
+    }
+    return (u64)err;
+}
+
 /* Syscalls whose correct emulated behavior IS a silent -ENOSYS: calls libcs
  * probe for and gracefully fall back from, plus everything not meaningfully
  * emulatable in a user-mode chroot (privileged, host-global, or introspection
@@ -352,10 +406,10 @@ static const char *names[G_NR_MAX];
  * — on Android most are seccomp-blocked and would SIGSYS. */
 static const u16 quiet_enosys[] = {
     /* libc probe-and-fallback */
-    G_NR_rseq, G_NR_clone3, G_NR_openat2, G_NR_close_range,
+    G_NR_rseq, G_NR_clone3, G_NR_close_range,
     G_NR_io_uring_setup, G_NR_io_uring_enter, G_NR_io_uring_register,
     G_NR_statmount, G_NR_listmount, G_NR_mseal, G_NR_cachestat,
-    G_NR_futex_waitv, G_NR_epoll_pwait2, G_NR_fchmodat2,
+    G_NR_futex_waitv, G_NR_epoll_pwait2,
     G_NR_process_madvise, G_NR_membarrier /* handled, listed for symmetry */,
     G_NR_futex_wake, G_NR_futex_wait, G_NR_futex_requeue,
     /* mount / namespaces (mount/umount2/chroot are emulated in sys_file.c —
@@ -368,7 +422,7 @@ static const u16 quiet_enosys[] = {
     G_NR_init_module, G_NR_delete_module, G_NR_reboot, G_NR_setdomainname,
     G_NR_swapon, G_NR_swapoff, G_NR_finit_module, G_NR_kexec_file_load,
     /* clock setting */
-    G_NR_clock_settime, G_NR_settimeofday, G_NR_adjtimex, G_NR_clock_adjtime,
+    G_NR_adjtimex, G_NR_clock_adjtime,
     /* security / introspection */
     G_NR_kcmp, G_NR_bpf, G_NR_pkey_mprotect,
     G_NR_io_pgetevents,
@@ -376,7 +430,7 @@ static const u16 quiet_enosys[] = {
     G_NR_map_shadow_stack, G_NR_lsm_get_self_attr, G_NR_lsm_set_self_attr,
     G_NR_lsm_list_modules,
     /* NUMA / memory placement */
-    G_NR_remap_file_pages, G_NR_mbind, G_NR_get_mempolicy, G_NR_set_mempolicy,
+    G_NR_mbind, G_NR_get_mempolicy, G_NR_set_mempolicy,
     G_NR_set_mempolicy_home_node,
 };
 
@@ -389,10 +443,10 @@ static const u16 quiet_enosys[] = {
 static const struct { u16 nr; const char *name; } sysname_extra[] = {
     { G_NR_acct, "acct" }, { G_NR_adjtimex, "adjtimex" }, { G_NR_bpf, "bpf" },
     { G_NR_cachestat, "cachestat" }, { G_NR_clock_adjtime, "clock_adjtime" },
-    { G_NR_clock_settime, "clock_settime" }, { G_NR_clone3, "clone3" },
+    { G_NR_clone3, "clone3" },
     { G_NR_close_range, "close_range" }, { G_NR_delete_module, "delete_module" },
     { G_NR_epoll_pwait2, "epoll_pwait2" }, { G_NR_fanotify_init, "fanotify_init" },
-    { G_NR_fchmodat2, "fchmodat2" }, { G_NR_finit_module, "finit_module" },
+    { G_NR_finit_module, "finit_module" },
     { G_NR_fsconfig, "fsconfig" }, { G_NR_fsmount, "fsmount" },
     { G_NR_fsopen, "fsopen" }, { G_NR_fspick, "fspick" },
     { G_NR_futex_requeue, "futex_requeue" }, { G_NR_futex_wait, "futex_wait" },
@@ -408,23 +462,21 @@ static const struct { u16 nr; const char *name; } sysname_extra[] = {
     { G_NR_lsm_set_self_attr, "lsm_set_self_attr" },
     { G_NR_map_shadow_stack, "map_shadow_stack" }, { G_NR_mbind, "mbind" },
     { G_NR_memfd_secret, "memfd_secret" }, { G_NR_mount_setattr, "mount_setattr" },
-    { G_NR_move_mount, "move_mount" }, { G_NR_mq_open, "mq_open" },
+    { G_NR_move_mount, "move_mount" },
     { G_NR_mseal, "mseal" },
     { G_NR_name_to_handle_at, "name_to_handle_at" }, { G_NR_openat2, "openat2" },
     { G_NR_open_tree, "open_tree" },
     { G_NR_pkey_mprotect, "pkey_mprotect" }, { G_NR_process_madvise, "process_madvise" },
     { G_NR_process_mrelease, "process_mrelease" },
     { G_NR_quotactl, "quotactl" }, { G_NR_reboot, "reboot" },
-    { G_NR_remap_file_pages, "remap_file_pages" },
     { G_NR_restart_syscall, "restart_syscall" }, { G_NR_rseq, "rseq" },
     { G_NR_sched_getattr, "sched_getattr" }, { G_NR_sched_setattr, "sched_setattr" },
     { G_NR_setdomainname, "setdomainname" }, { G_NR_set_mempolicy, "set_mempolicy" },
     { G_NR_set_mempolicy_home_node, "set_mempolicy_home_node" },
-    { G_NR_settimeofday, "settimeofday" },
     { G_NR_statmount, "statmount" },
-    { G_NR_swapoff, "swapoff" }, { G_NR_swapon, "swapon" }, { G_NR_tee, "tee" },
+    { G_NR_swapoff, "swapoff" }, { G_NR_swapon, "swapon" },
     { G_NR_userfaultfd, "userfaultfd" },
-    { G_NR_vhangup, "vhangup" }, { G_NR_vmsplice, "vmsplice" },
+    { G_NR_vhangup, "vhangup" },
 };
 
 static void table_init(void) {
@@ -644,23 +696,18 @@ void syscall_dispatch(CPU *c) {
         g_tls.uaccess = 0;
         as_tlb_block_end();
     } else {
+        /* The designed-ENOSYS set is answered quietly, as a kernel without
+         * the call would; --strict reports and stops on it like any other
+         * unimplemented number, since a guest that probes and falls back is
+         * then running a path the native run did not take. */
         int quiet = 0;
         for (size_t i = 0; i < sizeof quiet_enosys / sizeof quiet_enosys[0]; i++)
             if (quiet_enosys[i] == nr) { quiet = 1; break; }
-        if (!quiet) {
-            /* One line per syscall number per process. The test and the mark
-             * are one atomic step: guest threads share this table, and a plain
-             * read-modify-write of it is a data race -- two threads printing
-             * the same line is the harmless outcome, one losing the other's
-             * mark is the one that makes the trace repeat forever. */
-            static char warned[G_NR_MAX];
-            if (nr < G_NR_MAX &&
-                !__atomic_test_and_set(&warned[nr], __ATOMIC_RELAXED)) {
-                fprintf(stderr, "arm64chroot: unimplemented syscall %llu at pc=0x%llx\n",
-                        (unsigned long long)nr, (unsigned long long)c->pc);
-            }
-        }
-        ret = (u64)(s64)-ENOSYS;
+        if (quiet && !m->strict)
+            ret = (u64)(s64)-ENOSYS;
+        else
+            ret = emu_unsupported(c, "syscall", nr,
+                                  nr < G_NR_MAX ? names[nr] : NULL, -ENOSYS);
     }
 
     /* ptrace syscall-exit stop: publish the result in x0 so the tracer's

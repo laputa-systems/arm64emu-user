@@ -450,6 +450,9 @@ struct Machine {
     /* Flags */
     int strace;               /* -strace */
     int strace_full;          /* --strace-full: decode pathname args in the trace */
+    u8 strict;                /* --strict / A64_STRICT=1: an unsupported syscall,
+                               * sub-operation or ioctl ends the guest process
+                               * (emu_unsupported) instead of answering it */
     int link2symlink;         /* -link2symlink: emulate hardlinks with tracked
                                * symlinks where the host forbids link() (Android) */
     u8 shared_proc;           /* -shared-proc: back the guest-PID registry with a

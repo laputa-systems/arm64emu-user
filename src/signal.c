@@ -3895,6 +3895,7 @@ static int sc_restart_wanted(CPU *c, unsigned saflags) {
     case G_NR_wait4: case G_NR_waitid:
     case G_NR_ioctl: case G_NR_fcntl: case G_NR_flock:
     case G_NR_tee: case G_NR_vmsplice: case G_NR_getrandom:
+    case G_NR_mq_timedsend: case G_NR_mq_timedreceive:
         return sa_restart;
     default:
         return 0;

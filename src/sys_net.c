@@ -25,6 +25,7 @@
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <netinet/in.h>   /* IPPROTO_TCP */
 #include <linux/filter.h>    /* sock_fprog/sock_filter (SO_ATTACH_FILTER) */
 #include <linux/netlink.h>   /* AF_NETLINK, NETLINK_ROUTE, NETLINK_AUDIT */
 
@@ -440,6 +441,12 @@ SYSDEF(sendto) {
     return e;
 }
 
+static int sock_is_tcp(int fd) {
+    int proto = 0;
+    socklen_t pl = sizeof proto;
+    return getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &proto, &pl) == 0 && proto == IPPROTO_TCP;
+}
+
 SYSDEF(recvfrom) {
     /* A fake netlink socket with a reply waiting is answered here; with none it
      * falls through, so the read waits on the (always empty) substitute socket
@@ -479,16 +486,20 @@ SYSDEF(recvfrom) {
         n = recvmsg((int)a0, &mh, (int)a3);
         sl = mh.msg_namelen;
     }
-    u64 e = xfer_finish(c, &x, n);
+    /* TCP's MSG_TRUNC discards (or, with MSG_PEEK, counts) without writing the
+     * buffer, so the staged bytes the host never wrote must not be copied out. */
+    int tcp_trunc = n > 0 && ((int)a3 & MSG_TRUNC) && sock_is_tcp((int)a0);
+    u64 e = xfer_finish(c, &x, tcp_trunc ? 0 : n);
     if ((s64)e < 0) return e;
     /* Turn the refusal of a request against a faked network namespace into the
      * kernel's own ack, before the guest sees the reply. MSG_TRUNC reports the
      * untruncated length, so clamp to what the buffer actually holds. */
-    if (n > 0) nlr_fix_gvec(c, (int)a0, &g, 1, (size_t)n < room ? (size_t)n : room,
-                            (int)a3 & MSG_PEEK);
+    if (n > 0 && !tcp_trunc)
+        nlr_fix_gvec(c, (int)a0, &g, 1, (size_t)n < room ? (size_t)n : room,
+                     (int)a3 & MSG_PEEK);
     u64 ae = addr_out(c, a4, a5, &ss, sl, 1);
     if ((s64)ae < 0) return ae;
-    return e;
+    return tcp_trunc ? (u64)n : e;
 }
 
 SYSDEF(shutdown) {

@@ -3292,6 +3292,10 @@ static const IoctlEnt ioctl_tab[] = {
     { 0x541B /*FIONREAD*/,   4, 1, IOK_FILE },
     { 0x5421 /*FIONBIO*/,    4, 2, IOK_FILE },
     { 0x5422 /*TIOCNOTTY*/,  0, 0, IOK_TTY },
+    { 0x8905 /*SIOCATMARK*/, 4, 1, IOK_FILE },   /* sockatmark(3); ENOTTY off a socket */
+    { 0x540C /*TIOCEXCL*/,   0, 0, IOK_TTY },     /* exclusive mode on, off, and its state */
+    { 0x540D /*TIOCNXCL*/,   0, 0, IOK_TTY },
+    { 0x80045440 /*TIOCGEXCL*/, 4, 1, IOK_TTY },
     { 0x5451 /*FIOCLEX*/,    0, 0, IOK_FD },
     { 0x5450 /*FIONCLEX*/,   0, 0, IOK_FD },
     { 0x80045430 /*TIOCGPTN*/, 4, 1, IOK_TTY },
@@ -3967,18 +3971,18 @@ SYSDEF(ioctl) {
     if (cmd == TC_GETS2 || cmd == TC_SETS2 || cmd == TC_SETSW2 || cmd == TC_SETSF2)
         return tty_termios2(c, (int)a0, cmd, a2);
     if (cmd == TC_GSID) return tty_tiocgsid(c, (int)a0, a2);
+    /* TIOCGPTPEER (Linux 4.13): open the slave of the pty master a0 without a
+     * path lookup, returning the new descriptor. The argument is open(2)
+     * flags by value, whose O_* bits differ between arm64 and the host. A
+     * descriptor that is no master is the kernel's answer (ENOTTY). */
+    if (cmd == 0x5441 /*TIOCGPTPEER*/) {
+        int r = ioctl((int)a0, 0x5441, (unsigned long)(unsigned)oflags_g2h((int)a2));
+        return r < 0 ? host_err() : (u64)r;
+    }
     const IoctlEnt *e = NULL;
     for (size_t i = 0; i < sizeof ioctl_tab / sizeof ioctl_tab[0]; i++)
         if (ioctl_tab[i].cmd == cmd) { e = &ioctl_tab[i]; break; }
-    if (!e) {
-        static u32 warned[32];
-        static int nwarned;
-        for (int i = 0; i < nwarned; i++)
-            if (warned[i] == cmd) return (u64)(s64)-ENOTTY;
-        if (nwarned < 32) warned[nwarned++] = cmd;
-        fprintf(stderr, "arm64chroot: unhandled ioctl 0x%x\n", cmd);
-        return (u64)(s64)-ENOTTY;
-    }
+    if (!e) return emu_unsupported(c, "ioctl", cmd, NULL, -ENOTTY);
     if (e->size == 0) {
         /* The argument is the guest's 64-bit word, and a 32-bit host takes 32.
          * A word that does not fit is one none of these commands takes for a
@@ -4418,11 +4422,11 @@ static int mnt_operand(CPU *c, u64 va, unsigned rflags, PathPin *pin,
  * current namespace (honoring any existing chroot, so nesting composes) to a
  * canonical namespace-absolute path stored in m->chroot_base; subsequent
  * absolute paths, "..", and absolute symlinks re-root there (path.c). Gated on
- * fake-root, matching the kernel's CAP_SYS_CHROOT. Per POSIX, cwd is NOT changed
+ * fake-root, matching the kernel's CAP_SYS_CHROOT, which it checks after the
+ * lookup (ENOENT and ENOTDIR come first). Per POSIX, cwd is NOT changed
  * (the classic footgun: programs do chroot(x); chdir("/")). */
 SYSDEF(chroot) {
     struct Machine *m = c->m;
-    if (!fake_root(m)) return (u64)(s64)-EPERM;
     PathPin pin;
     char canon[PATH_MAX];
     int r = mnt_operand(c, a0, 0, &pin, canon, NULL);
@@ -4433,6 +4437,7 @@ SYSDEF(chroot) {
     path_unpin(&pin);
     if (sr < 0) return e;
     if (!S_ISDIR(st.st_mode)) return (u64)(s64)-ENOTDIR;
+    if (!fake_root(m)) return (u64)(s64)-EPERM;
     croot_set(m, canon);
     return 0;
 }
@@ -5052,31 +5057,84 @@ SYSDEF(fchmod) {
     return chattr_result(c->m, fchmod((int)a0, (mode_t)a1));
 }
 
-SYSDEF(fchmodat) {
-    PathPin pin;
-    int r = resolve_pin(c, (int)(s32)a0, a1, 0, &pin, NULL);
-    if (r < 0) return (u64)(s64)r;
-    if (host_ro(c->m, pin.host)) { path_unpin(&pin); return (u64)(s64)-EROFS; }
+/* chmod of a pinned path: the common tail of fchmodat and fchmodat2. Takes
+ * ownership of `pin`. `nofollow`: the final component was pinned without
+ * following it, and a symlink there is refused the way notify_change refuses
+ * every symlink inode since Linux 6.6 -- EOPNOTSUPP, after the mount's EROFS
+ * and before any permission check. */
+static u64 chmod_pinned(CPU *c, PathPin *pin, u64 mode, int nofollow) {
+    PathPin p = *pin;
+    if (host_ro(c->m, p.host)) { path_unpin(&p); return (u64)(s64)-EROFS; }
+    if (nofollow) {
+        struct stat st;
+        if (fstatat(p.dfd, p.name, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(st.st_mode)) {
+            path_unpin(&p);
+            return (u64)(s64)-EOPNOTSUPP;
+        }
+    }
     /* The path spelling of one of our own fds: same object, same answer as
      * fchmod above, and on the host this exists for the path form is refused
      * as flatly as the fd one. */
     if (mfd_chmod_blocked()) {
-        int ofd = proc_own_fd_path(pin.host);
-        if (ofd >= 0 && mfd_chmod_hold(c->m, ofd, (u32)a2)) {
-            path_unpin(&pin);
+        int ofd = proc_own_fd_path(p.host);
+        if (ofd >= 0 && mfd_chmod_hold(c->m, ofd, (u32)mode)) {
+            path_unpin(&p);
             return 0;
         }
     }
-    /* As truncate: fchmodat's AT_SYMLINK_NOFOLLOW is ENOTSUP on Linux, so the
+    /* As truncate: the host's fchmodat has no AT_SYMLINK_NOFOLLOW, so the
      * final component is pinned and reached through its own descriptor. */
-    int ffd = path_pin_final(&pin);
-    path_unpin(&pin);
+    int ffd = path_pin_final(&p);
+    path_unpin(&p);
     if (ffd < 0) return (u64)(s64)ffd;
     char spell[PATH_MAX];
     path_fd_spell(ffd, spell);
-    u64 ret = chattr_result(c->m, chmod(spell, (mode_t)a2));
+    u64 ret = chattr_result(c->m, chmod(spell, (mode_t)mode));
     path_unpin_final(ffd);
     return ret;
+}
+
+SYSDEF(fchmodat) {
+    PathPin pin;
+    int r = resolve_pin(c, (int)(s32)a0, a1, 0, &pin, NULL);
+    if (r < 0) return (u64)(s64)r;
+    return chmod_pinned(c, &pin, a2, 0);
+}
+
+/* fchmodat2 (Linux 6.6): fchmodat with flags. AT_SYMLINK_NOFOLLOW names the
+ * final component itself, which for a symlink is EOPNOTSUPP (chmod_pinned);
+ * AT_EMPTY_PATH with an empty name names dirfd, an O_PATH descriptor
+ * included, which fchmod(2) itself refuses. Emulated rather than forwarded,
+ * so a host whose seccomp policy predates the call never sees it. */
+SYSDEF(fchmodat2) {
+    unsigned gf = (unsigned)a3;
+    if (gf & ~(G_AT_SYMLINK_NOFOLLOW | G_AT_EMPTY_PATH)) return (u64)(s64)-EINVAL;
+    int dirfd = (int)(s32)a0;
+    if (gf & G_AT_EMPTY_PATH) {
+        char gpath[PATH_MAX];
+        long n = copy_str_from_guest(c, gpath, a1, sizeof gpath);
+        if (n < 0) return (u64)(s64)n;
+        if (n == 0) {
+            struct stat st;
+            if (fstat(dirfd, &st) < 0) return host_err();   /* EBADF */
+            if (fd_ro(c->m, dirfd)) return (u64)(s64)-EROFS;
+            if (S_ISLNK(st.st_mode)) return (u64)(s64)-EOPNOTSUPP;
+            int fl = fcntl(dirfd, F_GETFL);
+            if (fl >= 0 && !(fl & O_PATH))
+                return sys_fchmod(c, (u64)(u32)dirfd, a2, 0, 0, 0, 0);
+            char spell[PATH_MAX];
+            path_fd_spell(dirfd, spell);
+            return chattr_result(c->m, chmod(spell, (mode_t)a2));
+        }
+    }
+    int nofollow = (gf & G_AT_SYMLINK_NOFOLLOW) != 0;
+    PathPin pin;
+    int r = resolve_pin(c, dirfd, a1, nofollow ? PATH_NOFOLLOW_LAST : 0, &pin, NULL);
+    if (r < 0) return (u64)(s64)r;
+    /* An emulated hardlink is a symlink only on the host: its mode is the
+     * file's (l2s_deref_pin), as for lchown. */
+    if (nofollow) l2s_deref_pin(c->m, &pin);
+    return chmod_pinned(c, &pin, a2, nofollow);
 }
 
 SYSDEF(fchownat) {
@@ -5886,6 +5944,84 @@ SYSDEF(splice) {
     if (inp)  { s64 g = in_off;  if (copy_to_guest(c, a1, &g, 8) < 0) return (u64)(s64)-EFAULT; }
     if (outp) { s64 g = out_off; if (copy_to_guest(c, a3, &g, 8) < 0) return (u64)(s64)-EFAULT; }
     return (u64)n;
+}
+
+SYSDEF(tee) {
+    /* tee(fd_in, fd_out, len, flags): duplicates pipe contents between two
+     * pipes, consuming nothing. Guest fd == host fd and SPLICE_F_* are
+     * arch-generic, so it forwards like splice; the host answers EINVAL for
+     * a descriptor that is no pipe. */
+    if (mfd_write_denied(c, (int)a1)) return (u64)(s64)-EPERM;
+    size_t len = rw_count(a2);
+    ssize_t n;
+#ifdef __BIONIC__
+    n = syscall(SYS_tee, (int)a0, (int)a1, len, (unsigned)a3);
+#else
+    n = tee((int)a0, (int)a1, len, (unsigned)a3);
+#endif
+    return n < 0 ? host_err() : (u64)n;
+}
+
+/* vmsplice(fd, iov, nr_segs, flags): the guest's buffers are not host
+ * memory, so they are staged in a private anonymous mapping and the host's
+ * vmsplice runs on that. Toward a pipe the kernel takes references to the
+ * staged pages, which outlive the munmap, so a guest write to its buffer
+ * after the call is not seen by the reader as it can be natively; from a pipe
+ * the bytes are copied back out. The kernel picks the direction by the
+ * descriptor's mode. */
+#define VMSPLICE_STAGE_MAX ((size_t)1 << 20)
+SYSDEF(vmsplice) {
+    u64 nseg = a2;
+    if (nseg > 1024 /*UIO_MAXIOV*/) return (u64)(s64)-EINVAL;
+    int fl = fcntl((int)a0, F_GETFL);
+    if (fl < 0) return host_err();
+    int to_pipe = (fl & O_ACCMODE) != O_RDONLY;
+    if (to_pipe && mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;
+    struct { u64 base, len; } gv[64];
+    size_t total = 0;
+    for (u64 i = 0; i < nseg && i < 64; i++) {
+        if (copy_from_guest(c, &gv[i], a1 + i * 16, 16) < 0) return (u64)(s64)-EFAULT;
+        if ((s64)gv[i].len < 0) return (u64)(s64)-EINVAL;
+        total += gv[i].len;
+    }
+    if (nseg > 64) return emu_unsupported(c, "vmsplice iovec count", nseg, NULL, -EINVAL);
+    if (total > VMSPLICE_STAGE_MAX) total = VMSPLICE_STAGE_MAX;
+    if (total == 0) {
+        long r = syscall(SYS_vmsplice, (int)a0, NULL, 0, (unsigned)a3);
+        return r < 0 ? host_err() : (u64)r;
+    }
+    long hps = sysconf(_SC_PAGESIZE);
+    size_t maplen = (total + (size_t)hps - 1) & ~((size_t)hps - 1);
+    u8 *stage = mmap(NULL, maplen, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (stage == MAP_FAILED) return (u64)(s64)-ENOMEM;
+    size_t have = 0;
+    if (to_pipe) {
+        for (u64 i = 0; i < nseg && have < total; i++) {
+            size_t n = gv[i].len < total - have ? gv[i].len : total - have;
+            if (n && copy_from_guest(c, stage + have, gv[i].base, n) < 0) break;
+            have += n;
+        }
+        if (have == 0) { munmap(stage, maplen); return (u64)(s64)-EFAULT; }
+    } else {
+        have = total;
+    }
+    struct iovec hv = { stage, have };
+    long r = syscall(SYS_vmsplice, (int)a0, &hv, 1, (unsigned)a3);
+    int e = errno;
+    u64 ret = r < 0 ? (u64)(s64)-e : (u64)r;
+    if (!to_pipe && r > 0) {
+        size_t off = 0;
+        for (u64 i = 0; i < nseg && off < (size_t)r; i++) {
+            size_t n = gv[i].len < (size_t)r - off ? gv[i].len : (size_t)r - off;
+            if (n && copy_to_guest(c, gv[i].base, stage + off, n) < 0) {
+                ret = off ? (u64)off : (u64)(s64)-EFAULT;
+                break;
+            }
+            off += n;
+        }
+    }
+    munmap(stage, maplen);
+    return ret;
 }
 
 SYSDEF(copy_file_range) {

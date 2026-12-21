@@ -1331,3 +1331,21 @@ SYSDEF(munlockall) {
     as_unlock();
     return 0;
 }
+
+/* The kernel's emulation (mm/mmap.c): prot must be 0, the page-rounded range
+ * and pgoff must not wrap, and the start must lie in a shared mapping; each
+ * failure is EINVAL. Rebinding pages of a shared mapping is not modelled. */
+SYSDEF(remap_file_pages) {
+    (void)a4; (void)a5;
+    u64 start = a64_untag(a0) & ~(u64)GUEST_PAGE_MASK;
+    u64 size = a1 & ~(u64)GUEST_PAGE_MASK;
+    if (a2) return (u64)(s64)-EINVAL;
+    if (start + size <= start) return (u64)(s64)-EINVAL;
+    if (a3 + (size >> 12) < a3) return (u64)(s64)-EINVAL;
+    as_lock();
+    const Region *r = as_find_region(&c->m->as, start);
+    int shared = r && (r->shared || r->anon_shm);
+    as_unlock();
+    if (!shared) return (u64)(s64)-EINVAL;
+    return emu_unsupported(c, "remap_file_pages of a shared mapping", 0, NULL, -EINVAL);
+}
