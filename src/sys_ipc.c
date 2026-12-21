@@ -525,21 +525,11 @@ void shm_detach_all(struct Machine *m) {
  * A queue descriptor is a host descriptor (guest fd == host fd), so these are
  * forwarded to the host's raw syscalls: libc wrappers strip the name's leading
  * '/', which the guest's libc has already done. O_CREAT is 0100 on both
- * sides. struct mq_attr is eight longs in the kernel ABI, 32 bits each on a
- * 32-bit host, and the guest's timeout, a GTimespec, is struct
- * __kernel_timespec: a 32-bit host's plain mq_timed* calls take two 32-bit
- * words instead, so it uses the time64 calls. */
+ * sides. struct mq_attr is eight longs in the kernel ABI, and the guest's
+ * timeout, a GTimespec, is struct __kernel_timespec. */
 #define HARD_MSGSIZEMAX (16u << 20)
 
 typedef struct { long mq_flags, mq_maxmsg, mq_msgsize, mq_curmsgs, reserved[4]; } HostMqAttr;
-
-#if defined(SYS_mq_timedsend_time64) && __SIZEOF_LONG__ == 4
-#define HOST_MQ_TIMEDSEND SYS_mq_timedsend_time64
-#define HOST_MQ_TIMEDRECEIVE SYS_mq_timedreceive_time64
-#else
-#define HOST_MQ_TIMEDSEND SYS_mq_timedsend
-#define HOST_MQ_TIMEDRECEIVE SYS_mq_timedreceive
-#endif
 
 static int mq_attr_in(CPU *c, u64 va, HostMqAttr *h) {
     s64 g[8];
@@ -599,7 +589,7 @@ SYSDEF(mq_timedsend) {
         if (!buf) return (u64)(s64)-ENOMEM;
         if (copy_from_guest(c, buf, a1, len) < 0) { free(buf); buf = NULL; }
     }
-    long r = syscall(HOST_MQ_TIMEDSEND, (int)a0, buf, len, (unsigned)a3, tp);
+    long r = syscall(SYS_mq_timedsend, (int)a0, buf, len, (unsigned)a3, tp);
     int e = errno;
     free(buf);
     errno = e;
@@ -616,7 +606,7 @@ SYSDEF(mq_timedreceive) {
     char *buf = len ? malloc(len) : NULL;
     if (len && !buf) return (u64)(s64)-ENOMEM;
     unsigned prio = 0;
-    long r = syscall(HOST_MQ_TIMEDRECEIVE, (int)a0, buf, (size_t)a2 < len ? (size_t)a2 : len,
+    long r = syscall(SYS_mq_timedreceive, (int)a0, buf, (size_t)a2 < len ? (size_t)a2 : len,
                      a3 ? &prio : NULL, tp);
     if (r < 0) {
         int e = errno;

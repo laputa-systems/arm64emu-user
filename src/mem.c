@@ -55,10 +55,9 @@ __thread FetchCache g_fcache;
  * every thread's cached translations at their next access. */
 #define DTLB_BITS 10                       /* 1024 entries x 16 B = 16 KB/thread */
 #define DTLB_SIZE (1u << DTLB_BITS)
-/* 16 bytes on every host: the JIT's inline probe turns the index into a byte
- * offset with a shift (and, on x86, a scaled-index addressing mode), so an
- * entry that shrank to 12 on ILP32 would need a multiply in the hot path. */
-typedef struct { u64 page; uintptr_t pte; A64_HOST_PTRPAD } DTlbEntry;
+/* 16 bytes: the JIT's inline probe turns the index into a byte offset with a
+ * scaled-index addressing mode. */
+typedef struct { u64 page; uintptr_t pte; } DTlbEntry;
 static __thread DTlbEntry g_dtlb[DTLB_SIZE];
 static __thread unsigned long g_dtlb_gen;  /* generation g_dtlb reflects; 0 = flushed */
 static unsigned long g_as_gen = 1;         /* never 0; word-sized: lock-free on ILP32 */

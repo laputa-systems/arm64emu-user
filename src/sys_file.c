@@ -545,7 +545,6 @@ int xfer_begin(CPU *c, int fd, const GIovec *seg, int nseg, int to_guest,
     for (int i = 0; i < nseg; i++) want += (size_t)seg[i].iov_len;
     /* A buffer that is no user memory at all (sys.h, XferCut.denied). */
     if (cut && cut->denied) {
-#if UINTPTR_MAX > 0xffffffffu
         /* One iovec at the top of the host's address space, which its
          * access_ok refuses whatever the length, so the host answers in the
          * kernel's own order -- nothing lent, nothing staged. */
@@ -554,19 +553,6 @@ int xfer_begin(CPU *c, int fd, const GIovec *seg, int nseg, int to_guest,
         x->iov1.iov_len = want + cut->seg + cut->after;
         x->n = 1;
         return 0;
-#else
-        /* An ILP32 process on a 64-bit kernel -- the 32-bit build under
-         * x86-64, an armv7 build on an arm64 phone -- has no address the
-         * host's access_ok refuses, and one it does not map would be faulted
-         * on only after the file had been waited on. So the kernel's order is
-         * kept here: the descriptor's own EBADF (none, not open that way, an
-         * O_PATH one), then EFAULT. */
-        int fl = fcntl(fd, F_GETFL);
-        if (fl < 0) return -EBADF;
-        int am = fl & O_ACCMODE;
-        if ((fl & O_PATH) || am == (to_guest ? O_WRONLY : O_RDONLY)) return -EBADF;
-        return -EFAULT;
-#endif
     }
     size_t fault = cut ? cut->seg + cut->after : 0;
     int split = -1;
