@@ -180,12 +180,6 @@ issues disabled, and posting any of them needs the owner's consent.
   tool the minimal rootfs lacks; 21 need triage. The 15 Crabc tests are the
   classes listed above. The only features reported unsupported were
   `openat2` and `prctl(PR_SET_PTRACER)`.
-- `ptrace: siginfo` sometimes times out under the interpreter (rc=124, the
-  suite's 30-second limit). It happened on PR #10's clang job (run
-  50783844683), and the same tree passed under `--jit`. On a native aarch64
-  host, main a23a672's static musl build timed out once in 240 runs (8
-  parallel loops, interpreter). Next step: catch a hung run and read where
-  the tracer and the tracee are waiting.
 - CI no longer runs `make test32-jit`. At the fork point the `sigtramp`
   fixture, which floods a thread with 20,000 signals, takes 34 minutes under
   the i686 interpreter and did not finish in 107 minutes under the i686 JIT,
