@@ -23,7 +23,7 @@ permissions:
 jobs:
   build-test:
     name: build + test (x86_64 host)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -145,7 +145,7 @@ jobs:
   # green" — and for three FPSR bugs it wasn't. Cheap to keep honest: one job.
   build-test-clang:
     name: build + test (clang)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
