@@ -53,7 +53,12 @@ static pid_t child(void) {
         struct sigaction sa;
         memset(&sa, 0, sizeof sa);
         sa.sa_sigaction = on_sig;
-        sa.sa_flags = SA_SIGINFO | SA_RESTART;
+        /* SA_NODEFER: the tracer sends the next signal as soon as it has read
+         * a handler's report, which may be before that handler returns. A
+         * substitute the tracee blocks is requeued and stopped for again
+         * (ptrace_signal), and the tracer, reading the pipe, never waits for
+         * that stop. */
+        sa.sa_flags = SA_SIGINFO | SA_RESTART | SA_NODEFER;
         sigaction(SIGUSR1, &sa, NULL);
         sigaction(SIGUSR2, &sa, NULL);
         for (;;) nap(5);
