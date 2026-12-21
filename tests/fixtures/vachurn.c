@@ -63,8 +63,13 @@ int main(int argc, char **argv) {
         }
         pthread_attr_destroy(&at);
         if (!made) { printf("no threads\n"); return 1; }
-        usleep(100000);   /* let them all reach pause() */
     }
+    /* Lets parked threads reach pause(), and lets both runs of the
+     * comparison pay the same startup cost: on GitHub's ubuntu-24.04 runners
+     * the first 8 MB of the emulator's shared process registry becomes
+     * resident within 50 ms of start, after a 100-mapping run has exited but
+     * during a 1000-mapping one. */
+    usleep(100000);
 
     for (long i = 0; i < n; i++) {
         void *p = mmap(NULL, chunk, PROT_READ | PROT_WRITE,
