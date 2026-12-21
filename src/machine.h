@@ -1127,6 +1127,18 @@ void exec_close_image(int fd);
  * multicall binary made of hardlinks (uutils' coreutils) checks that the last
  * component of /proc/self/exe is the utility it was run as. */
 #define PATH_STOP_AT_L2S   4
+/* openat2's RESOLVE_* rules (sys_file.c). PATH_BENEATH answers EXDEV to any
+ * step out of the starting directory: an absolute path or symlink, a ".." above
+ * it, a magic link. PATH_IN_ROOT makes the starting directory the root that
+ * absolute names re-root at and ".." stops at; a magic link is EXDEV there too.
+ * PATH_NO_SYMLINKS answers ELOOP to any symlink the walk would follow and
+ * PATH_NO_MAGICLINKS to a /proc magic link. PATH_NO_XDEV answers EXDEV to a
+ * step onto another mount. */
+#define PATH_BENEATH        8
+#define PATH_IN_ROOT       16
+#define PATH_NO_SYMLINKS   32
+#define PATH_NO_MAGICLINKS 64
+#define PATH_NO_XDEV      128
 int path_resolve(struct Machine *m, int dirfd, const char *gpath,
                  unsigned flags, char *host_out, char *canon_out);
 
