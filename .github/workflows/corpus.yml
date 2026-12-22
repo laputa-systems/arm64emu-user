@@ -72,6 +72,9 @@ jobs:
         with:
           name: native-results
           path: out/native
+      - name: Check comparison logic
+        if: always()
+        run: sh tests/run_corpus_compare.sh
       - name: Compare
         if: always()
         run: sh bench/corpus/compare.sh out/native out/chroot >> "$GITHUB_STEP_SUMMARY"

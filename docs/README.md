@@ -12,6 +12,7 @@ top-level [`README.md`](../README.md).
 | [syscalls.md](syscalls.md) | The syscall dispatcher, ABI, LP64↔host struct marshalling, rootfs path containment, and `--fake-id` mode. |
 | [signals-and-processes.md](signals-and-processes.md) | Guest signal delivery, job control, and the `fork`/`vfork`/`execve`/threads process model. |
 | [portability-and-pitfalls.md](portability-and-pitfalls.md) | Host portability (ARM64/x86-64) and a catalog of subtle bugs and the lessons behind them. |
+| [corpus.md](corpus.md) | The corpus comparison baseline: format, failure rules, and how to update it. |
 
 ## One-paragraph summary
 
