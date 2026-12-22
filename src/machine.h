@@ -172,10 +172,12 @@ struct Machine {
      * what the rest of the emulator has to consult instead of "is there more
      * than one thread". Cleared if de_thread later hands it a new image. */
     u8  leader_parked;
-    /* Exit status the process will carry out, rewritten by every exit(2) and
-     * set outright by exit_group. Measured against the kernel: with no
-     * exit_group involved the parent sees the code of whichever thread exits
-     * *last*, not the leader's. */
+    /* Exit status the process will carry out, in the low 8 bits. Every exit(2)
+     * rewrites it until the first exit_group, which stores its own code with
+     * GROUP_EXIT_SET; nothing changes it after that. Measured against the
+     * kernel: with no exit_group involved the parent sees the code of whichever
+     * thread exits *last*, not the leader's. */
+#define GROUP_EXIT_SET 0x100
     int group_exit_code;
     /* This process's children forked with an exit signal other than SIGCHLD
      * (sys_proc.c, "clone children"): a shared page each such child enters
