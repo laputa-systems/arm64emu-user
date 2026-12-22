@@ -23,14 +23,17 @@
 #define JIT_INSN_MAX_BYTES  64
 #define JIT_BLOCK_MAX_BYTES (JIT_MAX_BLOCK_INSNS * JIT_INSN_MAX_BYTES + 256)
 
-/* Largest per-thread code cache, in MiB. */
+/* Per-thread code cache, in MiB: the default, and the largest A64_JIT_MB may
+ * ask for. The default holds the working set of a large Rust test runner
+ * (about 120k blocks, 80 MiB); a smaller cache flushed it again and again. */
+#define JIT_CACHE_DEFAULT_MB 128
 #define JIT_CACHE_MAX_MB 128
 
-#define JIT_HASH_BITS 14                      /* block table buckets/thread */
+#define JIT_HASH_BITS 16                      /* block table buckets/thread */
 #define JIT_HASH_SIZE (1u << JIT_HASH_BITS)
 #define JIT_PAGE_BITS 12                      /* page->blocks index buckets */
 #define JIT_PAGE_TBL  (1u << JIT_PAGE_BITS)
-#define JIT_MAX_BLOCKS 65536                  /* arena cap; full -> flush */
+#define JIT_MAX_BLOCKS 262144                 /* arena cap; full -> flush */
 #define JIT_MAX_FIXUPS (2 * JIT_MAX_BLOCKS)   /* bus-fault fixups; full -> stop
                                                * recording (those faults stay
                                                * fatal, nothing else changes) */
@@ -70,6 +73,16 @@ typedef struct JEdge {
     u8  slot;
     u32 next;                   /* ~0 end */
 } JEdge;
+
+/* A thread's translation tables: one mapping, faulted in as it fills. A flush
+ * hands the pages of hash back rather than clearing them. */
+typedef struct JitTables {
+    JBlock *hash[JIT_HASH_SIZE];
+    JBlock *pages[JIT_PAGE_TBL];            /* chained via page_next */
+    JBlock arena[JIT_MAX_BLOCKS];
+    JEdge  edges[2 * JIT_MAX_BLOCKS];       /* incoming-chain edge pool */
+    JFixup fixups[JIT_MAX_FIXUPS];          /* inline-memory-access faults */
+} JitTables;
 
 /* Per-thread JIT state. Generated code pins a host register on this struct
  * (x86-64: r15, arm64: x27) and addresses the fields BEFORE jcache at fixed
@@ -137,13 +150,14 @@ typedef struct JitEnv {
     u8 *blocks_start_rw;        /* flush resets ptr here (thunks precede it) */
     size_t cache_size;
 
-    JBlock **hash;              /* [JIT_HASH_SIZE] */
-    JBlock **pages;             /* [JIT_PAGE_TBL], chained via page_next */
+    JitTables *tables;          /* owns the arrays the next pointers name */
+    JBlock **hash;
+    JBlock **pages;
     JBlock *arena;
     u32 nblocks;
-    JEdge *edges;               /* incoming-chain edge pool */
+    JEdge *edges;
     u32 nedges;
-    JFixup *fixups;             /* inline-memory-access fault fixups */
+    JFixup *fixups;
     u32 nfixups;
     u32 flush_count;            /* invalidates jit_run's chaining pointers */
     unsigned long inval_gen_seen;
