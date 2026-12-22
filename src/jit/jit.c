@@ -508,8 +508,8 @@ static int jit_env_init(JitEnv *env, CPU *c) {
         jit_env_destroy(env);
         return -1;
     }
-    Emit e = { env->cache_rw, env->cache_rx,
-               env->cache_rw + 4096, 0 };
+    Emit e = { env->cache_rw, env->cache_rw + 4096,
+               env->cache_rx, env->cache_rw, 0 };
     be_emit_thunks(&e, env);
     if (e.overflow) { jit_env_destroy(env); return -1; }
     be_flush_icache(env->cache_rx, env->cache_rw,
@@ -813,12 +813,12 @@ retry:
     u32 n = jit_fe_block(c, pc, t_ir, max_insns);
     if (n == 0) return NULL;
 
-    Emit e = { env->ptr, rx_of(env, env->ptr),
-               env->ptr + JIT_BLOCK_MAX_BYTES, 0 };
+    Emit e = { env->ptr, env->ptr + JIT_BLOCK_MAX_BYTES,
+               env->cache_rx, env->cache_rw, 0 };
     JBlock *b = &env->arena[env->nblocks];
     b->pc = pc;
     b->ninsns = n;
-    b->code = e.rx;
+    b->code = emit_rx(&e);
 
     u32 fixups_before = env->nfixups;
     if (env->reloc) {

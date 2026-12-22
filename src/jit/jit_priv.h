@@ -174,10 +174,13 @@ extern __thread JitEnv g_jit_env;
  * computed against rx). Overflow is latched, never trapped. */
 typedef struct Emit {
     u8 *rw;
-    const u8 *rx;
     u8 *rw_end;
+    const u8 *base_rx, *base_rw;    /* one address in both views */
     int overflow;
 } Emit;
+static inline const u8 *emit_rx(const Emit *e) {
+    return e->base_rx + (e->rw - e->base_rw);
+}
 
 /* ---- backend surface (backend_x86_64.c) ---- */
 
