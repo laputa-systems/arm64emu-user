@@ -968,6 +968,8 @@ void jit_fork_child(void) {
         t_jstat_lost = 0;
         memset(g_jstat, 0, sizeof g_jstat);
         g_jstat_lost = g_jstat_icount = 0;
+        memset(g_jstat_flush, 0, sizeof g_jstat_flush);
+        g_jstat_ntrans = 0;
     }
 }
 

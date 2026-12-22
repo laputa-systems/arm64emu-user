@@ -275,13 +275,17 @@ edge-pool, or cache overflow flushes all translations at once (`jit_flush_all`),
 which `qemu-user` does for the same reason — partial reclaim would need cache
 compaction or region invalidation plus unpatching every incoming chain edge,
 disproportionate to a flush that, at the 128 MiB default per-thread cache
-(`A64_JIT_MB`) and 262144-block arena, is rare and cheap to re-warm. The
-defaults were 32 MiB and 65536 blocks, which a Rust test runner's threads
-(about 120k distinct blocks, 80 MiB, each) overflowed again and again: one
-test run translated 660k blocks for what a single pass needs 120k of per
-thread. `A64_JIT_STATS=1` reports the blocks translated and the flushes by
-cause (arena, edge pool, code bytes, invalidation, exec, FP mode), so a flush
-storm shows its cause; `tests/run_jitcache.sh` pins the capacity.
+(`A64_JIT_MB`) and 262144-block arena, is rare and cheap to re-warm. At 32
+MiB the XSH test runner, whose threads need about 120k blocks (80 MiB) each,
+flushed 1307 times in one run of its corpus and translated 89.0M blocks; at
+128 MiB it flushes 17 times and translates 23.9M. Only pages that hold
+translations are resident. `A64_JIT_STATS=1` reports the blocks translated and
+the flushes by cause (arena, edge pool, code bytes, invalidation, exec, FP
+mode); `tests/run_jitcache.sh` pins the capacity.
+
+A fork child never reuses its parent's translations, so the code cache and the
+tables are `MADV_DONTFORK`: fork neither copies their page tables nor leaves
+them copy-on-write in the parent.
 
 **Plain stores to code are not instrumented.** A guest that rewrites code and
 skips `IC IVAU` is architecturally undefined on this CPU (as on real hardware);
