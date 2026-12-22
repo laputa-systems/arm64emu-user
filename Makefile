@@ -29,7 +29,7 @@ CFLAGS += $(shell echo 'int main(){return 0;}' | $(CC) -Werror -Wno-atomic-align
 CORE := src/core/cpu.c src/core/decode.c src/core/exec_fpsimd.c src/core/sysreg.c
 # The x86-64 backend is an empty TU on other hosts, so the list is
 # host-independent.
-JIT  := src/jit/jit.c src/jit/frontend.c src/jit/backend_x86_64.c
+JIT  := src/jit/jit.c src/jit/pcache.c src/jit/frontend.c src/jit/backend_x86_64.c
 SRCS := $(CORE) $(JIT) src/mem.c src/exception.c src/loop.c src/predecode.c src/elf.c src/path.c \
         src/signal.c src/syscall.c src/strace.c src/sys_file.c src/sys_mm.c src/sys_ipc.c src/sys_proc.c \
         src/sys_sig.c src/sys_time.c src/sys_misc.c src/sys_net.c src/sys_netlink.c \
@@ -114,6 +114,7 @@ test-pack: arm64chroot
 # semantics are host-C by design and have no external oracle.
 test-jit: arm64chroot
 	sh tests/run_consist.sh ./arm64chroot
+	sh tests/run_pcache.sh ./arm64chroot
 	printf '#!%s\nexec ./arm64chroot --jit "$$@"\n' "$$(command -v sh)" > tests/jit_emu.sh
 	chmod +x tests/jit_emu.sh
 	bash tests/run_tests.sh tests/jit_emu.sh

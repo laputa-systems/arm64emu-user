@@ -436,6 +436,20 @@ path depend on their success.
 - Evaluate interpreter-first/tiered promotion and file-backed ELF mapping
   independently. Use phase-1 instrumentation and profile actual XSH
   process lengths; no assumption that all startup time is translation.
+- **Persistent cache prototype (`A64_PCACHE`, x86-64, [jit.md](jit.md#persistent-translation-cache-experiment-x86-64-hosts)).**
+  Reusing relocated host code removes about 85% of translation: on `xsh --startup`
+  a warm run costs 0.55 times the CPU of `--jit` without it and about the
+  interpreter's, a cold run 1.3 times. Caching only the decoded IR could save
+  at most the 14% spent in the frontend. On the XSH stride sample (every tenth
+  test, 1,794 ids, two jobs, CPUs 24 to 31, ABBA runs) a warm cache runs the
+  same 1,566 passes, 177 failures and 51 skips in 0.71 times the CPU time and
+  0.77 times the wall time of `--jit` alone: about 2,160 against 1,540 passed
+  tests per CPU-hour. The cache is bounded (`A64_PCACHE_MAX_BYTES`) and gated
+  by `tests/run_pcache.sh` in `make test-jit`. Still open: code outside the
+  program image, and the `xsht` runner itself, which translates 89.6 million
+  blocks for 185 thousand distinct ones (repeated code-cache flushes; raising
+  `JIT_MAX_BLOCKS` alone does not change it, so part of the speedup is not
+  startup).
 
 ### P2 / phase 4 — optimize and dogfood
 

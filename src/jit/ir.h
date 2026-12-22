@@ -402,6 +402,9 @@ typedef struct IRBlock {
      * costs the inline FP surface, which is everything on most hosts and
      * almost nothing on one that carries the mode in its own FPCR. */
     u8   fpmode;
+    /* The guest words jit_fe_block decoded, in order; the persistent
+     * translation cache (pcache.c) keys a block's code on exactly these. */
+    u32  src[JIT_MAX_BLOCK_INSNS];
     /* Per-op vreg liveness (bit v set = vreg v live after this op). Computed
      * by fe_liveness for a free-after-last-use allocator; NO backend reads it
      * yet — both allocate LRU-style and spill on demand. Kept because the
