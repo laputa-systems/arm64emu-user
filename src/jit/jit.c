@@ -461,8 +461,8 @@ static const u8 *rx_of(JitEnv *env, const u8 *rw) {
 static void jit_flush_all(JitEnv *env, int why) {
     if (UNLIKELY(__atomic_load_n(&g_jit_stats, __ATOMIC_RELAXED) > 0))
         __atomic_add_fetch(&g_jstat_flush[why], 1, __ATOMIC_RELAXED);
-    if (madvise(env->hash, JIT_HASH_BYTES, MADV_DONTNEED) != 0)
-        memset(env->hash, 0, JIT_HASH_BYTES);
+    if (madvise(env->hash, sizeof env->tables->hash, MADV_DONTNEED) != 0)
+        memset(env->hash, 0, sizeof env->tables->hash);
     memset(env->pages, 0, JIT_PAGE_TBL * sizeof *env->pages);
     memset(env->jcache, 0, sizeof env->jcache);
     env->nblocks = 0;
@@ -476,11 +476,7 @@ static void jit_env_destroy(JitEnv *env) {
     if (env->cache_rw) munmap(env->cache_rw, env->cache_size);
     if (env->cache_rx && env->cache_rx != env->cache_rw)
         munmap((void *)env->cache_rx, env->cache_size);
-    if (env->hash) munmap(env->hash, JIT_HASH_BYTES);
-    free(env->pages);
-    free(env->arena);
-    free(env->edges);
-    free(env->fixups);
+    if (env->tables) munmap(env->tables, sizeof *env->tables);
     free(env->reloc);
     memset(env, 0, sizeof *env);
 }
@@ -515,18 +511,21 @@ static int jit_env_init(JitEnv *env, CPU *c) {
     }
     EMU_UNLOCK(&g_jstat_mu, EMU_LK_JSTAT);
     if (cache_alloc(env) < 0) return -1;
-    void *hash = mmap(NULL, JIT_HASH_BYTES, PROT_READ | PROT_WRITE,
-                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    env->hash = hash == MAP_FAILED ? NULL : hash;
-    env->pages = calloc(JIT_PAGE_TBL, sizeof *env->pages);
-    env->arena = malloc(JIT_MAX_BLOCKS * sizeof *env->arena);
-    env->edges = malloc(2 * JIT_MAX_BLOCKS * sizeof *env->edges);
-    env->fixups = malloc(JIT_MAX_FIXUPS * sizeof *env->fixups);
-    if (!env->hash || !env->pages || !env->arena || !env->edges ||
-        !env->fixups) {
-        jit_env_destroy(env);
-        return -1;
-    }
+    JitTables *t = mmap(NULL, sizeof *t, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (t == MAP_FAILED) { jit_env_destroy(env); return -1; }
+    env->tables = t;
+    env->hash = t->hash;
+    env->pages = t->pages;
+    env->arena = t->arena;
+    env->edges = t->edges;
+    env->fixups = t->fixups;
+    /* A fork child builds its own (jit_fork_child), so fork need not copy
+     * the page tables of these, nor leave their pages copy-on-write here. */
+    madvise(t, sizeof *t, MADV_DONTFORK);
+    madvise(env->cache_rw, env->cache_size, MADV_DONTFORK);
+    if (env->cache_rx != env->cache_rw)
+        madvise((void *)env->cache_rx, env->cache_size, MADV_DONTFORK);
     Emit e = { env->cache_rw, env->cache_rx,
                env->cache_rw + 4096, 0 };
     be_emit_thunks(&e, env);
@@ -945,12 +944,15 @@ void jit_execve_flush(void) {
 }
 
 void jit_fork_child(void) {
-    /* Single-threaded now; parent threads' registrations are meaningless and
-     * a dual-mapped cache aliases the parent's future writes. Reset all. */
+    /* Single-threaded now, and parent threads' registrations are meaningless.
+     * The parent's caches and tables did not come across (MADV_DONTFORK), and
+     * their addresses may already hold another mapping, so forget them without
+     * unmapping. */
     memset(g_jit_envs, 0, sizeof g_jit_envs);
     pcache_fork_child();
     JitEnv *env = &g_jit_env;
-    if (env->active) jit_env_destroy(env);
+    free(env->reloc);
+    memset(env, 0, sizeof *env);
     /* Read the way every other site reads it (the declaration): a fork
      * child is single-threaded, but the exiting thread below is not alone,
      * and a sibling's jstat_bump can be clearing the flag on an allocation
