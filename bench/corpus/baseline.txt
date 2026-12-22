@@ -20,12 +20,10 @@ core/tests/test-groups.xsh::test_groups_lists_the_current_process_groups	failed	
 core/tests/test-lsipc.xsh::test_lsipc_unknown_non_utf8_column_after_known_column	skipped	rootfs gap
 core/tests/test-lsmem.xsh::test_lsmem_rooted_required_block_size_wrong_types_match_reference	skipped	rootfs gap
 core/tests/test-namei.xsh::test_namei_error_with_os_error_in_path	skipped	rootfs gap
-core/tests/test-seq.xsh::test_seq_reports_stdout_errors_before_expanding_the_remaining_numbers	failed	runner timeout
 core/tests/test-uu-chmod.xsh::test_uu_chmod_diagnostics_snippet_marks_a_non_octal_mode	failed	rootfs gap
 core/tests/test-uu-cp-4.xsh::test_uu_cp_cp_reflink_never	failed	rootfs gap
 core/tests/test-uu-date-2.xsh::test_uu_date_date_utc_time	failed	environment
 core/tests/test-uu-kill.xsh::test_uu_kill_kill_with_rtmax_offset	failed	rootfs gap
-core/tests/test-uu-ln.xsh::test_uu_ln_force_replace_never_leaves_the_destination_name_free	failed	runner timeout
 core/tests/test-uu-shuf.xsh::test_uu_shuf_getrandom_fail	skipped	rootfs gap
 core/tests/test-uu-tail-1.xsh::test_uu_tail_bytes_for_funny_unix_files	failed	environment
 core/tests/test-uu-test-1.xsh::test_uu_test_file_not_owned_by_egid	skipped	environment
@@ -262,6 +260,8 @@ tests_x86_64_getgroups.rs::x86_64_getgroups_empty_fill_child_checks_nonempty_and
 tests_x86_64_getgroups.rs::x86_64_getgroups_empty_fill_keeps_the_count_query_out_of_buffer_results	FAILED
 
 [xsh-flaky]
+core/tests/test-seq.xsh::test_seq_reports_stdout_errors_before_expanding_the_remaining_numbers	emulated failed on the runner's time limit in run 50988364101	https://github.com/laputa-systems/arm64emu-user/actions/runs/50988364101
+core/tests/test-uu-ln.xsh::test_uu_ln_force_replace_never_leaves_the_destination_name_free	emulated failed on the runner's time limit in run 50988364101	https://github.com/laputa-systems/arm64emu-user/actions/runs/50988364101
 core/tests/test-gnu-basenc.xsh::test_gnu_basenc_base64_log	emulated TIMEOUT in run 50955269918; ok in 50981254236 and 50988364101	https://github.com/laputa-systems/arm64emu-user/actions/runs/50955269918
 core/tests/test-gnu-od.xsh::test_gnu_od_od_multiple_t_log	emulated TIMEOUT in run 50955269918; ok in 50981254236 and 50988364101	https://github.com/laputa-systems/arm64emu-user/actions/runs/50955269918
 core/tests/test-gnu-sort.xsh::test_gnu_sort_sort_NaN_infloop_log	emulated FAILED in run 50955269918; ok in 50981254236 and 50988364101	https://github.com/laputa-systems/arm64emu-user/actions/runs/50955269918

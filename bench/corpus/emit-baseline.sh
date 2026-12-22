@@ -123,8 +123,9 @@ classify_crabc() { # id result
     oc=$(old_cause crabc "$1")
     if [ -n "$oc" ]; then printf '%s\n' "$oc"; else printf '%s\n' "emulator defect"; fi
 }
-diff_map() { # suite
+diff_map() { # suite: known flaky tests stay in their own section
     s=$1
+    section "$old" "$s-flaky" > "$tmp/$s.flaky"
     awk -F '\t' '
         function norm(s) {
             if (s == "ok") return "ok"
@@ -134,10 +135,11 @@ diff_map() { # suite
             return tolower(s)
         }
         FILENAME == ARGV[1] { e[$1] = norm($2); next }
-        $2 == "ok" && (!($1 in e) || e[$1] != "ok") {
+        FILENAME == ARGV[2] { flaky[$1] = 1; next }
+        $2 == "ok" && !($1 in flaky) && (!($1 in e) || e[$1] != "ok") {
             print $1 "\t" (($1 in e) ? e[$1] : "missing")
         }
-    ' "$tmp/$s.emu" "$tmp/$s.nat" | sort
+    ' "$tmp/$s.emu" "$tmp/$s.flaky" "$tmp/$s.nat" | sort
 }
 
 xsh_count=$(wc -l < "$tmp/xsh.nat" | tr -d ' ')

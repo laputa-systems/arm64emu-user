@@ -353,12 +353,11 @@ emu_check() { # suite
                         fail(id, "baseline emulated result changed: " id " expected " b[id] ", got missing")
                     }
                 } else if (ns == "ok" && es != "ok") {
-                    msg = "new emulator-only failure: " id " (emulated " es ")"
-                    if (id in fl_ev) {
-                        msg = msg " [known flaky: " fl_ev[id] "; " fl_url[id] "]"
+                    if (id in fl_ev && es != "missing") {
                         print id "\t" es "\t" fl_ev[id] "\t" fl_url[id] >> flakyfile
+                    } else {
+                        fail(id, "new emulator-only failure: " id " (emulated " es ")")
                     }
-                    fail(id, msg)
                 } else if (es == "missing" && ns != "") {
                     fail(id, "test missing from emulation: " id " (native " norm(ns) ")")
                 }

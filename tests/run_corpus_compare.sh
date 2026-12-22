@@ -53,11 +53,7 @@ test h_hang ... ok
 
 test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 EOF
-cat > "$fixture/chroot/crabc/tests_hang.rs.txt" <<'EOF'
-running 2 tests
-test h_pass ... ok
-test h_hang ... 
-EOF
+printf 'running 2 tests\ntest h_pass ... ok\ntest h_hang ... \n' > "$fixture/chroot/crabc/tests_hang.rs.txt"
 
 hash_lines() { LC_ALL=C sort | sha256sum | awk '{print $1}'; }
 xsh_digest=$(printf '%s\t%s\n' \
@@ -111,10 +107,16 @@ run_compare() { # stride
     set -e
 }
 pass_case() {
-    if [ "$rc" = 0 ]; then
-        ok=$((ok + 1)); echo "ok - $1"
+    name=$1; shift
+    good=1
+    [ "$rc" = 0 ] || good=0
+    for pat in "$@"; do
+        grep -Fq -- "$pat" "$tmp/out" || good=0
+    done
+    if [ "$good" = 1 ]; then
+        ok=$((ok + 1)); echo "ok - $name"
     else
-        bad=$((bad + 1)); echo "FAIL - $1 (expected exit 0, got $rc)"
+        bad=$((bad + 1)); echo "FAIL - $name (exit $rc, wanted 0 and: $*)"
         sed 's/^/  /' "$tmp/out" | head -80
     fi
 }
@@ -237,10 +239,19 @@ mutate "$work/chroot/xsh.log" \
     -e 's/^suite\/a\.xsh::test_flaky \.\.\. ok/suite\/a.xsh::test_flaky ... FAILED/' \
     -e 's/2 passed; 2 failed; 1 skipped/1 passed; 3 failed; 1 skipped/'
 run_compare 10
-fail_case "known flaky flip is reported" \
+pass_case "known flaky flip does not fail" \
     "### known flaky tests that flipped" \
     "suite/a.xsh::test_flaky" \
     "https://example.invalid/runs/1"
+
+fresh
+mutate "$work/chroot/xsh.log" \
+    -e '/^suite\/a\.xsh::test_flaky /d' \
+    -e 's/^running 5 tests/running 4 tests/' \
+    -e 's/2 passed; 2 failed; 1 skipped/1 passed; 2 failed; 1 skipped/'
+run_compare 10
+fail_case "known flaky test that never reports" \
+    "xsh logs have 5 native / 4 emulated tests"
 
 if [ -n "${CORPUS_RUN_DIR:-}" ]; then
     set +e

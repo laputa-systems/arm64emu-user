@@ -32,8 +32,10 @@ The comparison exits nonzero, with the reason in the step summary, when:
 
 Tests in the `[xsh-flaky]` and `[crabc-flaky]` sections are named with their
 evidence and a run link. When one flips, the summary lists it under `known
-flaky tests that flipped`; the comparison still fails and no script retries a
-test to green.
+flaky tests that flipped` and the comparison does not fail for it. A flaky test
+that never reports under emulation still fails. No script retries a test. A
+test whose result depends on the runner's speed belongs here, not in the
+baseline sections, where a faster runner would trip the ratchet.
 
 ## Baseline file format
 
@@ -53,10 +55,11 @@ test to green.
 
 The baseline committed at head `9285d0d` was generated from corpus run
 [50988364101](https://github.com/laputa-systems/arm64emu-user/actions/runs/50988364101).
-It pins 37 XSH and 5 Crabc differences: 29 missing-rootfs-tool gaps and 5
-environment differences, 2 runner timeouts, 1 Landlock emulator gap, and the 5
-Crabc signalfd/RT-signal emulator defects. Five XSH tests are listed as flaky
-from their flip between run 50955269918 and runs 50981254236/50988364101.
+It pins 35 XSH and 5 Crabc differences: 29 missing-rootfs-tool gaps and 5
+environment differences, 1 Landlock emulator gap, and the 5
+Crabc signalfd/RT-signal emulator defects. Seven XSH tests are listed as flaky:
+five flipped between run 50955269918 and runs 50981254236/50988364101, and two
+fail on the runner's time limits.
 
 ## Updating the baseline
 
