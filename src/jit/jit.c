@@ -523,6 +523,9 @@ static int jit_env_init(JitEnv *env, CPU *c) {
     /* A fork child builds its own (jit_fork_child), so fork need not copy
      * the page tables of these, nor leave their pages copy-on-write here. */
     madvise(t, sizeof *t, MADV_DONTFORK);
+    /* Most guests fill a few KiB of each table: keep the kernel from zeroing
+     * a huge page for every one of them. */
+    madvise(t, sizeof *t, MADV_NOHUGEPAGE);
     madvise(env->cache_rw, env->cache_size, MADV_DONTFORK);
     if (env->cache_rx != env->cache_rw)
         madvise((void *)env->cache_rx, env->cache_size, MADV_DONTFORK);
