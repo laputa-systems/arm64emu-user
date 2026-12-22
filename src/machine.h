@@ -175,7 +175,8 @@ struct Machine {
     /* Exit status the process will carry out, rewritten by every exit(2) and
      * set outright by exit_group. Measured against the kernel: with no
      * exit_group involved the parent sees the code of whichever thread exits
-     * *last*, not the leader's. */
+     * *last*, not the leader's. Once an exit_group has run, GROUP_EXIT_SET is
+     * set and neither a sibling's exit(2) nor a second exit_group changes it. */
     int group_exit_code;
     /* This process's children forked with an exit signal other than SIGCHLD
      * (sys_proc.c, "clone children"): a shared page each such child enters
