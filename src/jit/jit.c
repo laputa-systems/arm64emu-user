@@ -256,6 +256,10 @@ static int jstat_cmp(const void *a, const void *b) {
     return (ca < cb) - (ca > cb);
 }
 
+/* Why a thread's translations were discarded, counted under A64_JIT_STATS. */
+enum { FL_BLOCKS, FL_EDGES, FL_BYTES, FL_INVAL, FL_EXEC, FL_FPMODE, FL_N };
+static u64 g_jstat_flush[FL_N], g_jstat_ntrans;
+
 static void jstat_dump(void) {
     static int done;
     if (done) return;
@@ -269,6 +273,16 @@ static void jstat_dump(void) {
     int fd = g_jstat_path
                  ? open(g_jstat_path, O_WRONLY | O_CREAT | O_APPEND, 0644)
                  : g_jstat_fd;
+    if (fd >= 0) {
+        u64 nf[FL_N], sum = 0;
+        for (int i = 0; i < FL_N; i++) sum += nf[i] = __atomic_load_n(&g_jstat_flush[i], __ATOMIC_RELAXED);
+        dprintf(fd, "[jit-stats pid %d] %llu blocks translated, %llu flushes (arena %llu, edges %llu, "
+                "code bytes %llu, invalidation %llu, exec %llu, fp mode %llu)\n",
+                (int)getpid(), (unsigned long long)__atomic_load_n(&g_jstat_ntrans, __ATOMIC_RELAXED),
+                (unsigned long long)sum, (unsigned long long)nf[FL_BLOCKS], (unsigned long long)nf[FL_EDGES],
+                (unsigned long long)nf[FL_BYTES], (unsigned long long)nf[FL_INVAL],
+                (unsigned long long)nf[FL_EXEC], (unsigned long long)nf[FL_FPMODE]);
+    }
     if (total && fd >= 0) {
         qsort(g_jstat, JSTAT_SLOTS, sizeof *g_jstat, jstat_cmp);
         dprintf(fd, "[jit-stats pid %d] %llu helper insns",
@@ -390,7 +404,7 @@ static int codemap_test(u64 pc) {
 
 static size_t jit_cache_size(void) {
     const char *s = getenv("A64_JIT_MB");
-    long mb = s ? atol(s) : 32;
+    long mb = s ? atol(s) : JIT_CACHE_DEFAULT_MB;
     if (mb < 1) mb = 1;
     /* A backend's direct branch must span the whole cache (block -> epilogue,
      * and one block -> another when chained). */
@@ -443,7 +457,9 @@ static const u8 *rx_of(JitEnv *env, const u8 *rw) {
     return env->cache_rx + (rw - env->cache_rw);
 }
 
-static void jit_flush_all(JitEnv *env) {
+static void jit_flush_all(JitEnv *env, int why) {
+    if (UNLIKELY(__atomic_load_n(&g_jit_stats, __ATOMIC_RELAXED) > 0))
+        __atomic_add_fetch(&g_jstat_flush[why], 1, __ATOMIC_RELAXED);
     memset(env->hash, 0, JIT_HASH_SIZE * sizeof *env->hash);
     memset(env->pages, 0, JIT_PAGE_TBL * sizeof *env->pages);
     memset(env->jcache, 0, sizeof env->jcache);
@@ -730,11 +746,12 @@ static JBlock *jit_translate(JitEnv *env, CPU *c, u64 pc) {
         if (!t_ir) { jit_disable(); return NULL; }
     }
     u32 max_insns = JIT_MAX_BLOCK_INSNS;
+    if (UNLIKELY(__atomic_load_n(&g_jit_stats, __ATOMIC_RELAXED) > 0))
+        __atomic_add_fetch(&g_jstat_ntrans, 1, __ATOMIC_RELAXED);
 retry:
-    if (env->nblocks >= JIT_MAX_BLOCKS ||
-        env->nedges + 2 > 2 * JIT_MAX_BLOCKS ||
-        (size_t)(env->end - env->ptr) < JIT_BLOCK_MAX_BYTES)
-        jit_flush_all(env);
+    if (env->nblocks >= JIT_MAX_BLOCKS) jit_flush_all(env, FL_BLOCKS);
+    else if (env->nedges + 2 > 2 * JIT_MAX_BLOCKS) jit_flush_all(env, FL_EDGES);
+    else if ((size_t)(env->end - env->ptr) < JIT_BLOCK_MAX_BYTES) jit_flush_all(env, FL_BYTES);
 
     /* The entry fetch can legitimately fault (jump to an unmapped or
      * non-executable page): the abort is recorded and emu_loop delivers it. */
@@ -827,7 +844,7 @@ void jit_invalidate_range(u64 addr, u64 len) {
 void jit_execve_flush(void) {
     if (!jit_on()) return;
     JitEnv *env = &g_jit_env;
-    if (env->active) jit_flush_all(env);
+    if (env->active) jit_flush_all(env, FL_EXEC);
     __atomic_add_fetch(&g_jit_inval_gen, 1, __ATOMIC_RELEASE);
     env->inval_gen_seen = __atomic_load_n(&g_jit_inval_gen, __ATOMIC_ACQUIRE);
     jit_notify_mapping_change();
@@ -875,7 +892,7 @@ static void jit_service_interrupt(JitEnv *env) {
     unsigned long g = __atomic_load_n(&g_jit_inval_gen, __ATOMIC_ACQUIRE);
     if (g != env->inval_gen_seen) {
         env->inval_gen_seen = g;
-        jit_flush_all(env);   /* another thread invalidated code: start over */
+        jit_flush_all(env, FL_INVAL);   /* another thread invalidated code: start over */
     }
 }
 
@@ -922,7 +939,7 @@ void jit_run(CPU *c) {
         if (UNLIKELY((jit_fpmode(c) & JIT_FPMODE_XLATE_MASK) &&
                      !(env->fpmode_seen & JIT_FPMODE_XLATE_MASK))) {
             env->fpmode_seen |= jit_fpmode(c);
-            jit_flush_all(env);
+            jit_flush_all(env, FL_FPMODE);
             flush_seen = env->flush_count;
             prev = NULL;
         } else {

@@ -23,14 +23,17 @@
 #define JIT_INSN_MAX_BYTES  64
 #define JIT_BLOCK_MAX_BYTES (JIT_MAX_BLOCK_INSNS * JIT_INSN_MAX_BYTES + 256)
 
-/* Largest per-thread code cache, in MiB. */
+/* Per-thread code cache, in MiB: the default, and the largest A64_JIT_MB may
+ * ask for. The default holds the working set of a large Rust test runner
+ * (about 120k blocks, 80 MiB); a smaller cache flushed it again and again. */
+#define JIT_CACHE_DEFAULT_MB 128
 #define JIT_CACHE_MAX_MB 128
 
-#define JIT_HASH_BITS 14                      /* block table buckets/thread */
+#define JIT_HASH_BITS 16                      /* block table buckets/thread */
 #define JIT_HASH_SIZE (1u << JIT_HASH_BITS)
 #define JIT_PAGE_BITS 12                      /* page->blocks index buckets */
 #define JIT_PAGE_TBL  (1u << JIT_PAGE_BITS)
-#define JIT_MAX_BLOCKS 65536                  /* arena cap; full -> flush */
+#define JIT_MAX_BLOCKS 262144                 /* arena cap; full -> flush */
 #define JIT_MAX_FIXUPS (2 * JIT_MAX_BLOCKS)   /* bus-fault fixups; full -> stop
                                                * recording (those faults stay
                                                * fatal, nothing else changes) */

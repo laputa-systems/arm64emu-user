@@ -114,6 +114,7 @@ test-pack: arm64chroot
 # semantics are host-C by design and have no external oracle.
 test-jit: arm64chroot
 	sh tests/run_consist.sh ./arm64chroot
+	sh tests/run_jitcache.sh ./arm64chroot
 	printf '#!%s\nexec ./arm64chroot --jit "$$@"\n' "$$(command -v sh)" > tests/jit_emu.sh
 	chmod +x tests/jit_emu.sh
 	bash tests/run_tests.sh tests/jit_emu.sh

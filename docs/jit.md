@@ -33,7 +33,7 @@ natively** (`A64_JIT_STATS`, below).
 
 Run `tests/bench/run_bench.sh ./arm64chroot` to reproduce (also times
 `qemu-aarch64` for scale). `A64_JIT_MB=N` sets the per-thread code-cache
-size (default 32, max 128).
+size (default 128, max 128).
 
 ## Architecture
 
@@ -274,8 +274,14 @@ The code cache itself is a bump allocator with no partial eviction: an arena,
 edge-pool, or cache overflow flushes all translations at once (`jit_flush_all`),
 which `qemu-user` does for the same reason — partial reclaim would need cache
 compaction or region invalidation plus unpatching every incoming chain edge,
-disproportionate to a flush that, at the 32 MiB default per-thread cache
-(`A64_JIT_MB`, up to 128), is rare and cheap to re-warm.
+disproportionate to a flush that, at the 128 MiB default per-thread cache
+(`A64_JIT_MB`) and 262144-block arena, is rare and cheap to re-warm. The
+defaults were 32 MiB and 65536 blocks, which a Rust test runner's threads
+(about 120k distinct blocks, 80 MiB, each) overflowed again and again: one
+test run translated 660k blocks for what a single pass needs 120k of per
+thread. `A64_JIT_STATS=1` reports the blocks translated and the flushes by
+cause (arena, edge pool, code bytes, invalidation, exec, FP mode), so a flush
+storm shows its cause; `tests/run_jitcache.sh` pins the capacity.
 
 **Plain stores to code are not instrumented.** A guest that rewrites code and
 skips `IC IVAU` is architecturally undefined on this CPU (as on real hardware);
