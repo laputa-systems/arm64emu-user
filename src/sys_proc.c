@@ -66,8 +66,6 @@ static u32 stop_gen_bump(struct Machine *m) {
     return g;
 }
 
-enum { GROUP_EXIT_SET = 0x100 };
-
 static int group_exit_store(struct Machine *m, int code, int flag) {
     int cur = __atomic_load_n(&m->group_exit_code, __ATOMIC_ACQUIRE);
     do {

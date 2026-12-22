@@ -66,7 +66,8 @@ static int wrong_statuses(int from_main) {
 
 int main(void) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    printf("main_group_wrong=%d\n", wrong_statuses(1));
-    printf("thread_group_wrong=%d\n", wrong_statuses(0));
-    return 0;
+    int from_main = wrong_statuses(1), from_thread = wrong_statuses(0);
+    printf("main_group_wrong=%d\n", from_main);
+    printf("thread_group_wrong=%d\n", from_thread);
+    return from_main != 0 || from_thread != 0;
 }
