@@ -155,7 +155,7 @@ The sections below record phase 1 as first measured, before the closeout.
 - **`exit_group` loses its status to a sibling's `exit(2)`.** Found 2026-12-22 by the
   persistent-cache thread fixture. If one thread calls `exit_group(n)` while
   another is inside its own `exit(0)`, the process can exit with status 0
-  instead of `n`. Cause: `SYSDEF(exit)` in `src/sys_proc.c` stores
+  instead of `n`. Likely cause (read from the code; no fix tried yet): `SYSDEF(exit)` in `src/sys_proc.c` stores
   `group_exit_code` unconditionally, so a sibling that reaches it after
   `SYSDEF(exit_group)` has stored its own code overwrites it. The "last exit
   wins" rule (`machine.h`, `group_exit_code`) holds only when no `exit_group`
