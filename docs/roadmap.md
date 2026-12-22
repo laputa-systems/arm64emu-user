@@ -414,12 +414,29 @@ system emulation. Do not register binfmt or silently fall back to QEMU.
   CPU time, wall time and memory against the repaired reference. If it
   cannot meet these constraints, retain the working reference and adopt
   only proven delegations; no wholesale rewrite on architectural faith.
+- **Kernel-paths status (#31, draft, 2026-12-21).** `--kernel-paths`, in
+  its own user and mount namespace or inside bwrap, matches the legacy
+  resolver on all 282 fixtures and the XSH and Crabc corpus. The only
+  differences come from the single-id map. The chosen direction is
+  kernel-only paths, gated on correctness parity, in five steps; #31 has
+  them. Step 1, id parity, stopped at its stop condition. An unprivileged
+  subordinate id map is possible in CI but not on threadripper as
+  configured. Even a full map leaves real root and the caller's
+  supplementary groups unmapped, so host-root-owned files outside /proc
+  read as 65534. Kernel-only paths wait on an owner decision: either
+  approve the threadripper subid setup and accept that residual, or keep
+  the legacy resolver.
 - In parallel, assess direct/reserved guest address mapping versus the
   existing soft MMU/D-TLB. Keep the reference memory path until the
   experiment proves guest address-space, protection, mapping, fault,
   shared-memory and code-invalidation semantics. Measure memory-intensive
   kernels, startup, RSS and guest page-size behavior. Reject a fast path
   with weaker correctness or isolation.
+  Measured 2026-12-21 (#33): the probe costs 5–11% of XSH user cycles and
+  under 4% on Crabc. That is no-go until translation cost falls; then
+  re-measure with `A64_JIT_PROBE_DUP`. A fixed-offset mapping with a 45-bit
+  guest window fits beside the emulator; a full 47- or 48-bit guest needs
+  LA57. #33 stays a draft branch to keep the measurement hooks.
 
 ### P1 / phase 3 — extract and incrementally port the retained core
 
@@ -456,6 +473,10 @@ path depend on their success.
   explicit gaps. Select a fast first tier, optimizing second tier, or AOT
   use only if measurements warrant it; do not start a new backend project
   or broaden Forge's scope without evidence.
+- **Translation cost.** Emulator C, mostly translation, takes 73% of Crabc
+  and 44% of XSH user cycles under `-j`. #32 removed a store-forwarding
+  stall in the emitter, leaving the emitted code identical. It saved 16.8%
+  of Crabc user cycles and 7–16% on XSH.
 - **Persistent translation caching is core R&D.** Prove reuse between
   independent executions of a pinned ELF with relocatable code, correct
   identity and invalidation, host CPU feature and translator-version keys,
@@ -466,6 +487,20 @@ path depend on their success.
 - Evaluate interpreter-first/tiered promotion and file-backed ELF mapping
   independently. Use phase-1 instrumentation and profile actual XSH
   process lengths; no assumption that all startup time is translation.
+- **Persistent cache prototype (`A64_PCACHE`, x86-64, [jit.md](jit.md#persistent-translation-cache-experiment-x86-64-hosts)).**
+  Reusing relocated host code removes about 85% of translation: on `xsh --startup`
+  a warm run costs 0.55 times the CPU of `--jit` without it and about the
+  interpreter's, a cold run 1.3 times. Caching only the decoded IR could save
+  at most the 14% spent in the frontend. On the XSH stride sample (every tenth
+  test, 1,794 ids, two jobs, CPUs 24 to 31, ABBA runs) a warm cache runs the
+  same 1,566 passes, 177 failures and 51 skips in 0.71 times the CPU time and
+  0.77 times the wall time of `--jit` alone: about 2,160 against 1,540 passed
+  tests per CPU-hour. The cache is bounded (`A64_PCACHE_MAX_BYTES`) and gated
+  by `tests/run_pcache.sh` in `make test-jit`. Still open: code outside the
+  program image, and the `xsht` runner itself, which translates 89.6 million
+  blocks for 185 thousand distinct ones (repeated code-cache flushes; raising
+  `JIT_MAX_BLOCKS` alone does not change it, so part of the speedup is not
+  startup).
 
 ### P2 / phase 4 — optimize and dogfood
 
