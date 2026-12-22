@@ -282,7 +282,7 @@ static void help(void) {
     };
     static const struct help_def env_tune[] = {
         {"A64_JIT_MB", "Per-thread JIT code-cache size in MiB. Default "
-                        "32, clamped to 1-128."},
+                        "128, clamped to 1-128."},
         {"XDG_RUNTIME_DIR, TMPDIR", "First writable of these (or /dev/shm) holds "
                         "the backing directories of emulated tmpfs mounts, plus "
                         "the --shared-proc fallback registry file and System V "

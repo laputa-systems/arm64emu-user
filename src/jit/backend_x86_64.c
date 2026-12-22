@@ -271,14 +271,25 @@ static int ra_map_clean(BE *be, int v) {
     return h;
 }
 
+/* The vregs mapped to a pool register, as a bit set. Walking it in ascending
+ * order visits them in the order a scan of every vreg would. */
+_Static_assert(VREG_N <= 64, "mapped vregs are a u64 bit set");
+static u64 ra_mapped(const BE *be) {
+    u64 m = 0;
+    for (int i = 0; i < POOL_N; i++)
+        if (be->h2v[pool[i]] != VREG_N) m |= 1ULL << be->h2v[pool[i]];
+    return m;
+}
+
 static void sync_all(BE *be) {                   /* flag-safe (movs only) */
-    for (int v = 0; v < VREG_N; v++)
-        if (be->v2h[v] >= 0 && be->dirty[v]) { v_store(be, v); be->dirty[v] = 0; }
+    for (u64 m = ra_mapped(be); m; m &= m - 1) {
+        int v = __builtin_ctzll(m);
+        if (be->dirty[v]) { v_store(be, v); be->dirty[v] = 0; }
+    }
     vra_sync_all(be);
 }
 static void invalidate_all(BE *be) {
-    for (int v = 0; v < VREG_N; v++)
-        if (be->v2h[v] >= 0) ra_unmap(be, v);
+    for (u64 m = ra_mapped(be); m; m &= m - 1) ra_unmap(be, __builtin_ctzll(m));
     vra_inval_all(be);
 }
 
@@ -291,14 +302,17 @@ static int is_caller_saved(int h) {
     return h == RDI || h == R8 || h == R9 || h == R10 || h == R11;
 }
 static void slow_store_dirty(BE *be) {
-    for (int v = 0; v < VREG_N; v++)
-        if (be->v2h[v] >= 0 && be->dirty[v]) v_store(be, v);
+    for (u64 m = ra_mapped(be); m; m &= m - 1) {
+        int v = __builtin_ctzll(m);
+        if (be->dirty[v]) v_store(be, v);
+    }
     vra_slow_store_dirty(be);
 }
 static void slow_reload_clobbered(BE *be) {
-    for (int v = 0; v < VREG_N; v++)
-        if (be->v2h[v] >= 0 && is_caller_saved(be->v2h[v]))
-            v_load_into(be, v, be->v2h[v]);
+    for (u64 m = ra_mapped(be); m; m &= m - 1) {
+        int v = __builtin_ctzll(m);
+        if (is_caller_saved(be->v2h[v])) v_load_into(be, v, be->v2h[v]);
+    }
     vra_slow_reload_all(be);                     /* xmm: all caller-saved */
 }
 
@@ -1292,24 +1306,35 @@ static void vra_spill(BE *be, unsigned vn) {
     be->vdirty[vn] = 0;
     be->vh2v[h] = 32;
 }
+/* The guest V registers mapped to an xmm, as a bit set (see ra_mapped). */
+static u32 vra_mapped(const BE *be) {
+    u32 m = 0;
+    for (int h = 0; h < 16; h++)
+        if (be->vh2v[h] != 32) m |= 1u << be->vh2v[h];
+    return m;
+}
 static void vra_sync_all(BE *be) {
-    for (unsigned v = 0; v < 32; v++) vra_flush(be, v);
+    for (u32 m = vra_mapped(be); m; m &= m - 1) vra_flush(be, (unsigned)__builtin_ctz(m));
 }
 static void vra_inval_all(BE *be) {
-    for (unsigned v = 0; v < 32; v++)
-        if (be->vv2h[v] >= 0) {
-            be->vh2v[(int)be->vv2h[v]] = 32;
-            be->vv2h[v] = -1;
-            be->vdirty[v] = 0;
-        }
+    for (u32 m = vra_mapped(be); m; m &= m - 1) {
+        unsigned v = (unsigned)__builtin_ctz(m);
+        be->vh2v[(int)be->vv2h[v]] = 32;
+        be->vv2h[v] = -1;
+        be->vdirty[v] = 0;
+    }
 }
 static void vra_slow_store_dirty(BE *be) {
-    for (unsigned v = 0; v < 32; v++)
-        if (be->vv2h[v] >= 0 && be->vdirty[v]) vst_q(be, be->vv2h[v], v);
+    for (u32 m = vra_mapped(be); m; m &= m - 1) {
+        unsigned v = (unsigned)__builtin_ctz(m);
+        if (be->vdirty[v]) vst_q(be, be->vv2h[v], v);
+    }
 }
 static void vra_slow_reload_all(BE *be) {
-    for (unsigned v = 0; v < 32; v++)
-        if (be->vv2h[v] >= 0) vld_q(be, be->vv2h[v], v);
+    for (u32 m = vra_mapped(be); m; m &= m - 1) {
+        unsigned v = (unsigned)__builtin_ctz(m);
+        vld_q(be, be->vv2h[v], v);
+    }
 }
 
 /* Recipe operand fetch: xscratch = guest Vn. */

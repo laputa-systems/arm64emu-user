@@ -70,8 +70,8 @@ void jit_tls_prewarm(void);
 /* execve tears the address space down (as_destroy): drop everything. */
 void jit_execve_flush(void);
 
-/* fork()/vfork() child: parent threads don't exist here and dual-mapped code
- * caches alias the parent — reset all JIT state (re-created lazily). */
+/* fork()/vfork() child: the parent's threads don't exist here and its code
+ * caches were not inherited — reset all JIT state (re-created lazily). */
 void jit_fork_child(void);
 
 /* Guest thread exit: unregister and release this thread's JIT resources. */

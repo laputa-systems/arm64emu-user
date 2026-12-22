@@ -257,6 +257,10 @@ static int jstat_cmp(const void *a, const void *b) {
     return (ca < cb) - (ca > cb);
 }
 
+/* Why a thread's translations were discarded, counted under A64_JIT_STATS. */
+enum { FL_BLOCKS, FL_EDGES, FL_BYTES, FL_INVAL, FL_EXEC, FL_FPMODE, FL_N };
+static u64 g_jstat_flush[FL_N], g_jstat_ntrans;
+
 static void jstat_dump(void) {
     static int done;
     if (done) return;
@@ -270,6 +274,16 @@ static void jstat_dump(void) {
     int fd = g_jstat_path
                  ? open(g_jstat_path, O_WRONLY | O_CREAT | O_APPEND, 0644)
                  : g_jstat_fd;
+    if (fd >= 0) {
+        u64 nf[FL_N], sum = 0;
+        for (int i = 0; i < FL_N; i++) sum += nf[i] = __atomic_load_n(&g_jstat_flush[i], __ATOMIC_RELAXED);
+        dprintf(fd, "[jit-stats pid %d] %llu blocks translated, %llu flushes (arena %llu, edges %llu, "
+                "code bytes %llu, invalidation %llu, exec %llu, fp mode %llu)\n",
+                (int)getpid(), (unsigned long long)__atomic_load_n(&g_jstat_ntrans, __ATOMIC_RELAXED),
+                (unsigned long long)sum, (unsigned long long)nf[FL_BLOCKS], (unsigned long long)nf[FL_EDGES],
+                (unsigned long long)nf[FL_BYTES], (unsigned long long)nf[FL_INVAL],
+                (unsigned long long)nf[FL_EXEC], (unsigned long long)nf[FL_FPMODE]);
+    }
     if (total && fd >= 0) {
         qsort(g_jstat, JSTAT_SLOTS, sizeof *g_jstat, jstat_cmp);
         dprintf(fd, "[jit-stats pid %d] %llu helper insns",
@@ -391,7 +405,7 @@ static int codemap_test(u64 pc) {
 
 static size_t jit_cache_size(void) {
     const char *s = getenv("A64_JIT_MB");
-    long mb = s ? atol(s) : 32;
+    long mb = s ? atol(s) : JIT_CACHE_DEFAULT_MB;
     if (mb < 1) mb = 1;
     /* A backend's direct branch must span the whole cache (block -> epilogue,
      * and one block -> another when chained). */
@@ -444,8 +458,11 @@ static const u8 *rx_of(JitEnv *env, const u8 *rw) {
     return env->cache_rx + (rw - env->cache_rw);
 }
 
-static void jit_flush_all(JitEnv *env) {
-    memset(env->hash, 0, JIT_HASH_SIZE * sizeof *env->hash);
+static void jit_flush_all(JitEnv *env, int why) {
+    if (UNLIKELY(__atomic_load_n(&g_jit_stats, __ATOMIC_RELAXED) > 0))
+        __atomic_add_fetch(&g_jstat_flush[why], 1, __ATOMIC_RELAXED);
+    if (madvise(env->hash, sizeof env->tables->hash, MADV_DONTNEED) != 0)
+        memset(env->hash, 0, sizeof env->tables->hash);
     memset(env->pages, 0, JIT_PAGE_TBL * sizeof *env->pages);
     memset(env->jcache, 0, sizeof env->jcache);
     env->nblocks = 0;
@@ -459,11 +476,7 @@ static void jit_env_destroy(JitEnv *env) {
     if (env->cache_rw) munmap(env->cache_rw, env->cache_size);
     if (env->cache_rx && env->cache_rx != env->cache_rw)
         munmap((void *)env->cache_rx, env->cache_size);
-    free(env->hash);
-    free(env->pages);
-    free(env->arena);
-    free(env->edges);
-    free(env->fixups);
+    if (env->tables) munmap(env->tables, sizeof *env->tables);
     free(env->reloc);
     memset(env, 0, sizeof *env);
 }
@@ -498,16 +511,24 @@ static int jit_env_init(JitEnv *env, CPU *c) {
     }
     EMU_UNLOCK(&g_jstat_mu, EMU_LK_JSTAT);
     if (cache_alloc(env) < 0) return -1;
-    env->hash = calloc(JIT_HASH_SIZE, sizeof *env->hash);
-    env->pages = calloc(JIT_PAGE_TBL, sizeof *env->pages);
-    env->arena = malloc(JIT_MAX_BLOCKS * sizeof *env->arena);
-    env->edges = malloc(2 * JIT_MAX_BLOCKS * sizeof *env->edges);
-    env->fixups = malloc(JIT_MAX_FIXUPS * sizeof *env->fixups);
-    if (!env->hash || !env->pages || !env->arena || !env->edges ||
-        !env->fixups) {
-        jit_env_destroy(env);
-        return -1;
-    }
+    JitTables *t = mmap(NULL, sizeof *t, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (t == MAP_FAILED) { jit_env_destroy(env); return -1; }
+    env->tables = t;
+    env->hash = t->hash;
+    env->pages = t->pages;
+    env->arena = t->arena;
+    env->edges = t->edges;
+    env->fixups = t->fixups;
+    /* A fork child builds its own (jit_fork_child), so fork need not copy
+     * the page tables of these, nor leave their pages copy-on-write here. */
+    madvise(t, sizeof *t, MADV_DONTFORK);
+    /* Most guests fill a few KiB of each table: keep the kernel from zeroing
+     * a huge page for every one of them. */
+    madvise(t, sizeof *t, MADV_NOHUGEPAGE);
+    madvise(env->cache_rw, env->cache_size, MADV_DONTFORK);
+    if (env->cache_rx != env->cache_rw)
+        madvise((void *)env->cache_rx, env->cache_size, MADV_DONTFORK);
     Emit e = { env->cache_rw, env->cache_rw + 4096,
                env->cache_rx, env->cache_rw, 0 };
     be_emit_thunks(&e, env);
@@ -762,7 +783,7 @@ static void jit_verify_skew(JitEnv *env, u64 pc) {
     u32 pad = 16u * (1 + (u32)(pc >> 2) % 61), dummies = 1 + (u32)(pc >> 2) % 5;
     if ((size_t)(env->end - env->ptr) < JIT_BLOCK_MAX_BYTES + pad ||
         env->nblocks + dummies + 1 >= JIT_MAX_BLOCKS)
-        jit_flush_all(env);
+        jit_flush_all(env, env->nblocks + dummies + 1 >= JIT_MAX_BLOCKS ? FL_BLOCKS : FL_BYTES);
     env->ptr += pad;
     while (dummies--) {
         JBlock *d = &env->arena[env->nblocks++];
@@ -787,10 +808,9 @@ static JBlock *jit_translate(JitEnv *env, CPU *c, u64 pc) {
         if (!pc_ent || !env->reloc) pc_on = 0;
     }
 retry:
-    if (env->nblocks >= JIT_MAX_BLOCKS ||
-        env->nedges + 2 > 2 * JIT_MAX_BLOCKS ||
-        (size_t)(env->end - env->ptr) < JIT_BLOCK_MAX_BYTES)
-        jit_flush_all(env);
+    if (env->nblocks >= JIT_MAX_BLOCKS) jit_flush_all(env, FL_BLOCKS);
+    else if (env->nedges + 2 > 2 * JIT_MAX_BLOCKS) jit_flush_all(env, FL_EDGES);
+    else if ((size_t)(env->end - env->ptr) < JIT_BLOCK_MAX_BYTES) jit_flush_all(env, FL_BYTES);
     if (pc_on && !pc_tried) {
         pc_tried = 1;
         pc_hit = pcache_lookup(c, pc, env->fpmode_seen, pc_ent);
@@ -840,6 +860,8 @@ retry:
         return NULL;
     }
 
+    if (UNLIKELY(__atomic_load_n(&g_jit_stats, __ATOMIC_RELAXED) > 0))
+        __atomic_add_fetch(&g_jstat_ntrans, 1, __ATOMIC_RELAXED);
     env->nblocks++;
     b->hash_next = env->hash[hash_pc(pc)];
     env->hash[hash_pc(pc)] = b;
@@ -918,19 +940,22 @@ void jit_execve_flush(void) {
     if (!jit_on()) return;
     pcache_exec();
     JitEnv *env = &g_jit_env;
-    if (env->active) jit_flush_all(env);
+    if (env->active) jit_flush_all(env, FL_EXEC);
     __atomic_add_fetch(&g_jit_inval_gen, 1, __ATOMIC_RELEASE);
     env->inval_gen_seen = __atomic_load_n(&g_jit_inval_gen, __ATOMIC_ACQUIRE);
     jit_notify_mapping_change();
 }
 
 void jit_fork_child(void) {
-    /* Single-threaded now; parent threads' registrations are meaningless and
-     * a dual-mapped cache aliases the parent's future writes. Reset all. */
+    /* Single-threaded now, and parent threads' registrations are meaningless.
+     * The parent's caches and tables did not come across (MADV_DONTFORK), and
+     * their addresses may already hold another mapping, so forget them without
+     * unmapping. */
     memset(g_jit_envs, 0, sizeof g_jit_envs);
     pcache_fork_child();
     JitEnv *env = &g_jit_env;
-    if (env->active) jit_env_destroy(env);
+    free(env->reloc);
+    memset(env, 0, sizeof *env);
     /* Read the way every other site reads it (the declaration): a fork
      * child is single-threaded, but the exiting thread below is not alone,
      * and a sibling's jstat_bump can be clearing the flag on an allocation
@@ -943,6 +968,8 @@ void jit_fork_child(void) {
         t_jstat_lost = 0;
         memset(g_jstat, 0, sizeof g_jstat);
         g_jstat_lost = g_jstat_icount = 0;
+        memset(g_jstat_flush, 0, sizeof g_jstat_flush);
+        g_jstat_ntrans = 0;
     }
 }
 
@@ -968,7 +995,7 @@ static void jit_service_interrupt(JitEnv *env) {
     unsigned long g = __atomic_load_n(&g_jit_inval_gen, __ATOMIC_ACQUIRE);
     if (g != env->inval_gen_seen) {
         env->inval_gen_seen = g;
-        jit_flush_all(env);   /* another thread invalidated code: start over */
+        jit_flush_all(env, FL_INVAL);   /* another thread invalidated code: start over */
     }
 }
 
@@ -1015,7 +1042,7 @@ void jit_run(CPU *c) {
         if (UNLIKELY((jit_fpmode(c) & JIT_FPMODE_XLATE_MASK) &&
                      !(env->fpmode_seen & JIT_FPMODE_XLATE_MASK))) {
             env->fpmode_seen |= jit_fpmode(c);
-            jit_flush_all(env);
+            jit_flush_all(env, FL_FPMODE);
             flush_seen = env->flush_count;
             prev = NULL;
         } else {
