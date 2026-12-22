@@ -67,50 +67,50 @@ typedef struct BE {
 static void e8(Emit *e, u8 b) {
     if (UNLIKELY(e->rw >= e->rw_end)) { e->overflow = 1; return; }
     *e->rw++ = b;
-    e->rx++;
 }
-/* e32 and e64 advance rw and rx with separate 8-byte stores, as e8 does. If
- * the compiler reloads both cursors as one 16-byte load after e8's two
- * 8-byte stores, store-to-load forwarding fails and every e32 after an e8
- * stalls until those stores retire. */
-static void e32(Emit *e, u32 v) {
+static __attribute__((noinline)) void put_tail(Emit *e, u64 v, unsigned n) {
+    for (; n; n--, v >>= 8) e8(e, (u8)v);
+}
+/* Append the low n (at most 8) bytes of v. Away from the end of the buffer
+ * all 8 are stored and the cursor moves by n. */
+static void put(Emit *e, u64 v, unsigned n) {
     u8 *p = e->rw;
-    if (UNLIKELY(p + 4 > e->rw_end)) { e->overflow = 1; return; }
-    memcpy(p, &v, 4);
-    e->rw = p + 4;
-    e->rx += 4;
+    if (UNLIKELY(e->rw_end - p < 8)) { put_tail(e, v, n); return; }
+    __builtin_memcpy(p, &v, 8);     /* no fortified overlap check */
+    e->rw = p + n;
 }
-static void e64(Emit *e, u64 v) {
-    u8 *p = e->rw;
-    if (UNLIKELY(p + 8 > e->rw_end)) { e->overflow = 1; return; }
-    memcpy(p, &v, 8);
-    e->rw = p + 8;
-    e->rx += 8;
-}
+static void e32(Emit *e, u32 v) { put(e, v, 4); }
+static void e64(Emit *e, u64 v) { put(e, v, 8); }
 
-static void rex(Emit *e, int w, int reg, int idx, int rm) {
-    u8 r = (u8)(0x40 | (w << 3) | ((reg >> 3) << 2) | ((idx >> 3) << 1) |
+static u8 rex_byte(int w, int reg, int idx, int rm) {
+    return (u8)(0x40 | (w << 3) | ((reg >> 3) << 2) | ((idx >> 3) << 1) |
                 (rm >> 3));
-    if (r != 0x40 || w) e8(e, r);   /* a bare 0x40 carries no bit: drop it */
+}
+static void rex(Emit *e, int w, int reg, int idx, int rm) {
+    u8 r = rex_byte(w, reg, idx, rm);
+    if (r != 0x40) e8(e, r);        /* a bare 0x40 carries no bit: drop it */
+}
+/* REX, when it carries a bit, then the low n (at most 7) bytes of v. */
+static void put_rex(Emit *e, int w, int reg, int rm, u64 v, unsigned n) {
+    u8 r = rex_byte(w, reg, 0, rm);
+    if (r != 0x40) { v = v << 8 | r; n++; }
+    put(e, v, n);
+}
+static u64 modrm(int mod, int reg, int rm) {
+    return (u64)(mod << 6 | (reg & 7) << 3 | (rm & 7));
 }
 
 /* reg-reg: opc reg, rm (direction per opcode) */
 static void op_rr(Emit *e, int w, u8 opc, int reg, int rm) {
-    rex(e, w, reg, 0, rm);
-    e8(e, opc);
-    e8(e, (u8)(0xC0 | ((reg & 7) << 3) | (rm & 7)));
+    put_rex(e, w, reg, rm, opc | modrm(3, reg, rm) << 8, 2);
 }
 static void op0f_rr(Emit *e, int w, u8 opc, int reg, int rm) {
-    rex(e, w, reg, 0, rm);
-    e8(e, 0x0F); e8(e, opc);
-    e8(e, (u8)(0xC0 | ((reg & 7) << 3) | (rm & 7)));
+    put_rex(e, w, reg, rm, 0x0F | (u64)opc << 8 | modrm(3, reg, rm) << 16, 3);
 }
 /* [base + disp32] with base in {r14, r15} (low3 6/7: no SIB/RIP cases) */
 static void op_rm(Emit *e, int w, u8 opc, int reg, int base, s32 disp) {
-    rex(e, w, reg, 0, base);
-    e8(e, opc);
-    e8(e, (u8)(0x80 | ((reg & 7) << 3) | (base & 7)));
-    e32(e, (u32)disp);
+    put_rex(e, w, reg, base,
+            opc | modrm(2, reg, base) << 8 | (u64)(u32)disp << 16, 6);
 }
 static void ld64(Emit *e, int reg, int base, s32 disp) { op_rm(e, 1, 0x8B, reg, base, disp); }
 static void st64(Emit *e, int reg, int base, s32 disp) { op_rm(e, 1, 0x89, reg, base, disp); }
@@ -119,9 +119,7 @@ static void st32(Emit *e, int reg, int base, s32 disp) { op_rm(e, 0, 0x89, reg, 
 
 static void mov_ri(Emit *e, int w, int reg, u64 imm) {
     if (!w || imm <= 0xffffffffu) {              /* B8+r imm32 zero-extends */
-        rex(e, 0, 0, 0, reg);
-        e8(e, (u8)(0xB8 | (reg & 7)));
-        e32(e, (u32)imm);
+        put_rex(e, 0, 0, reg, (u64)(0xB8 | (reg & 7)) | (u64)(u32)imm << 8, 5);
     } else {
         rex(e, 1, 0, 0, reg);
         e8(e, (u8)(0xB8 | (reg & 7)));
@@ -135,62 +133,51 @@ static void mov_rr(Emit *e, int w, int dst, int src) {
 
 /* 81 /n imm32 group (n: 0 add, 1 or, 4 and, 5 sub, 6 xor, 7 cmp) */
 static void alu_ri32(Emit *e, int w, int n, int rm, u32 imm) {
-    rex(e, w, 0, 0, rm);
-    e8(e, 0x81);
-    e8(e, (u8)(0xC0 | (n << 3) | (rm & 7)));
-    e32(e, imm);
+    put_rex(e, w, 0, rm, 0x81 | modrm(3, n, rm) << 8 | (u64)imm << 16, 6);
 }
 static int imm_is_s32(u64 v) { return (u64)(s64)(s32)v == v; }
 
 /* shifts: C1 /n imm8, D3 /n by cl (n: 4 shl, 5 shr, 7 sar, 1 ror) */
 static void shift_ri(Emit *e, int w, int n, int rm, unsigned amt) {
-    rex(e, w, 0, 0, rm);
-    e8(e, 0xC1);
-    e8(e, (u8)(0xC0 | (n << 3) | (rm & 7)));
-    e8(e, (u8)amt);
+    put_rex(e, w, 0, rm, 0xC1 | modrm(3, n, rm) << 8 | (u64)(u8)amt << 16, 3);
 }
 static void shift_cl(Emit *e, int w, int n, int rm) {
-    rex(e, w, 0, 0, rm);
-    e8(e, 0xD3);
-    e8(e, (u8)(0xC0 | (n << 3) | (rm & 7)));
+    put_rex(e, w, 0, rm, 0xD3 | modrm(3, n, rm) << 8, 2);
 }
 
 static void reloc_last4(BE *be, u32 kind) {
     JReloc *r = be->env->reloc;
     if (!r || !r->on || be->e->overflow) return;
     if (r->n >= JIT_RELOC_MAX) { r->ovf = 1; return; }
-    u32 off = (u32)(be->e->rx - be->b->code) - 4;
+    u32 off = (u32)(emit_rx(be->e) - be->b->code) - 4;
     r->v[r->n++] = (off << 2) | kind;
 }
 
 static void jmp_to(Emit *e, const u8 *target) {
-    s64 rel = target - (e->rx + 5);
-    e8(e, 0xE9);
-    e32(e, (u32)(s32)rel);
+    s64 rel = target - (emit_rx(e) + 5);
+    put(e, 0xE9 | (u64)(u32)(s32)rel << 8, 5);
 }
 static u8 *jcc_fwd(Emit *e, int cc) {
-    e8(e, 0x0F); e8(e, (u8)(0x80 | cc));
-    u8 *pos = e->rw;
-    e32(e, 0);
+    u8 *pos = e->rw + 2;
+    put(e, 0x0F | (u64)(0x80 | cc) << 8, 6);
     return pos;
 }
 static u8 *jmp_fwd(Emit *e) {
-    e8(e, 0xE9);
-    u8 *pos = e->rw;
-    e32(e, 0);
+    u8 *pos = e->rw + 1;
+    put(e, 0xE9, 5);
     return pos;
 }
 static void fwd_here(Emit *e, u8 *pos) {
     if (!pos || e->overflow) return;
     s32 rel = (s32)(e->rw - (pos + 4));
-    memcpy(pos, &rel, 4);
+    __builtin_memcpy(pos, &rel, 4);
 }
 
 /* Offset of the emission cursor from the code-cache base, for the bus-fault
  * fixup table (see JFixup): a host SIGBUS inside an inline access resumes at
  * that access's slow path. */
 static u32 cache_off(BE *be) {
-    return (u32)(be->e->rx - be->env->cache_rx);
+    return (u32)(emit_rx(be->e) - be->env->cache_rx);
 }
 
 /* ---- register allocator ---- */
@@ -548,7 +535,7 @@ static void exit_stub(BE *be, int slot, u64 target_pc, int stub_kind,
     if (stub_kind != FL_MEM) recompose_from_rax(be, stub_kind);
     icount_add(be, icnt);
     b->exit_pc[slot] = target_pc;
-    b->exit_off[slot] = (u32)(e->rx - b->code);
+    b->exit_off[slot] = (u32)(emit_rx(e) - b->code);
     /* movabs rax, pc ; mov [r14+pc], rax  (first 5 bytes are the patch) */
     rex(e, 1, 0, 0, RAX);
     e8(e, 0xB8);
@@ -574,7 +561,7 @@ static void exit_plain(BE *be, u32 icnt) {
 int be_available(void) { return 1; }
 
 void be_emit_thunks(Emit *e, JitEnv *env) {
-    env->enter = (u32 (*)(JitEnv *, const u8 *))(uintptr_t)e->rx;
+    env->enter = (u32 (*)(JitEnv *, const u8 *))(uintptr_t)emit_rx(e);
     e8(e, 0x55);                                  /* push rbp */
     e8(e, 0x53);                                  /* push rbx */
     e8(e, 0x41); e8(e, 0x54);                     /* push r12 */
@@ -586,7 +573,7 @@ void be_emit_thunks(Emit *e, JitEnv *env) {
     op_rm(e, 1, 0x8B, R14, RDI, (s32)offsetof(JitEnv, c)); /* mov r14,[rdi+c] */
     e8(e, 0xFF); e8(e, 0xE6);                     /* jmp rsi */
 
-    env->epilogue_rx = e->rx;
+    env->epilogue_rx = emit_rx(e);
     e8(e, 0x48); e8(e, 0x83); e8(e, 0xC4); e8(e, 0x08);   /* add rsp, 8 */
     e8(e, 0x41); e8(e, 0x5F);                     /* pop r15 */
     e8(e, 0x41); e8(e, 0x5E);                     /* pop r14 */
@@ -1015,18 +1002,14 @@ fast:;
 /* SSE op xmm_dst, [r14+disp] / xmm_dst, xmm_src. pfx: 0, 0x66, 0xF2, 0xF3.
  * xmm8-15 encode via REX (after the mandatory prefix). */
 static void sse_mem(Emit *e, u8 pfx, u8 opc, int xreg, s32 disp) {
-    if (pfx) e8(e, pfx);
-    e8(e, (u8)(0x41 | ((xreg >> 3) << 2)));      /* REX.B r14 (+.R xmm8+) */
-    e8(e, 0x0F); e8(e, opc);
-    e8(e, (u8)(0x80 | ((xreg & 7) << 3) | (R14 & 7)));
+    if (pfx) e8(e, pfx);                         /* REX.B r14 (+.R xmm8+) */
+    put_rex(e, 0, xreg, R14,
+            0x0F | (u64)opc << 8 | modrm(2, xreg, R14) << 16, 3);
     e32(e, (u32)disp);
 }
 static void sse_rr(Emit *e, u8 pfx, u8 opc, int xdst, int xsrc) {
     if (pfx) e8(e, pfx);
-    u8 r = (u8)(0x40 | ((xdst >> 3) << 2) | (xsrc >> 3));
-    if (r != 0x40) e8(e, r);
-    e8(e, 0x0F); e8(e, opc);
-    e8(e, (u8)(0xC0 | ((xdst & 7) << 3) | (xsrc & 7)));
+    op0f_rr(e, 0, opc, xdst, xsrc);
 }
 /* SSE4.1 three-byte-opcode form: 66 0F 38 opc /r */
 static void sse38_rr(Emit *e, u8 opc, int xdst, int xsrc) {
@@ -3275,7 +3258,7 @@ static void mov_zext_rax(Emit *e, unsigned szlog, int src) {
     e8(e, (u8)(0xC0 | (RAX << 3) | (src & 7)));
 }
 static void jcc_to(Emit *e, int cc, const u8 *target) {
-    s64 rel = target - (e->rx + 6);
+    s64 rel = target - (emit_rx(e) + 6);
     e8(e, 0x0F); e8(e, (u8)(0x80 | cc));
     e32(e, (u32)(s32)rel);
 }
@@ -3403,7 +3386,7 @@ static void emit_atomic(BE *be, const IRBlock *ir, int i) {
                 }
             } else {                             /* need old: cmpxchg loop */
                 ld_zext_rdx(e, szlog);           /* rax = expected */
-                const u8 *loop = e->rx;
+                const u8 *loop = emit_rx(e);
                 mov_rr(e, 1, RCX, hb);
                 if (kind == AT_LDCLR) {
                     rex(e, 1, 0, 0, RCX); e8(e, 0xF7); e8(e, 0xD1);  /* not */
@@ -3428,7 +3411,7 @@ static void emit_atomic(BE *be, const IRBlock *ir, int i) {
             int mx = (kind == AT_LDSMAX || kind == AT_LDUMAX);
             u8 cc = (u8)(sgn ? (mx ? CC_G : CC_L) : (mx ? CC_A : CC_B));
             ld_zext_rdx(e, szlog);               /* rax = expected (zext) */
-            const u8 *loop = e->rx;
+            const u8 *loop = emit_rx(e);
             if (sgn) {
                 mov_sext_r(e, szlog, RSI, RAX);  /* va in rsi is dead here */
                 mov_sext_r(e, szlog, RCX, hb);
