@@ -69,15 +69,23 @@ static void e8(Emit *e, u8 b) {
     *e->rw++ = b;
     e->rx++;
 }
+/* e32 and e64 advance rw and rx with separate 8-byte stores, as e8 does. If
+ * the compiler reloads both cursors as one 16-byte load after e8's two
+ * 8-byte stores, store-to-load forwarding fails and every e32 after an e8
+ * stalls until those stores retire. */
 static void e32(Emit *e, u32 v) {
-    if (UNLIKELY(e->rw + 4 > e->rw_end)) { e->overflow = 1; return; }
-    memcpy(e->rw, &v, 4);
-    e->rw += 4; e->rx += 4;
+    u8 *p = e->rw;
+    if (UNLIKELY(p + 4 > e->rw_end)) { e->overflow = 1; return; }
+    memcpy(p, &v, 4);
+    e->rw = p + 4;
+    e->rx += 4;
 }
 static void e64(Emit *e, u64 v) {
-    if (UNLIKELY(e->rw + 8 > e->rw_end)) { e->overflow = 1; return; }
-    memcpy(e->rw, &v, 8);
-    e->rw += 8; e->rx += 8;
+    u8 *p = e->rw;
+    if (UNLIKELY(p + 8 > e->rw_end)) { e->overflow = 1; return; }
+    memcpy(p, &v, 8);
+    e->rw = p + 8;
+    e->rx += 8;
 }
 
 static void rex(Emit *e, int w, int reg, int idx, int rm) {
