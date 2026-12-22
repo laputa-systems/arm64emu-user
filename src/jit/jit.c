@@ -46,6 +46,7 @@
 #include "startprof.h"
 #include "predecode.h"
 #include "jit_priv.h"
+#include "pcache.h"
 #include "ir.h"
 
 int g_jit;                          /* -jit (main.c) */
@@ -479,6 +480,7 @@ static void jit_env_destroy(JitEnv *env) {
     free(env->arena);
     free(env->edges);
     free(env->fixups);
+    free(env->reloc);
     memset(env, 0, sizeof *env);
 }
 
@@ -638,6 +640,7 @@ static void jit_drop_range(JitEnv *env, u64 first, u64 npages) {
 /* exit/exit_group terminate via _exit (no atexit); the syscall handlers call
  * this so an enabled stats report still gets written. */
 void jit_stats_flush(void) {
+    pcache_flush();
     if (__atomic_load_n(&g_jit_stats, __ATOMIC_RELAXED) > 0) jstat_dump();
 }
 
@@ -740,18 +743,84 @@ u32 jit_exec1_ic(CPU *c, u64 pc, u32 insn) {
 
 static __thread IRBlock *t_ir;      /* ~17 KB: heap-allocated lazily */
 
+static JBlock *jit_install_cached(JitEnv *env, u64 pc, const PCHit *h) {
+    JBlock *b = &env->arena[env->nblocks];
+    u8 *rw = env->ptr;
+    const u8 *rx = rx_of(env, rw);
+    pcache_materialize(h, rw, rx, env->epilogue_rx, env->nblocks);
+    b->pc = pc;
+    b->ninsns = h->ninsns;
+    b->code = rx;
+    b->exit_pc[0] = h->exit_pc[0];
+    b->exit_pc[1] = h->exit_pc[1];
+    b->exit_off[0] = h->exit_off[0];
+    b->exit_off[1] = h->exit_off[1];
+    b->patched[0] = b->patched[1] = 0;
+    b->in_head = ~0u;
+    u32 base = (u32)(rx - env->cache_rx);
+    for (u32 i = 0; i < h->nfix; i++)
+        be_fixup_add(env, base + h->fix[2 * i], base + h->fix[2 * i + 1]);
+    env->nblocks++;
+    b->hash_next = env->hash[hash_pc(pc)];
+    env->hash[hash_pc(pc)] = b;
+    JBlock **ph = &env->pages[(u32)(pc >> 12) & (JIT_PAGE_TBL - 1)];
+    b->page_next = *ph;
+    *ph = b;
+    codemap_mark(pc);
+    be_flush_icache(rx, rw, h->code_len);
+    env->ptr = env->cache_rw + (((rw + h->code_len - env->cache_rw) + 15) & ~15L);
+    return b;
+}
+
+/* Verify mode only: move the fresh translation off the position it was
+ * recorded at, so a relocation the cache missed shows as a byte difference. */
+static void jit_verify_skew(JitEnv *env, u64 pc) {
+    u32 pad = 16u * (1 + (u32)(pc >> 2) % 61), dummies = 1 + (u32)(pc >> 2) % 5;
+    if ((size_t)(env->end - env->ptr) < JIT_BLOCK_MAX_BYTES + pad ||
+        env->nblocks + dummies + 1 >= JIT_MAX_BLOCKS)
+        jit_flush_all(env, env->nblocks + dummies + 1 >= JIT_MAX_BLOCKS ? FL_BLOCKS : FL_BYTES);
+    env->ptr += pad;
+    while (dummies--) {
+        JBlock *d = &env->arena[env->nblocks++];
+        memset(d, 0, sizeof *d);
+        d->pc = ~0ULL;
+        d->in_head = ~0u;
+        d->exit_pc[0] = d->exit_pc[1] = ~0ULL;
+    }
+}
+
 static JBlock *jit_translate(JitEnv *env, CPU *c, u64 pc) {
     if (!t_ir) {
         t_ir = malloc(sizeof *t_ir);
         if (!t_ir) { jit_disable(); return NULL; }
     }
     u32 max_insns = JIT_MAX_BLOCK_INSNS;
-    if (UNLIKELY(__atomic_load_n(&g_jit_stats, __ATOMIC_RELAXED) > 0))
-        __atomic_add_fetch(&g_jstat_ntrans, 1, __ATOMIC_RELAXED);
+    int pc_on = pcache_active(), pc_hit = 0, pc_tried = 0;
+    PCHit *pc_ent = NULL;
+    if (pc_on) {
+        pc_ent = pcache_hit_buf();
+        if (!env->reloc) env->reloc = calloc(1, sizeof *env->reloc);
+        if (!pc_ent || !env->reloc) pc_on = 0;
+    }
 retry:
     if (env->nblocks >= JIT_MAX_BLOCKS) jit_flush_all(env, FL_BLOCKS);
     else if (env->nedges + 2 > 2 * JIT_MAX_BLOCKS) jit_flush_all(env, FL_EDGES);
     else if ((size_t)(env->end - env->ptr) < JIT_BLOCK_MAX_BYTES) jit_flush_all(env, FL_BYTES);
+    if (pc_on && !pc_tried) {
+        pc_tried = 1;
+        pc_hit = pcache_lookup(c, pc, env->fpmode_seen, pc_ent);
+        if (pc_hit < 0) return NULL;
+        if (pc_hit > 0) {
+            if (pcache_verify()) {
+                jit_verify_skew(env, pc);
+            } else {
+                u64 t0 = UNLIKELY(g_sprof) ? sprof_now() : 0;
+                JBlock *hb = jit_install_cached(env, pc, pc_ent);
+                if (UNLIKELY(g_sprof)) pcache_time_install(sprof_now() - t0);
+                return hb;
+            }
+        }
+    }
 
     /* The entry fetch can legitimately fault (jump to an unmapped or
      * non-executable page): the abort is recorded and emu_loop delivers it. */
@@ -767,6 +836,11 @@ retry:
     b->code = e.rx;
 
     u32 fixups_before = env->nfixups;
+    if (env->reloc) {
+        env->reloc->on = (u32)pc_on;
+        env->reloc->n = 0;
+        env->reloc->ovf = 0;
+    }
     if (be_emit_block(&e, env, b, t_ir) < 0) {
         /* Discard the abandoned attempt's fixups along with its code, or the
          * table would stop being sorted by offset and the binary search in
@@ -781,6 +855,8 @@ retry:
         return NULL;
     }
 
+    if (UNLIKELY(__atomic_load_n(&g_jit_stats, __ATOMIC_RELAXED) > 0))
+        __atomic_add_fetch(&g_jstat_ntrans, 1, __ATOMIC_RELAXED);
     env->nblocks++;
     b->hash_next = env->hash[hash_pc(pc)];
     env->hash[hash_pc(pc)] = b;
@@ -791,6 +867,20 @@ retry:
 
     be_flush_icache(b->code, env->ptr, (size_t)(e.rw - env->ptr));
     if (UNLIKELY(g_jdump_prefix != NULL)) jdump_block(env, c, b, e.rw);
+    if (pc_on) {
+        u32 code_len = (u32)(e.rw - env->ptr);
+        if (pc_hit > 0) {
+            /* A shrunk retranslation is a different block, not comparable. */
+            if (max_insns == JIT_MAX_BLOCK_INSNS &&
+                !pcache_same(pc_ent, env, b, fixups_before, code_len)) {
+                fprintf(stderr, "arm64chroot: pcache verify: block %#llx differs from a fresh translation\n",
+                        (unsigned long long)pc);
+                abort();
+            }
+        } else {
+            pcache_record(env, b, t_ir->fpmode, t_ir->src, code_len, fixups_before);
+        }
+    }
     env->ptr = env->cache_rw + (((e.rw - env->cache_rw) + 15) & ~15L);
     return b;
 }
@@ -843,6 +933,7 @@ void jit_invalidate_range(u64 addr, u64 len) {
 
 void jit_execve_flush(void) {
     if (!jit_on()) return;
+    pcache_exec();
     JitEnv *env = &g_jit_env;
     if (env->active) jit_flush_all(env, FL_EXEC);
     __atomic_add_fetch(&g_jit_inval_gen, 1, __ATOMIC_RELEASE);
@@ -854,6 +945,7 @@ void jit_fork_child(void) {
     /* Single-threaded now; parent threads' registrations are meaningless and
      * a dual-mapped cache aliases the parent's future writes. Reset all. */
     memset(g_jit_envs, 0, sizeof g_jit_envs);
+    pcache_fork_child();
     JitEnv *env = &g_jit_env;
     if (env->active) jit_env_destroy(env);
     /* Read the way every other site reads it (the declaration): a fork
@@ -874,6 +966,7 @@ void jit_fork_child(void) {
 void jit_thread_exit(void) {
     free(t_ir);
     t_ir = NULL;
+    pcache_hit_free();
     JitEnv *env = &g_jit_env;
     if (!env->active) return;
     if (__atomic_load_n(&g_jit_stats, __ATOMIC_RELAXED) > 0) jstat_merge(env->c->icount);

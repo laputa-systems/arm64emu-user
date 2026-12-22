@@ -78,6 +78,16 @@ typedef struct JEdge {
  * (x86-64: r15, arm64: x27) and addresses the fields BEFORE jcache at fixed
  * small offsets (arm64 LDR imm12 reach); keep new generated-code-visible
  * fields in that leading group, 8-aligned. */
+/* Relocation sites of the block being emitted, collected for the persistent
+ * translation cache (pcache.c) while `on` is set: each is (byte offset from the
+ * block's code << 2) | JREL_*. `ovf` means the block outgrew the table and
+ * cannot be cached. Heap-allocated only when the cache is active. */
+#define JIT_RELOC_MAX 2048
+typedef struct JReloc {
+    u32 on, n, ovf;
+    u32 v[JIT_RELOC_MAX];
+} JReloc;
+
 typedef struct JitEnv {
     CPU *c;                     /* pinned second register loads this (offset 0) */
     volatile u32 interrupt;     /* safepoint flag: signal/invalidate/mapping */
@@ -148,7 +158,14 @@ typedef struct JitEnv {
 #define JIT_THRASH_SLOTS 64
 #define JIT_THRASH_LIMIT 32
     struct { u64 page; u32 count; } thrash[JIT_THRASH_SLOTS];
+
+    JReloc *reloc;              /* NULL unless the persistent cache is on */
 } JitEnv;
+
+/* A rel32 to the shared epilogue thunk, or the imm32 exit id (block index << 1
+ * | chain slot) of exit slot 0 or 1. Everything else in an x86-64 block is
+ * position independent: helpers and the D-TLB come through JitEnv. */
+enum { JREL_EPI = 0, JREL_EID0 = 1, JREL_EID1 = 2 };
 
 _Static_assert(sizeof(struct JCEnt) == 16,
                "the jump cache is indexed by generated code with a shift");
@@ -186,6 +203,8 @@ int  be_vop_ok(unsigned vclass, u32 insn);
 void be_flush_icache(const u8 *rx, const u8 *rw, size_t len);
 /* Record one inline memory access for bus-fault recovery (see JFixup). */
 void be_fixup_add(JitEnv *env, u32 fast_off, u32 slow_off);
+/* Host capabilities and codegen knobs that change the emitted bytes. */
+u64  be_codegen_caps(void);
 
 /* ---- helpers called from generated code (jit.c) ---- */
 

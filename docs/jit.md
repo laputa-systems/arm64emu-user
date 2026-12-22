@@ -300,13 +300,83 @@ on old Android, which the process-lifetime SIGSYS net turns into `-ENOSYS` —
 `--jit` warns once and the interpreter runs. Any new raw syscall here is subject
 to the same Android Oreo allow-list audit as the rest of the tree.
 
+## Persistent translation cache (experiment, x86-64 hosts)
+
+`A64_PCACHE=<absolute dir>` (with `--jit`) reuses translated blocks across processes.
+Off by default; `A64_PCACHE_STATS=1` prints hit, miss and size counts at exit;
+`A64_PCACHE_VERIFY=1` translates every hit afresh at a different cache position
+and aborts unless the relocated cached bytes equal them.
+
+Only blocks inside the program image and its interpreter are cached. A block
+is a function of its pc, the guest words it was decoded from, the thread's FP-mode
+set, the host capabilities and codegen knobs, and the emulator build, plus its
+position in the code cache. Position enters in two places only: the rel32 to the
+epilogue thunk and the exit id (block index and chain slot) each exit stub
+returns. The backend records those sites (`JitEnv.reloc`); everything else
+(helpers, the D-TLB, `CPU*`) comes through `JitEnv` registers. Blocks are stored
+unchained and chained afresh.
+
+- **Files.** `<dir>/<build+host key>-<image>/<hash>.seg`: immutable segments, each a
+  header, a pc hash table and checksummed entries holding the words, code,
+  relocation sites and fault fixups. Writers publish by rename; at exit a process
+  writes the blocks it translated, and merges and deduplicates when four or more
+  segments exist.
+- **Key.** A hash of the emulator executable's content, `be_codegen_caps()` (CPU
+  features and fuse/VRA knobs), `A64_JIT_PDMAX/SLOWMEM/SSE`, and the format. The image
+  is the guest path, size and mtime, which only partitions: a hit also needs the live
+  guest words to equal the stored ones (and the FP-mode set), so a rebuilt or
+  patched binary misses instead of running stale code.
+- **Trust.** The cache is host code that the emulator runs, so the directory must
+  stay out of guest reach. When the rootfs is not `/`, a cache root inside the rootfs
+  or inside a read-write `--bind` source (checked after resolving `..` and symlinks
+  in the parent directory) is refused with a message and the run proceeds uncached,
+  because the guest could write the native code the emulator would then run; a
+  read-only bind is allowed. With rootfs `/` the guest already has the invoker's
+  filesystem access and nothing is checked. The root, the partition and every segment must be owned by the effective
+  uid and not group- or other-writable, and are opened without following symlinks;
+  anything else is refused (a bad root or partition disables the cache with a
+  message, a bad segment is skipped and counted). Entries are copied out of the
+  mapping, bounded and checksummed before use. The checksum catches corruption,
+  not forgery: whoever can write the cache as this uid can already run code as
+  this uid.
+- **Truncation while mapped.** Segments are mapped, not copied: copying a 9 to 40 MB
+  segment at every start would cost about as much as the translation it saves. The
+  size is checked against the header before mapping, and the emulator never
+  truncates or rewrites a published segment (it renames new files in and unlinks
+  old ones, which leaves live mappings valid). A SIGBUS therefore needs the owner
+  to truncate a published segment under a running process, which the ownership
+  rule already puts outside the threat model. An I/O error on the cache's file
+  system (a failing disk, a network file system that drops) can also raise SIGBUS
+  on a mapped page, as it can for any mapped file; keep the cache on a local
+  file system.
+- **Lifecycle.** The root is bounded by `A64_PCACHE_MAX_BYTES` (default 1 GiB).
+  A process that wrote a segment then sums every segment under the root and unlinks
+  the least recently used first (by mtime, never the one just written), removes
+  partitions it empties, and removes temp files older than an hour. A rebuilt
+  emulator or guest (new content hash or mtime) starts a new partition; the old
+  one is no longer used, so it ages out. Loaders refresh a segment's mtime at most once an hour, so a segment in
+  use is not evicted for being old. Within a partition, four or more segments are
+  merged into one. The exit-time merge allocates and writes outside the lock that
+  guards the recording buffer, so threads still running do not wait on it.
+- **Not covered.** Code outside the program image and interpreter (dlopen,
+  `ld.so`-loaded libraries), and fsync (a torn file fails its checksum).
+
 ## Testing
 
 - `make test-jit` first runs `tests/run_consist.sh` (random-input FP
   consistency, jit vs. interpreter on the same host — the FP corner semantics
-  are host-C by design and have no qemu oracle), then the entire differential
-  suite (bit-exact vs. `qemu-aarch64`) with `--jit` on, through a wrapper
-  script. `tests/asm/round3.S` and `tests/asm/round4.S`
+  are host-C by design and have no qemu oracle) and `tests/run_pcache.sh`
+  (persistent cache, x86-64 hosts: cold, warm and verify-mode runs of a small
+  corpus equal the uncached run, including a threaded guest, a fork-and-exec
+  chain and a dynamically linked guest; self-modifying code and a rebuilt binary
+  of the same size and mtime, each changing a word that is not the first of its
+  block; FP-mode switches mid-run; a cache recorded under another codegen knob
+  is not read; verify mode aborts on a re-sealed forged segment; damaged,
+  group-writable and symlinked segments, partitions and roots fall back; a
+  cache inside the rootfs or a writable bind is refused; concurrent writers;
+  variants compact; the size bound evicts), then the entire
+  differential suite (bit-exact vs. `qemu-aarch64`) with `--jit` on, through a
+  wrapper script. `tests/asm/round3.S` and `tests/asm/round4.S`
   are the targeted vectors for everything inlined in rounds 3–4 (addressing
   forms, bitfields, DC ZVA, LSE min/max, the vector classes, scalar SIMD,
   the ADC/SBC family through every x86 flag state, and fused-run page
