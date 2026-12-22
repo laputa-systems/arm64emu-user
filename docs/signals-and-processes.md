@@ -1562,7 +1562,9 @@ Whichever thread turns out to be the last one alive then performs the process
 teardown and carries the status out (`process_exit`). The status itself is not
 the obvious one: with no `exit_group` involved the parent sees the code of the
 thread that exits **last**, not the leader's, so every `exit(2)` overwrites
-`m->group_exit_code` and the last writer wins.
+`m->group_exit_code` and the last writer wins. The first `exit_group` ends that:
+it fixes the status, and neither a later `exit(2)` nor a second `exit_group`
+changes it.
 
 ## ptrace(2) (`src/ptracetab.c`, `src/sys_ptrace.c`)
 

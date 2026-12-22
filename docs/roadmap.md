@@ -384,12 +384,29 @@ system emulation. Do not register binfmt or silently fall back to QEMU.
   CPU time, wall time and memory against the repaired reference. If it
   cannot meet these constraints, retain the working reference and adopt
   only proven delegations; no wholesale rewrite on architectural faith.
+- **Kernel-paths status (#31, draft, 2026-12-21).** `--kernel-paths`, in
+  its own user and mount namespace or inside bwrap, matches the legacy
+  resolver on all 282 fixtures and the XSH and Crabc corpus. The only
+  differences come from the single-id map. The chosen direction is
+  kernel-only paths, gated on correctness parity, in five steps; #31 has
+  them. Step 1, id parity, stopped at its stop condition. An unprivileged
+  subordinate id map is possible in CI but not on threadripper as
+  configured. Even a full map leaves real root and the caller's
+  supplementary groups unmapped, so host-root-owned files outside /proc
+  read as 65534. Kernel-only paths wait on an owner decision: either
+  approve the threadripper subid setup and accept that residual, or keep
+  the legacy resolver.
 - In parallel, assess direct/reserved guest address mapping versus the
   existing soft MMU/D-TLB. Keep the reference memory path until the
   experiment proves guest address-space, protection, mapping, fault,
   shared-memory and code-invalidation semantics. Measure memory-intensive
   kernels, startup, RSS and guest page-size behavior. Reject a fast path
   with weaker correctness or isolation.
+  Measured 2026-12-21 (#33): the probe costs 5–11% of XSH user cycles and
+  under 4% on Crabc. That is no-go until translation cost falls; then
+  re-measure with `A64_JIT_PROBE_DUP`. A fixed-offset mapping with a 45-bit
+  guest window fits beside the emulator; a full 47- or 48-bit guest needs
+  LA57. #33 stays a draft branch to keep the measurement hooks.
 
 ### P1 / phase 3 — extract and incrementally port the retained core
 
@@ -426,6 +443,10 @@ path depend on their success.
   explicit gaps. Select a fast first tier, optimizing second tier, or AOT
   use only if measurements warrant it; do not start a new backend project
   or broaden Forge's scope without evidence.
+- **Translation cost.** Emulator C, mostly translation, takes 73% of Crabc
+  and 44% of XSH user cycles under `-j`. #32 removed a store-forwarding
+  stall in the emitter, leaving the emitted code identical. It saved 16.8%
+  of Crabc user cycles and 7–16% on XSH.
 - **Persistent translation caching is core R&D.** Prove reuse between
   independent executions of a pinned ELF with relocatable code, correct
   identity and invalidation, host CPU feature and translator-version keys,

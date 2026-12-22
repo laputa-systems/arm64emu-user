@@ -66,13 +66,23 @@ static u32 stop_gen_bump(struct Machine *m) {
     return g;
 }
 
+static int group_exit_store(struct Machine *m, int code, int flag) {
+    int cur = __atomic_load_n(&m->group_exit_code, __ATOMIC_ACQUIRE);
+    do {
+        if (cur & GROUP_EXIT_SET) return cur & 0xff;
+    } while (!__atomic_compare_exchange_n(&m->group_exit_code, &cur,
+                                          code | flag, false,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+    return code;
+}
+
 /* Everything the process gives back before it dies, then the status the group
  * agreed on. Shared by exit_group, by a lone main thread's exit(2), and by
  * whichever thread turns out to be the last one alive when the main thread has
  * already parked. */
 static __attribute__((noreturn)) void process_exit(CPU *c) {
     struct Machine *m = c->m;
-    int code = __atomic_load_n(&m->group_exit_code, __ATOMIC_ACQUIRE);
+    int code = __atomic_load_n(&m->group_exit_code, __ATOMIC_ACQUIRE) & 0xff;
     robust_list_exit_group(c);  /* every thread's robust futexes: OWNER_DIED */
     vfork_child_flush(c);       /* a vfork child's writes, to its parent; the
                                  * OWNER_DIED marks above among them */
@@ -142,9 +152,10 @@ SYSDEF(exit) {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
     struct Machine *m = c->m;
     int code = (int)a0 & 0xff, ws = code << 8;
-    /* Every exit(2) rewrites the status the process will carry out; the last
-     * one to run is the one that counts, which is what the kernel reports. */
-    __atomic_store_n(&m->group_exit_code, code, __ATOMIC_RELEASE);
+    /* Until an exit_group runs, every exit(2) rewrites the status the process
+     * will carry out; the last one to run is the one that counts, which is what
+     * the kernel reports. */
+    group_exit_store(m, code, 0);
 
     /* A spawned guest thread (tid != pid) ends just itself; the run loop
      * returns and thread_entry does the CLONE_CHILD_CLEARTID futex wake and
@@ -192,8 +203,8 @@ SYSDEF(exit) {
 
 SYSDEF(exit_group) {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
-    __atomic_store_n(&c->m->group_exit_code, (int)a0 & 0xff, __ATOMIC_RELEASE);
-    ptrace_report_exit_stop(c, ((int)a0 & 0xff) << 8);   /* PTRACE_EVENT_EXIT */
+    int code = group_exit_store(c->m, (int)a0 & 0xff, GROUP_EXIT_SET);
+    ptrace_report_exit_stop(c, code << 8);   /* PTRACE_EVENT_EXIT */
     process_exit(c);
 }
 
