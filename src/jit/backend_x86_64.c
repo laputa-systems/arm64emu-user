@@ -76,7 +76,7 @@ static __attribute__((noinline)) void put_tail(Emit *e, u64 v, unsigned n) {
 static void put(Emit *e, u64 v, unsigned n) {
     u8 *p = e->rw;
     if (UNLIKELY(e->rw_end - p < 8)) { put_tail(e, v, n); return; }
-    memcpy(p, &v, 8);
+    __builtin_memcpy(p, &v, 8);     /* no fortified overlap check */
     e->rw = p + n;
 }
 static void e32(Emit *e, u32 v) { put(e, v, 4); }
@@ -170,7 +170,7 @@ static u8 *jmp_fwd(Emit *e) {
 static void fwd_here(Emit *e, u8 *pos) {
     if (!pos || e->overflow) return;
     s32 rel = (s32)(e->rw - (pos + 4));
-    memcpy(pos, &rel, 4);
+    __builtin_memcpy(pos, &rel, 4);
 }
 
 /* Offset of the emission cursor from the code-cache base, for the bus-fault
