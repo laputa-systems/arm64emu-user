@@ -31,6 +31,9 @@
 
 #define JIT_HASH_BITS 16                      /* block table buckets/thread */
 #define JIT_HASH_SIZE (1u << JIT_HASH_BITS)
+/* Mapped, not calloc'd: a flush hands the pages back instead of writing them,
+ * so a fork that execs faults in only what the new image uses. */
+#define JIT_HASH_BYTES (JIT_HASH_SIZE * sizeof(JBlock *))
 #define JIT_PAGE_BITS 12                      /* page->blocks index buckets */
 #define JIT_PAGE_TBL  (1u << JIT_PAGE_BITS)
 #define JIT_MAX_BLOCKS 262144                 /* arena cap; full -> flush */

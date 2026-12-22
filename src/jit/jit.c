@@ -461,7 +461,8 @@ static const u8 *rx_of(JitEnv *env, const u8 *rw) {
 static void jit_flush_all(JitEnv *env, int why) {
     if (UNLIKELY(__atomic_load_n(&g_jit_stats, __ATOMIC_RELAXED) > 0))
         __atomic_add_fetch(&g_jstat_flush[why], 1, __ATOMIC_RELAXED);
-    memset(env->hash, 0, JIT_HASH_SIZE * sizeof *env->hash);
+    if (madvise(env->hash, JIT_HASH_BYTES, MADV_DONTNEED) != 0)
+        memset(env->hash, 0, JIT_HASH_BYTES);
     memset(env->pages, 0, JIT_PAGE_TBL * sizeof *env->pages);
     memset(env->jcache, 0, sizeof env->jcache);
     env->nblocks = 0;
@@ -475,7 +476,7 @@ static void jit_env_destroy(JitEnv *env) {
     if (env->cache_rw) munmap(env->cache_rw, env->cache_size);
     if (env->cache_rx && env->cache_rx != env->cache_rw)
         munmap((void *)env->cache_rx, env->cache_size);
-    free(env->hash);
+    if (env->hash) munmap(env->hash, JIT_HASH_BYTES);
     free(env->pages);
     free(env->arena);
     free(env->edges);
@@ -514,7 +515,9 @@ static int jit_env_init(JitEnv *env, CPU *c) {
     }
     EMU_UNLOCK(&g_jstat_mu, EMU_LK_JSTAT);
     if (cache_alloc(env) < 0) return -1;
-    env->hash = calloc(JIT_HASH_SIZE, sizeof *env->hash);
+    void *hash = mmap(NULL, JIT_HASH_BYTES, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    env->hash = hash == MAP_FAILED ? NULL : hash;
     env->pages = calloc(JIT_PAGE_TBL, sizeof *env->pages);
     env->arena = malloc(JIT_MAX_BLOCKS * sizeof *env->arena);
     env->edges = malloc(2 * JIT_MAX_BLOCKS * sizeof *env->edges);
