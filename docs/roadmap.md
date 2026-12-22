@@ -150,6 +150,36 @@ The sections below record phase 1 as first measured, before the closeout.
 | `xsht` SIGILL under `-j` | Fixed by implementing FEAT_DIT; see XSH below. |
 | XSH suite | Runner works; the measured emulated run is a stride sample. Full emulated qualification remains pending. `openat2` is the dominant failure; see XSH below. |
 
+### Open defects
+
+- **`exit_group` loses its status to a sibling's `exit(2)`.** Found 2026-12-22 by the
+  persistent-cache thread fixture. If one thread calls `exit_group(n)` while
+  another is inside its own `exit(0)`, the process can exit with status 0
+  instead of `n`. Cause: `SYSDEF(exit)` in `src/sys_proc.c` stores
+  `group_exit_code` unconditionally, so a sibling that reaches it after
+  `SYSDEF(exit_group)` has stored its own code overwrites it. The "last exit
+  wins" rule (`machine.h`, `group_exit_code`) holds only when no `exit_group`
+  is involved; once one has run, later `exit(2)` calls must not rewrite it.
+  Reproducer (assemble with `-march=armv8.1-a -static -nostdlib`; the child
+  runs on a 4 KiB stack in `.data`, flags `CLONE_VM|FS|FILES|SIGHAND|THREAD|SYSVSEM`):
+
+  ```
+  _start: movz x0,#0x0f00; movk x0,#5,lsl #16; adr x1,stacktop
+          mov x2,xzr; mov x3,xzr; mov x4,xzr; mov x8,#220; svc #0   // clone
+          cbz x0,child
+          mov x0,#7; mov x8,#94; svc #0                            // exit_group(7)
+  child:  mov x0,#0; mov x8,#93; svc #0                            // exit(0)
+          .data; .balign 16; .skip 4096
+  stacktop:
+  ```
+
+  Expected status 7. On origin/main ddf30a6 the interpreter exits 0 in about 2
+  to 6 percent of runs (59 of 2000, then 19 of 1000); `--jit` showed none in
+  2000 runs of this reproducer, but a four-thread variant whose threads end with
+  `exit(0)` failed 53 of 1000 runs in the interpreter and 0 of 1000 under `--jit`
+  (the same fixture failed about 1 in 1500 under `--jit` earlier). Every failure
+  is status 0. Fix with a test that fails on the base first, per AGENTS.md.
+
 ### Crabc correctness
 
 Crabc (crabc-rs at `4162c56`) has 827 test results natively. Every
