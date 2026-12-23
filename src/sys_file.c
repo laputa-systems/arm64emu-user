@@ -741,17 +741,6 @@ int xfer_end(CPU *c, GuestXfer *x, size_t done) {
     return r;
 }
 
-size_t gvec_head(CPU *c, const GIovec *seg, int nseg, void *out, size_t cap) {
-    size_t got = 0;
-    for (int i = 0; i < nseg && got < cap; i++) {
-        size_t piece = seg[i].iov_len < cap - got ? (size_t)seg[i].iov_len : cap - got;
-        size_t n = copy_from_guest_partial(c, (u8 *)out + got, seg[i].iov_base, piece);
-        got += n;
-        if (n < piece) break;
-    }
-    return got;
-}
-
 size_t gvec_put(CPU *c, const GIovec *seg, int nseg, const void *in, size_t len) {
     size_t put = 0;
     for (int i = 0; i < nseg && put < len; i++) {
@@ -788,21 +777,6 @@ u8 *guardbuf_map(GuardBuf *o, size_t head, size_t len) {
 
 void guardbuf_free(GuardBuf *o) {
     munmap(o->map, o->maplen);
-}
-
-/* A write aimed at a synthesized /proc file (procfs_pre_write): the hook
- * reads no further than PF_WRITE_HEAD into what is being written, so that is
- * all that is copied out for it -- and only as far as the guest's memory
- * goes, `seg` being the vector cut there and `len` what the guest named: a
- * file that copies the write in faults where the copy does, which is after
- * the checks it makes first. Returns 1 with *ret set when it answered. */
-static int procfs_write_hook(CPU *c, int fd, const GIovec *seg, int nseg,
-                             size_t len, s64 off, s64 *ret) {
-    if (!c->m->pf_fds_count) return 0;       /* the hook's own fast path */
-    u8 head[PF_WRITE_HEAD];
-    size_t want = len < sizeof head ? len : sizeof head;
-    size_t have = gvec_head(c, seg, nseg, head, want);
-    return procfs_pre_write(c, fd, head, have, len, off, ret);
 }
 
 /* A signalfd's records are translated on their way to the guest (sys_sig.c,
@@ -1260,15 +1234,7 @@ SYSDEF(write) {
     size_t room = len ? rw_room(c, a1, len, ACC_READ) : 0;
     GIovec g = { a1, room };
     XferCut cut = { len - room, 0, denied };
-    s64 pr;
-    if (!denied && procfs_write_hook(c, (int)a0, &g, 1, len, -1, &pr)) return (u64)pr;
-    /* A netlink socket needs no destination address, so a reconfiguring
-     * rtnetlink request arrives by write(2) as readily as by sendto -- which
-     * is how busybox's `ip` sends its. Note it here too, or the kernel's
-     * refusal is passed through to a guest whose network namespace was faked
-     * and which is owed the ack (sys_net.c does the same for the socket
-     * calls). Fake-netlink fds never reach this: they were routed above. */
-    nlr_note_gvec(c, (int)a0, &g, 1);
+    if (!denied && procfs_fd_synth(c->m, (int)a0)) return (u64)(s64)-EBADF;
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, &g, 1, 0, 0, &cut, NULL, &x);
     if (r < 0) return (u64)(s64)r;
@@ -1318,15 +1284,7 @@ SYSDEF(writev) {
     XferCut cut;
     int cnt = iov_import(c, a1, (unsigned)a2, g, 0, &cut);
     if (cnt < 0) return (u64)(s64)cnt;
-    size_t tot = cut.seg + cut.after;
-    for (int i = 0; i < cnt; i++) tot += (size_t)g[i].iov_len;
-    /* A synthesized file that takes writes (an id map) gets the gathered bytes
-     * as one write, which is the only shape the kernel accepts anyway. */
-    s64 pr;
-    if (procfs_write_hook(c, (int)a0, g, cnt, tot, -1, &pr)) return (u64)pr;
-    /* As in write above: the segments are one message, and the request the
-     * ack rewrite is keyed on is the whole of it. */
-    nlr_note_gvec(c, (int)a0, g, cnt);
+    if (procfs_fd_synth(c->m, (int)a0)) return (u64)(s64)-EBADF;
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, g, cnt, 0, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
@@ -1354,8 +1312,7 @@ SYSDEF(pwrite64) {
     size_t room = len ? rw_room(c, a1, len, ACC_READ) : 0;
     GIovec g = { a1, room };
     XferCut cut = { len - room, 0, denied };
-    s64 pr;
-    if (!denied && procfs_write_hook(c, (int)a0, &g, 1, len, (s64)a3, &pr)) return (u64)pr;
+    if (!denied && procfs_fd_synth(c->m, (int)a0)) return (u64)(s64)-EBADF;
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, &g, 1, 0, 0, &cut, NULL, &x);
     if (r < 0) return (u64)(s64)r;
@@ -1392,13 +1349,7 @@ SYSDEF(pwritev2) {
     XferCut cut;
     int cnt = iov_import(c, a1, (unsigned)a2, g, 0, &cut);
     if (cnt < 0) return (u64)(s64)cnt;
-    /* A synthesized /proc file takes the gathered bytes through the write
-     * hook, never through the memfd (the id maps of a faked user namespace,
-     * and EBADF for a view opened read-only). */
-    size_t tot = cut.seg + cut.after;
-    for (int i = 0; i < cnt; i++) tot += (size_t)g[i].iov_len;
-    s64 pr;
-    if (procfs_write_hook(c, (int)a0, g, cnt, tot, (s64)a3, &pr)) return (u64)pr;
+    if (procfs_fd_synth(c->m, (int)a0)) return (u64)(s64)-EBADF;
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, g, cnt, 0, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
@@ -1432,10 +1383,7 @@ SYSDEF(pwritev) {
     XferCut cut;
     int cnt = iov_import(c, a1, (unsigned)a2, g, 0, &cut);
     if (cnt < 0) return (u64)(s64)cnt;
-    size_t tot = cut.seg + cut.after;
-    for (int i = 0; i < cnt; i++) tot += (size_t)g[i].iov_len;
-    s64 pr;
-    if (procfs_write_hook(c, (int)a0, g, cnt, tot, (s64)a3, &pr)) return (u64)pr;
+    if (procfs_fd_synth(c->m, (int)a0)) return (u64)(s64)-EBADF;
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, g, cnt, 0, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
@@ -2659,15 +2607,14 @@ static int pts_refused(int fd, u32 cmd, unsigned long arg, u64 *ret) {
  *      about either file. Every /proc file is one superblock, the passthrough
  *      ones (the host's procfs) included; every memfd is another;
  *   2. generic_file_rw_checks: source readable, destination writable and not
- *      O_APPEND, else EBADF -- a view's mode is the one the guest opened it
- *      in (PfFd.acc), a tier memfd's is its own descriptor's;
+ *      O_APPEND, else EBADF -- a view is open read-only, a tier memfd's mode
+ *      is its own descriptor's;
  *   3. no remap_file_range on the filesystem: EOPNOTSUPP.
  * A source that is not open is EBADF (fdget) ahead of all three, and that is
  * what the host answers for it whatever the destination is. */
 static int reflink_denied(CPU *c, int dst, int src, u64 *ret) {
-    int dacc = 0, sacc = 0;
-    int dsyn = procfs_fd_synth(c->m, dst, &dacc);
-    int ssyn = procfs_fd_synth(c->m, src, &sacc);
+    int dsyn = procfs_fd_synth(c->m, dst);
+    int ssyn = procfs_fd_synth(c->m, src);
     int dm = !dsyn && mfd_resolve(c, dst, NULL, NULL, NULL) >= 0;
     int sm = !ssyn && mfd_resolve(c, src, NULL, NULL, NULL) >= 0;
     if (!dsyn && !ssyn && !dm && !sm) return 0;
@@ -2681,8 +2628,8 @@ static int reflink_denied(CPU *c, int dst, int src, u64 *ret) {
     if (sp && !dp && !dm && fstatfs(dst, &fs) == 0 && fs.f_type == 0x9fa0)
         dp = 1;
     if (dp != sp || dm != sm) { *ret = (u64)(s64)-EXDEV; return 1; }
-    int dfl = dsyn ? dacc : fcntl(dst, F_GETFL);
-    int sfl = ssyn ? sacc : fcntl(src, F_GETFL);
+    int dfl = dsyn ? O_RDONLY : fcntl(dst, F_GETFL);
+    int sfl = ssyn ? O_RDONLY : fcntl(src, F_GETFL);
     if (dfl < 0 || sfl < 0) return 0;
     if ((sfl & O_ACCMODE) == O_WRONLY || (dfl & O_ACCMODE) == O_RDONLY ||
         (dfl & O_APPEND))
@@ -3161,7 +3108,7 @@ SYSDEF(dup3) {
      * before the host had judged any of this, so a call that replaced nothing
      * -- dup3(-1, sfd, 0), dup3(fd, fd, 0), a bad flag -- left newfd open and
      * exactly what it was, but no longer tracked: a signalfd read reached the
-     * bare eventfd, a uid_map write landed in the backing memfd, a fake netlink
+     * bare eventfd, a /proc view kept what it said at its open, a fake netlink
      * request went to the AF_UNIX stand-in. */
     if (flags & ~O_CLOEXEC) return (u64)(s64)-EINVAL;
     if ((u32)a0 == (u32)a1) return (u64)(s64)-EINVAL;
@@ -4047,24 +3994,8 @@ SYSDEF(sync_file_range) {
     return r < 0 ? host_err() : 0;
 }
 
-/* A synthesized /proc file as the destination of a splice-family call. The
- * kernel's proc files have no splice_write: do_splice_from answers EINVAL --
- * after the FMODE_WRITE check every one of these makes first, so a read-only
- * descriptor is EBADF. copy_file_range is EXDEV instead (a different
- * superblock with no copy_file_range of its own). The memfd behind the view
- * would have taken the bytes: a guest could rewrite its own /proc/self/maps
- * with sendfile, or land an id map in the memfd where the write hook never
- * sees it. */
-static int procfs_out_denied(CPU *c, int fd, int nofs_err, u64 *ret) {
-    int acc;
-    if (!procfs_fd_synth(c->m, fd, &acc)) return 0;
-    *ret = (u64)(s64)(acc == O_RDONLY ? -EBADF : -nofs_err);
-    return 1;
-}
-
 SYSDEF(sendfile) {
-    u64 pd;
-    if (procfs_out_denied(c, (int)a0, EINVAL, &pd)) return pd;   /* out_fd */
+    if (procfs_fd_synth(c->m, (int)a0)) return (u64)(s64)-EBADF;   /* out_fd */
     if (mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;   /* out_fd */
     off_t off, *offp = NULL;
     if (a2) {
@@ -4252,7 +4183,7 @@ SYSDEF(statx) {
         if ((int)(s32)a0 == G_AT_FDCWD) {
             int gone = 0;
             cwd_current(c->m, mcanon, &gone);
-        } else if (procfs_fd_synth(c->m, (int)(s32)a0, NULL)) {
+        } else if (procfs_fd_synth(c->m, (int)(s32)a0)) {
             strcpy(mcanon, "/proc");   /* a memfd on the host, a proc file to the guest */
         } else if (dirfd_guest_path(c->m, (int)(s32)a0, mcanon) < 0) {
             mcanon[0] = 0;
@@ -4626,8 +4557,7 @@ SYSDEF(splice) {
      * I/O error ("(standard input): Function not implemented") -- so we forward
      * to the host rather than stub. */
     loff_t in_off, out_off, *inp = NULL, *outp = NULL;
-    u64 pd;
-    if (procfs_out_denied(c, (int)a2, EINVAL, &pd)) return pd;   /* fd_out */
+    if (procfs_fd_synth(c->m, (int)a2)) return (u64)(s64)-EBADF;   /* fd_out */
     if (mfd_write_denied(c, (int)a2)) return (u64)(s64)-EPERM;   /* fd_out */
     if (a1) { s64 g; if (copy_from_guest(c, &g, a1, 8) < 0) return (u64)(s64)-EFAULT; in_off  = (loff_t)g; inp  = &in_off; }
     if (a3) { s64 g; if (copy_from_guest(c, &g, a3, 8) < 0) return (u64)(s64)-EFAULT; out_off = (loff_t)g; outp = &out_off; }
@@ -4723,8 +4653,7 @@ SYSDEF(copy_file_range) {
      * marshalling as splice; forwarded so callers that don't fall back on ENOSYS
      * (like splice's grep case) keep working. */
     loff_t in_off, out_off, *inp = NULL, *outp = NULL;
-    u64 pd;
-    if (procfs_out_denied(c, (int)a2, EXDEV, &pd)) return pd;    /* fd_out */
+    if (procfs_fd_synth(c->m, (int)a2)) return (u64)(s64)-EBADF;   /* fd_out */
     if (mfd_write_denied(c, (int)a2)) return (u64)(s64)-EPERM;   /* fd_out */
     if (a1) { s64 g; if (copy_from_guest(c, &g, a1, 8) < 0) return (u64)(s64)-EFAULT; in_off  = (loff_t)g; inp  = &in_off; }
     if (a3) { s64 g; if (copy_from_guest(c, &g, a3, 8) < 0) return (u64)(s64)-EFAULT; out_off = (loff_t)g; outp = &out_off; }

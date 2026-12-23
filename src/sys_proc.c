@@ -18,6 +18,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/ioctl.h>
 #include <sys/statfs.h>
 #include <sys/times.h>
 #include <sys/utsname.h>
@@ -753,23 +754,38 @@ SYSDEF(uname) {
 #define G_CLONE_PIDFD   0x00001000
 #define G_CLONE_DETACHED 0x00400000
 #define G_CSIGNAL       0x000000ff
-/* Namespace flags: unsupported in a user-mode chroot, so they are ignored
- * rather than failed (sandbox helpers only check the return value). Only
- * CLONE_NEWNET has a consequence — see m->fake_netns. */
+/* Namespace flags (ns_refused). */
+#define G_CLONE_NEWTIME 0x00000080   /* unshare's; an exit signal's bit in clone */
 #define G_CLONE_NEWNS   0x00020000
+#define G_CLONE_NEWCGROUP 0x02000000
+#define G_CLONE_NEWUTS  0x04000000
 #define G_CLONE_NEWIPC  0x08000000
 #define G_CLONE_NEWUSER 0x10000000
 #define G_CLONE_NEWPID  0x20000000
 #define G_CLONE_NEWNET  0x40000000
+#define G_CLONE_NEWANY  (G_CLONE_NEWNS | G_CLONE_NEWCGROUP | G_CLONE_NEWUTS | \
+                         G_CLONE_NEWIPC | G_CLONE_NEWUSER | G_CLONE_NEWPID | \
+                         G_CLONE_NEWNET)
+
+/* The answer to a request for namespaces: EPERM, as from a kernel that lets
+ * an unprivileged process create none, and for the request as a whole -- the
+ * emulator creates no namespaces, and success would tell the guest it has an
+ * isolation it does not have. The one it can give is a mount namespace, asked
+ * for alone by a fake-root guest: the mounts that guest makes are entries of
+ * the bind table, and it gets a table of its own (bindtab_copy). */
+static int ns_refused(struct Machine *m, u64 flags) {
+    u64 ns = flags & (G_CLONE_NEWANY | G_CLONE_NEWTIME);
+    return ns && !(ns == G_CLONE_NEWNS && fake_root(m));
+}
 
 /* The combinations a kernel refuses before it creates anything
  * (copy_process, copy_namespaces): a thread group shares its signal
  * handlers, shared handlers imply a shared address space, a shared
  * fs_struct cannot cross into a new mount or user namespace, a thread
  * cannot sit in a pid or user namespace its group does not, and a new IPC
- * namespace detaches the undo list CLONE_SYSVSEM would share. The namespace
- * flags are otherwise faked here, but the rules about combining them are
- * validation, not namespaces: a program that passes one of these got EINVAL
+ * namespace detaches the undo list CLONE_SYSVSEM would share. The rules about
+ * combining the namespace flags are validation, not namespaces, and come before
+ * any refusal: a program that passes one of these got EINVAL
  * from every kernel it ever ran on, and got a process from this one --
  * clone(CLONE_THREAD|CLONE_VM) without CLONE_SIGHAND got a thread. Probed
  * against a 6.x host, row by row (tests/fixtures/cloneflags.c). CLONE_PIDFD
@@ -1997,6 +2013,7 @@ SYSDEF(clone) {
     struct Machine *m = c->m;
 
     if (!clone_flags_valid(flags)) return (u64)(s64)-EINVAL;
+    if (ns_refused(m, flags & G_CLONE_NEWANY)) return (u64)(s64)-EPERM;
 
     /* Spawn a host thread only for a real thread clone (CLONE_THREAD). A bare
      * CLONE_VM without CLONE_THREAD is vfork(): the child shares the address
@@ -2111,15 +2128,8 @@ SYSDEF(clone) {
      * it: the parent fills it in below, and the child -- which runs from here
      * on concurrently with the parent -- can reach its own entry straight away
      * rather than wait for that, or race the parent for a free slot and end up
-     * with two. It matters for a child that unshares a user namespace at once:
-     * that has to be recorded where its parent will look to write its maps. */
+     * with two. */
     int rsv = proctab_reserve();
-    /* Its user namespace goes in now, while the slot is reserved and the child
-     * does not exist: after the fork the child is the only writer of its own
-     * record, and we have no ordering with it -- seeding late would hand a
-     * child that had just unshared the namespace it left. */
-    if (flags & G_CLONE_NEWUSER) proctab_userns_seed(rsv, 1);
-    else if (m->fake_userns)     proctab_userns_seed(rsv, 0);
     /* The cwd the child inherits is this process's at the fork, and its
      * published copy is read here, before the fork, under the lock every
      * chdir takes: read afterwards, a sibling's chdir could be half-written
@@ -2169,6 +2179,13 @@ SYSDEF(clone) {
                    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
         if (box == MAP_FAILED) { proctab_release(rsv); return (u64)(s64)-ENOMEM; }
     }
+    /* CLONE_NEWNS (ns_refused): the child's own bind table. */
+    void *binds = NULL;
+    if ((flags & G_CLONE_NEWNS) && !(binds = bindtab_copy())) {
+        if (box) munmap(box, VF_BOX_SIZE);
+        proctab_release(rsv);
+        return (u64)(s64)-ENOMEM;
+    }
     /* Every child enters itself into our table of them, which must exist
      * before it does (see "clone children"). A clone child that is to report
      * its death with a signal of its own needs SIGCHLD caught to turn into it
@@ -2192,6 +2209,7 @@ SYSDEF(clone) {
         long r = clone_pidfd_reserve(c, ptid, (flags & G_CLONE_VM) != 0, &pidfd_slot);
         if (r < 0) {
             if (box) munmap(box, VF_BOX_SIZE);
+            if (binds) bindtab_drop(binds);
             proctab_release(rsv);
             ck_birth(ck, exitsig, -1);
             if (ck && exitsig != SIGCHLD) sig_host_update(m, SIGCHLD);
@@ -2208,7 +2226,10 @@ SYSDEF(clone) {
     u64 hmask = sig_fork_block();   /* what is sent to the child is its own */
     pid_t pid = fork();
     int e = errno;
-    if (pid != 0) sig_fork_unblock(hmask);
+    if (pid != 0) {
+        sig_fork_unblock(hmask);
+        if (binds) bindtab_drop(binds);   /* the child's */
+    }
     if (pid < 0) {
         ptrace_fork_publish(pt_slot, -1);
         if (box) munmap(box, VF_BOX_SIZE);
@@ -2301,35 +2322,12 @@ SYSDEF(clone) {
                                            * a fresh pid holds no SEM_UNDO */
         /* The inherited netlink fd tables come along with the fork, but a reply
          * pending on one belongs to whoever sent the request, so it does not
-         * carry over -- for the substituted sockets (nl_fork_child) any more
-         * than for the noted rtnetlink refusal (m->nl_ack_pending below).
-         *
-         * CLONE_NEWNET is stripped (we cannot create namespaces), but the child
-         * now believes it configures a network namespace of its own: remember
-         * that, so rtnetlink's refusals become acks. */
+         * carry over. */
         nl_fork_child(m);
         /* A mount namespace of its own means its mounts -- and the re-rooting
          * bubblewrap performs with them -- must not reach the rest of the
          * session, so the child moves onto a private copy of the bind table. */
-        if (flags & G_CLONE_NEWNS) bindtab_unshare();
-        if (flags & G_CLONE_NEWNET) m->fake_netns = 1;
-        /* Same for CLONE_NEWUSER: the child now expects to write the id maps
-         * of "its" namespace once (sys_procfs.c), which the host would refuse
-         * for the initial one. A fresh namespace starts with empty maps. */
-        if (flags & G_CLONE_NEWUSER) {
-            m->fake_userns = 1;
-            m->uid_map_set = m->gid_map_set = 0;
-            m->setgroups_deny = 0;
-            m->uid_map_n = m->gid_map_n = 0;
-        } else if (m->fake_userns) {
-            /* Otherwise we keep the parent's namespace -- and its maps, which
-             * may live only in the shared registry (whoever wrote them for the
-             * parent had nowhere else to put them). Take a copy now, so this
-             * does not depend on our own slot, which our parent publishes
-             * concurrently with us running. */
-            procfs_idmap_inherit(m, (s32)getppid());
-        }
-        m->nl_ack_pending = 0;
+        if (binds) bindtab_adopt(binds);
         if (flags & G_CLONE_CHILD_SETTID) {
             s32 tid = (s32)getpid();
             copy_to_guest(c, ctid, &tid, 4);
@@ -4394,33 +4392,31 @@ SYSDEF(getsid)  {
     return r < 0 ? host_err() : (u64)r;
 }
 
-/* Namespaces cannot be created in a user-mode chroot, but failing outright
- * breaks sandbox helpers (bubblewrap, flatpak) that only check the return
- * value, so pretend they succeeded — the same lie clone() already tells by
- * silently ignoring the CLONE_NEW* flags. CLONE_NEWNET is the one with a
- * consequence: the caller now expects to configure "its" interfaces, so
- * remember it for the rtnetlink ack emulation (sys_netlink.c). */
 SYSDEF(unshare) {
     (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
-    if (a0 & G_CLONE_NEWNS) bindtab_unshare();
-    if (a0 & G_CLONE_NEWNET) c->m->fake_netns = 1;
-    if (a0 & G_CLONE_NEWUSER) {
-        struct Machine *m = c->m;
-        m->fake_userns = 1;
-        m->uid_map_set = m->gid_map_set = 0;
-        m->setgroups_deny = 0;
-        m->uid_map_n = m->gid_map_n = 0;
-        /* Publish the namespace where a parent can find it and write our maps
-         * for us -- the usual way they get written. Our registry slot reaches
-         * back to the reservation made before we were forked, so this lands
-         * even if our parent has not published the entry yet. */
-        proctab_userns_fresh((s32)getpid());
+    if (ns_refused(c->m, a0)) return (u64)(s64)-EPERM;
+    if (a0 & G_CLONE_NEWNS) {
+        void *binds = bindtab_copy();
+        if (!binds) return (u64)(s64)-ENOMEM;
+        bindtab_adopt(binds);
     }
     return 0;
 }
+/* Joining a namespace is refused like creating one, once the descriptor has
+ * been told from one that names no namespace (EBADF, EINVAL). */
 SYSDEF(setns) {
-    (void)c; (void)a0; (void)a1; (void)a2; (void)a3; (void)a4; (void)a5;
-    return 0;
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    int fd = (int)(s32)a0;
+    struct statfs sf;
+    if (fstatfs(fd, &sf) < 0) return (u64)(s64)-EBADF;
+    int want = (int)(s32)a1;
+    if (sf.f_type == 0x6e736673 /* NSFS_MAGIC */) {
+        int type = ioctl(fd, _IO(0xb7, 0x3) /* NS_GET_NSTYPE */);
+        return (u64)(s64)(want && type > 0 && want != type ? -EINVAL : -EPERM);
+    }
+    s32 pid;
+    int named = want && !(want & ~(G_CLONE_NEWANY | G_CLONE_NEWTIME));
+    return (u64)(s64)(named && pidfd_target(fd, &pid, 0) == 0 ? -EPERM : -EINVAL);
 }
 
 SYSDEF(prctl) {

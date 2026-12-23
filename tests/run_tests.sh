@@ -1169,12 +1169,12 @@ fi
 # combinations a kernel refuses before it creates anything. Self-checking:
 # qemu-user validates clone flags its own way (EINVAL for all but the exact
 # thread shape and a small fork subset), so the block below is what a real
-# 6.x kernel prints for the same program; the namespace flags are faked here,
-# but the rules about combining them are validation and hold regardless. ----
+# 6.x kernel prints for the same program, but for newuser_newpid: no namespace
+# is created here, so a valid combination of the flags is EPERM. ----
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o tests/fixtures/cloneflags.bin \
             tests/fixtures/cloneflags.c 2>/dev/null; then
-        expect=$'fork: ok\nthread: ok (thread)\nthread_no_sighand: EINVAL\nsighand_no_vm: EINVAL\nnewns_fs: EINVAL\nnewuser_fs: EINVAL\nthread_newuser: EINVAL\nthread_newpid: EINVAL\nnewuser_newipc_sysvsem: EINVAL\nnewuser_newpid: ok\nexit_signal_40: ok\nexit_signal_0: ok\nvfork_no_vm: ok\nhigh_bit: ok\ndone'
+        expect=$'fork: ok\nthread: ok (thread)\nthread_no_sighand: EINVAL\nsighand_no_vm: EINVAL\nnewns_fs: EINVAL\nnewuser_fs: EINVAL\nthread_newuser: EINVAL\nthread_newpid: EINVAL\nnewuser_newipc_sysvsem: EINVAL\nnewuser_newpid: EPERM\nexit_signal_40: ok\nexit_signal_0: ok\nvfork_no_vm: ok\nhigh_bit: ok\ndone'
         for eng in "" "--jit"; do
             lbl="fixture: cloneflags${eng:+ (jit)}"
             got=$(timeout -k 5 30 "$EMU" $eng / tests/fixtures/cloneflags.bin 2>/dev/null)
@@ -1487,28 +1487,23 @@ if [ -n "$AGCC" ]; then
     fi
 fi
 
-# ---- the sandbox-helper stack: tmpfs mounts, a faked user namespace's id maps
-# (written by the process itself AND, the usual arrangement, by its parent), a
-# private mount namespace, and pivot_root (bubblewrap's stack-then-detach idiom
-# included, in both its path and its /proc/self/fd/N spelling; the mount-family
-# operands that follow an fd link; a descriptor reading back as the path it was
+# ---- the sandbox-helper stack: tmpfs mounts, a private mount namespace, and
+# pivot_root (bubblewrap's stack-then-detach idiom included, in both its path
+# and its /proc/self/fd/N spelling; the mount-family operands that follow an fd link; a descriptor reading back as the path it was
 # opened under; and the EEXIST-before-EROFS order of a create on a read-only
 # mount). Self-checking: qemu hands all of these to the real
-# kernel, which refuses them unprivileged, so it cannot be the oracle. The
-# umap_* block is nonetheless exactly what a real kernel prints -- it runs
-# before the process has unshared anything, where an unprivileged parent may
-# map its own euid into a child's namespace for real. Gated on --fake-id, like
-# the mount and chroot emulation itself. ----
+# kernel, which refuses them unprivileged, so it cannot be the oracle. Gated on
+# --fake-id, like the mount and chroot emulation itself. ----
 if [ -n "$AGCC" ] && [ -x "$ALPINE/bin/busybox" ]; then
     if "$AGCC" -static -O2 -o tests/fixtures/sandbox_probe.bin \
             tests/fixtures/sandbox_probe.c 2>/dev/null &&
        cp tests/fixtures/sandbox_probe.bin "$ALPINE/tmp/sandbox_probe.bin"; then
         rm -rf "$ALPINE/sbx" "$ALPINE/sbx2" "$ALPINE/pr"
         got=$("$EMU" --fake-id "$ALPINE" /tmp/sandbox_probe.bin 2>/dev/null)
-        expect=$'tmpfs=0\nempty=0\ninner=sandbox\numount=0\nrestored=outer gone=1\numap_sg=4\numap_empty=[]\numap_gid=8\numap_sg_late=1\numap_uid=8\numap_junk=1\numap_back=         0       1000          1\numap_child_uid=         0       1000          1\numap_child_gid=         0       1000          1\numap_child_sg=deny\numap_child_twice=1\numap_inherit=         0       1000          1\numap_status=0\nunshare_user=0\nsetgroups=1 deny\nuid_map=1\nreadback=         0       1000          1\ntwice=1\nbadmap=1\nns_child=0 leaked=0\npivot=0\npivot_fd=0\nfdlink=31\nfdname_old=/oldroot\nfdname_new=/newroot\nfdname_zone=/oldroot/dev/null\nfdname_rel=1,0\nfdname_dup=/oldroot\nfdname_reuse=/newroot/etc /oldroot\nfdname_mnt=/newroot/tmp\nro_mkdir=17,30\nro_mknod=17,30\nro_symlink=17,30\nro_link=17,30\nouter_root=1'
-        if [ "$got" = "$expect" ]; then pass=$((pass+1)); echo "PASS sandbox: mount/userns/pivot_root"
+        expect=$'tmpfs=0\nempty=0\ninner=sandbox\numount=0\nrestored=outer gone=1\nns_child=0 leaked=0\nns_clone=0 leaked=0\nns_mixed=0 leaked=1\npivot=0\npivot_fd=0\nfdlink=31\nfdname_old=/oldroot\nfdname_new=/newroot\nfdname_zone=/oldroot/dev/null\nfdname_rel=1,0\nfdname_dup=/oldroot\nfdname_reuse=/newroot/etc /oldroot\nfdname_mnt=/newroot/tmp\nro_mkdir=17,30\nro_mknod=17,30\nro_symlink=17,30\nro_link=17,30\nouter_root=1'
+        if [ "$got" = "$expect" ]; then pass=$((pass+1)); echo "PASS sandbox: mount/pivot_root"
         else
-            fail=$((fail+1)); echo "FAIL sandbox: mount/userns/pivot_root"
+            fail=$((fail+1)); echo "FAIL sandbox: mount/pivot_root"
             diff <(echo "$expect") <(echo "$got") | head -8 | sed 's/^/     /'
         fi
         # Unprivileged (no --fake-id): the mount family stays refused.
@@ -1520,30 +1515,6 @@ if [ -n "$AGCC" ] && [ -x "$ALPINE/bin/busybox" ]; then
         rm -rf "$ALPINE/sbx" "$ALPINE/sbx2" "$ALPINE/pr"
     else
         skip_build "fixtures/sandbox_probe"
-    fi
-fi
-
-# ---- registration order around a faked user namespace. Its maps live in the
-# shared PID registry (a parent writes its child's), so the child unsharing, the
-# parent publishing the child's slot and the parent writing the maps all land on
-# one record in an order fork does not fix. Self-checking, and qemu is no oracle
-# here: it hands unshare to the host, which refuses it unprivileged or -- under
-# an AppArmor userns restriction -- grants a namespace holding no capability.
-# Timing races, so the fixture loops; with either ordering guard removed both
-# the nested case and the parent-writes-child case trip inside one round. ----
-if [ -n "$AGCC" ]; then
-    if "$AGCC" -static -O2 -o tests/fixtures/userns_race.bin \
-            tests/fixtures/userns_race.c 2>/dev/null; then
-        expect=$'R1 ok=1\nR2 ok=1\nR3 ok=1\nR4 ok=1'
-        got=$(timeout -k 5 120 "$EMU" / tests/fixtures/userns_race.bin 2>/dev/null)
-        if [ "$got" = "$expect" ]; then pass=$((pass+1)); echo "PASS fixture: userns_race"
-        else
-            fail=$((fail+1)); echo "FAIL fixture: userns_race"
-            diff <(echo "$expect") <(echo "$got") | head -8 | sed 's/^/     /'
-        fi
-        fx_rm tests/fixtures/userns_race.bin
-    else
-        skip_build "fixtures/userns_race"
     fi
 fi
 
@@ -2865,16 +2836,12 @@ check_fixture zcsend $'zerocopy=4096,131072 ids=0-0,1-1'
 # the mapping it claims to be. (qemu-user is a 64-bit process here and would
 # only ever take the mapped branch, so it is no oracle for the other one.)
 check_fixture hugemap $'anon_priv ok\nanon_shared ok\nfile_priv ok\nfile_shared ok\ngrow ok\ndone'
-# A synthesized /proc file honours the mode it was opened in. The memfd behind
-# a view is O_RDWR whatever the guest asked, so a write through an O_RDONLY
-# descriptor used to land in it (a guest could rewrite its own maps, or set an
-# id map read-only), a read through an O_WRONLY one used to succeed, and the
-# splice family and mmap reached the memfd too. Self-checking: the writable
-# views exist only for a faked user namespace, which qemu cannot fake. The
+# A synthesized /proc file is read-only. The memfd behind a view is O_RDWR, so a
+# write through the guest's descriptor used to land in it (a guest could rewrite
+# its own maps), and the splice family and mmap reached the memfd too. The
 # expectations are the kernel's answers for its own files (EBADF for the mode,
-# EINVAL/EXDEV for a splice or copy_file_range into a proc file, EACCES then
 # ENODEV/EIO for a mapping).
-check_fixture procmode $'unshare=0\nuid_ro_open=1\nuid_ro_write=EBADF\nuid_ro_pwrite=EBADF\nuid_ro_writev=EBADF\nuid_ro_pwritev=EBADF\nuid_ro_read=0\nsg_pwritev=5\nsg_readback=deny\ngid_wo_open=1\ngid_wo_read=EBADF\ngid_wo_pread=EBADF\ngid_wo_write=9\ngid_readback=         0       1000          1\nuid_rw_read=0\nuid_rw_write=9\nuid_rw_readback=         0       1000          1\nmaps_wo_open=EACCES\nmaps_write=EBADF\nmaps_pwrite=EBADF\nmaps_sendfile=EBADF\nmaps_splice=EBADF\nmaps_cfr=EBADF\nmaps_mmap=ENODEV\nmaps_unchanged=1\ngid_wo_sendfile=EINVAL\ngid_wo_cfr=EXDEV\ngid_wo_mmap=EACCES\nloadavg_mmap=EIO\nloadavg_write=EBADF\ndone'
+check_fixture procmode $'maps_wo_open=EACCES\nmaps_write=EBADF\nmaps_pwrite=EBADF\nmaps_writev=EBADF\nmaps_pwritev=EBADF\nmaps_pwritev2=EBADF\nmaps_dup_write=EBADF\nmaps_sendfile=EBADF\nmaps_splice=EBADF\nmaps_cfr=EBADF\nmaps_mmap=ENODEV\nmaps_unchanged=1\nloadavg_mmap=EIO\nloadavg_write=EBADF\ndone'
 # /proc/<pid>/task/<tid>/syscall of this process's threads, every spelling:
 # the syscall a sibling is blocked in (read, clock_nanosleep, futex) with its
 # arguments, a stack pointer on that thread's stack and a return address in
@@ -3583,15 +3550,21 @@ check_fixture jscvtftz $'fz=0\ndenormal: 0 nzcv=0\n-denormal: 0 nzcv=0\n0.0: 0 n
 # emulator used to hold 64. Self-checking: qemu-user holds 32 of its own.
 check_fixture timers_many $'created 300\nreplaced 150\ntimer 0: code=-2 si_timerid_matches=1 sival_matches=1\ntimer 64: code=-2 si_timerid_matches=1 sival_matches=1\ntimer 128: code=-2 si_timerid_matches=1 sival_matches=1\ntimer 200: code=-2 si_timerid_matches=1 sival_matches=1\ntimer 298: code=-2 si_timerid_matches=1 sival_matches=1\ndelete 200: 1\ngettime 200: 22\ngettime 199: 0\ngettime 201: 0\ndone'
 
-# What a faked user namespace accepts as its uid_map / gid_map / setgroups:
-# line for line the kernel's own parsers (map_write and proc_setgroups_write),
-# including the u32 wrap of a field, the wrapping and overlapping extents it
-# refuses, the 340-extent and one-page ceilings, and a parent writing its
-# child's 340 extents through the shared registry. Self-checking for the same
-# reason as userns_race: no oracle can take the writes. Both registry tiers,
-# since the record is what used to truncate.
-check_fixture idmapparse $'simple: 9 back=0:1000:1\nno_newline: 8 back=0:1000:1\ntwo_lines: 18 back=0:1000:1,1:1001:1\ntabs: 9 back=0:1000:1\ncr: 10 back=0:1000:1\nleading_space: 11 back=0:1000:1\ntrailing_space: 10 back=0:1000:1\nblank_between: -22\nblank_trailing: -22\nblank_leading: -22\nspace_only_line: -22\njunk: -22\ntwo_fields: -22\none_field: -22\nempty: -22\nnewline_only: -22\nplus: -22\nminus: -22\nhex: -22\nglued: -22\nnul_ends: 23 back=0:1000:1\nnul_after_newline: 11 back=0:1000:1\nwrap_first: 18 back=0:1000:1\nwrap_lower: 15 back=0:1000:1\nwrap_huge: 28 back=5:1000:1\nfirst_minus1: -22\nlower_minus1: -22\ncount_zero: -22\nfirst_wraps: -22\nlower_wraps: -22\nfirst_to_end: 18 back=4294967294:1000:1\nlower_to_end: 15 back=0:4294967294:1\noverlap_upper: -22\noverlap_lower: -22\noverlap_touch: -22\nadjacent: 21 back=0:1000:10,10:1010:10\nduplicate: -22\nextents_340: 3630 back=0:1000:1,1:1001:1,2:1002:1,3:1003:1,...(340 extents)\nextents_341: -22\nextents_340_blank: -22\nbytes_4095: 4095 back=0:100000:1,11:100011:1,23:100023:1,35:100035:1,...(298 extents)\nbytes_4096: -22\nbytes_4096_junk: -22\ncut: -14\ncut_page: -22\nsg_deny: 4\nsg_allow: 5\nsg_deny_nl: 5\nsg_allow_nl: 6\nsg_denyx: -22\nsg_allowx: -22\nsg_deny_ws: 7\nsg_allow_ws: 7\nsg_deny_junk: -22\nsg_den: -22\nsg_empty: -22\nsg_8bytes: -22\nsg_Deny: -22\nsg_cut: -14\nsg_cut_8: -22\ngid_map: 9\nallow_after_gid_map: 5\ndeny_after_gid_map: -1\ngid_map_again: -1\ngid_map_again_junk: -1\ngid_map_again_page: -22\ndeny: 4\ndeny_again: 4\nallow_after_deny: -1\nallowx_after_deny: -22\nsetgroups_back: deny\ngid_map_after_deny: 9\nparent_writes_340: 3630\nparent_writes_again: -1\nparent_back: 0:1000:1,1:1001:1,2:1002:1,3:1003:1,...(340 extents)\nchild_back: 0:1000:1,1:1001:1,2:1002:1,3:1003:1,...(340 extents)\ngrandchild_back: 0:1000:1,1:1001:1,2:1002:1,3:1003:1,...(340 extents)\nchild_status: 0\ndone' \
-    "A64_PROCTAB_FORCE_FILE=1" "file-registry tier"
+# A namespace that is not created is refused, and the whole request with it. A
+# mount namespace is one a fake-root guest does get (sandbox_probe has what it
+# is worth). Self-checking: see the fixture.
+if [ -n "$AGCC" ] && "$AGCC" -static -O2 -o tests/fixtures/nsrefuse.bin \
+        tests/fixtures/nsrefuse.c 2>/dev/null; then
+    for eng in "" "--jit"; do
+        got=$("$EMU" $eng / tests/fixtures/nsrefuse.bin 2>/dev/null)
+        fixture_verdict "nsrefuse${eng:+ (jit)}" $'unshare user: EPERM\nclone user: EPERM\nunshare net: EPERM\nclone net: EPERM\nunshare pid: EPERM\nclone pid: EPERM\nunshare mount: EPERM\nclone mount: EPERM\nunshare ipc: EPERM\nclone ipc: EPERM\nunshare uts: EPERM\nclone uts: EPERM\nunshare cgroup: EPERM\nclone cgroup: EPERM\nunshare time: EPERM\nunshare files: ok\nunshare files+user: EPERM\nunshare user+net: EPERM\nunshare mount+pid: EPERM\nclone mount+user: EPERM\nclone user+pid+vfork: EPERM\nsetns net: EPERM\nsetns net as net: EPERM\nsetns net as user: EINVAL\nsetns a pidfd: EPERM\nsetns a device: EINVAL\nsetns nothing: EBADF\ndone' "$got"
+    done
+    got=$("$EMU" --fake-id / tests/fixtures/nsrefuse.bin 2>/dev/null)
+    fixture_verdict "nsrefuse (fake root)" $'unshare user: EPERM\nclone user: EPERM\nunshare net: EPERM\nclone net: EPERM\nunshare pid: EPERM\nclone pid: EPERM\nunshare mount: ok\nclone mount: ok\nunshare ipc: EPERM\nclone ipc: EPERM\nunshare uts: EPERM\nclone uts: EPERM\nunshare cgroup: EPERM\nclone cgroup: EPERM\nunshare time: EPERM\nunshare files: ok\nunshare files+user: EPERM\nunshare user+net: EPERM\nunshare mount+pid: EPERM\nclone mount+user: EPERM\nclone user+pid+vfork: EPERM\nsetns net: EPERM\nsetns net as net: EPERM\nsetns net as user: EINVAL\nsetns a pidfd: EPERM\nsetns a device: EINVAL\nsetns nothing: EBADF\ndone' "$got"
+    fx_rm tests/fixtures/nsrefuse.bin
+else
+    skip_build "fixtures/nsrefuse"
+fi
 
 # mremap(MREMAP_DONTUNMAP): the pages move and the old range stays mapped
 # afresh -- zeroes behind private anonymous memory, the file again behind a
@@ -3721,65 +3694,60 @@ if [ -n "$AGCC" ]; then
 fi
 
 
-# ---- faked net namespace: rtnetlink refusals become acks (sys_netlink.c).
-# Self-checking rather than qemu-diffed: the emulator answers *differently*
-# from the bare kernel here on purpose (that is the feature), so qemu is not an
-# oracle. Run twice -- once over a real netlink socket (the ack rewrite) and
-# once with the AF_UNIX fallback forced (the substituted socket synthesises its
-# own acks) -- because the guest must not be able to tell the tiers apart. That
-# is the assertion: the two runs must agree line for line except for the one
-# line where they are *supposed* to differ.
+# ---- a NETLINK_ROUTE socket (sys_netlink.c). Self-checking: run twice -- once
+# over a real netlink socket and once with the AF_UNIX fallback forced -- and
+# the two runs must agree line for line except for the one line where they are
+# *supposed* to differ.
 #
-# no_netns is that line, and it is the only one the host gets a say in. A guest
-# that never asked for a namespace must see a real kernel's refusal passed
-# through -- an ack there would be one the emulator invented. But where the
-# host grants no netlink socket at all (Android: SELinux denies it), the
-# substitute IS the only tier, and its ack is its own rather than invented. The
+# newaddr is that line, and it is the only one the host gets a say in. A real
+# kernel's refusal to configure the network is passed through -- an ack there
+# would be one the emulator invented. But where the host grants no netlink
+# socket at all (Android: SELinux denies it), the substitute IS the only tier, and its ack is its own rather than invented. The
 # harness cannot probe which tier ran -- a guest being unable to tell them
 # apart is the whole design -- so both answers are accepted there and nowhere
 # else in the output. ----
-if "$AGCC" -static -O2 -o tests/fixtures/netns_ack.bin \
-        tests/fixtures/netns_ack.c 2>/dev/null; then
-    nl_common=$'empty=eagain\nself=own\npeer=kernel\nNO_NETNS\nunshare=1\nafter_netns=ack\nsrc=kernel\nquery=data\nwrdump=data\nready=ok\nframe=ok\nmmsg=data\nfault=efault\nsendfault=ok\naddrfault=ok\nzerolen=ok\nsplit=ok\nsplitack=ack\nwrack=ack\nwvack=ack\ndup=ok'
+if "$AGCC" -static -O2 -o tests/fixtures/netlink_sock.bin \
+        tests/fixtures/netlink_sock.c 2>/dev/null; then
+    nl_common=$'empty=eagain\nself=own\npeer=kernel\nNEWADDR\nsrc=kernel\nquery=data\nwrdump=data\nready=ok\nframe=ok\nmmsg=data\nfault=efault\nsendfault=ok\naddrfault=ok\nzerolen=ok\nsplit=ok\nsplitack=answered\nwrack=answered\nwvack=answered\ndup=ok'
     # The real tier's marker (the substitute's tier needs nothing of the
     # host's, so it runs everywhere): as in check_fixture.
     nl_lacks=
-    for ns in $(grep -m1 -o 'NEEDS-HOST-SYSCALL:[^*]*' tests/fixtures/netns_ack.c |
+    for ns in $(grep -m1 -o 'NEEDS-HOST-SYSCALL:[^*]*' tests/fixtures/netlink_sock.c |
                 sed 's/^NEEDS-HOST-SYSCALL: *//'); do
         a64_emu_syscall_ok "$ns" || nl_lacks="$nl_lacks $ns"
     done
     for tier in real af_unix; do
         if [ "$tier" = real ] && [ -n "$nl_lacks" ]; then
             skip=$((skip+1))
-            echo "SKIP fixture: netns_ack (real) (the emulator's host cannot:$nl_lacks)"
+            echo "SKIP fixture: netlink_sock (real) (the emulator's host cannot:$nl_lacks)"
             continue
         fi
         if [ "$tier" = af_unix ]; then
             # The substituted socket has no kernel behind it, so it acks every
-            # non-dump request whether or not a namespace was faked.
-            want_no_netns="acked"
+            # non-dump request.
+            want_newaddr="acked"
             got=$(A64_NETLINK_FORCE_BLOCK=1 timeout -k 5 60 "$EMU" / \
-                  tests/fixtures/netns_ack.bin 2>/dev/null)
+                  tests/fixtures/netlink_sock.bin 2>/dev/null)
         else
             # The switch must be *absent*, not empty -- these A64_* switches are
             # presence-tested (getenv), so FOO= would select the fallback.
-            want_no_netns="passed-through|acked"
+            want_newaddr="refused|acked"
             got=$(env -u A64_NETLINK_FORCE_BLOCK timeout -k 5 60 "$EMU" / \
-                  tests/fixtures/netns_ack.bin 2>/dev/null)
+                  tests/fixtures/netlink_sock.bin 2>/dev/null)
         fi
         # Fold the one host-dependent line out, then require an exact match on
         # everything else.
-        folded=$(printf '%s\n' "$got" | sed -E "s/^no_netns=($want_no_netns)\$/NO_NETNS/")
+        folded=$(printf '%s\n' "$got" | sed -E "s/^newaddr=($want_newaddr)\$/NEWADDR/")
         if [ "$folded" = "$nl_common" ]; then
-            pass=$((pass+1)); echo "PASS fixture: netns_ack ($tier)"
+            pass=$((pass+1)); echo "PASS fixture: netlink_sock ($tier)"
         else
-            fail=$((fail+1)); echo "FAIL fixture: netns_ack ($tier)"
+            fail=$((fail+1)); echo "FAIL fixture: netlink_sock ($tier)"
             diff <(echo "$nl_common") <(echo "$folded") | head -6 | sed 's/^/     /'
         fi
     done
-    fx_rm tests/fixtures/netns_ack.bin
+    fx_rm tests/fixtures/netlink_sock.bin
 else
-    skip_build "fixtures/netns_ack"
+    skip_build "fixtures/netlink_sock"
 fi
 
 # ---- /proc fidelity: guest-view magic links (root/cwd/exe/fd — root must not

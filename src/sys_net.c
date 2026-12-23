@@ -65,12 +65,6 @@ SYSDEF(socket) {
         return host_err();
     }
     if (!fd_within_limit(c, fd)) return (u64)(s64)-EMFILE;
-    /* A real NETLINK_ROUTE socket still needs the ack emulation when the guest
-     * believes it configures a network namespace of its own (sys_netlink.c). */
-    if (domain == AF_NETLINK && protocol == NETLINK_ROUTE) {
-        int r = nlr_mark_fd(c->m, fd);
-        if (r < 0) { close(fd); return (u64)(s64)r; }
-    }
     return (u64)fd;
 }
 
@@ -411,9 +405,6 @@ SYSDEF(sendto) {
     /* ...and a buffer that is no user memory at all, import_single_range's
      * EFAULT, before the protocol is asked anything (sys.h). */
     XferCut cut = { len - room, 0, !guest_access_ok(a1, len) };
-    /* A reconfiguring rtnetlink request from a guest with a faked network
-     * namespace: note it, so the kernel's refusal becomes an ack on receive. */
-    nlr_note_gvec(c, (int)a0, &g, 1);
     /* MSG_ZEROCOPY has the socket go on referencing the pages after the call
      * returns, so those have to be the guest's own (msg_import has the rest). */
     int zc = (int)a3 & MSG_ZEROCOPY;
@@ -491,12 +482,6 @@ SYSDEF(recvfrom) {
     int tcp_trunc = n > 0 && ((int)a3 & MSG_TRUNC) && sock_is_tcp((int)a0);
     u64 e = xfer_finish(c, &x, tcp_trunc ? 0 : n);
     if ((s64)e < 0) return e;
-    /* Turn the refusal of a request against a faked network namespace into the
-     * kernel's own ack, before the guest sees the reply. MSG_TRUNC reports the
-     * untruncated length, so clamp to what the buffer actually holds. */
-    if (n > 0 && !tcp_trunc)
-        nlr_fix_gvec(c, (int)a0, &g, 1, (size_t)n < room ? (size_t)n : room,
-                     (int)a3 & MSG_PEEK);
     u64 ae = addr_out(c, a4, a5, &ss, sl, 1);
     if ((s64)ae < 0) return ae;
     return tcp_trunc ? (u64)n : e;
@@ -1453,7 +1438,7 @@ static int msg_import(CPU *c, int fd, u64 va, GMsghdr *g, struct msghdr *h,
      * but an interposer can: qemu-user translates the payload of a netlink
      * socket through msg_iov[0] without checking there is one, so the
      * ILP32 build under qemu-arm took a NULL dereference inside qemu for
-     * a guest's sendmsg of no segments (tests/fixtures/netns_ack.c). */
+     * a guest's sendmsg of no segments (tests/fixtures/netlink_sock.c). */
     if (!h->msg_iovlen) {
         mi->iov[0].iov_base = NULL;
         mi->iov[0].iov_len = 0;
@@ -1472,12 +1457,6 @@ SYSDEF(sendmsg) {
     MsgImport mi;
     int r = msg_import(c, (int)a0, a1, &g, &h, &ss, 1, (int)a2, &mi);
     if (r < 0) { msg_release(c, &mi); return (u64)(s64)r; }
-    /* As in sendto: note a reconfiguring rtnetlink request from a guest with a
-     * faked network namespace. The message is the whole of the vector, in
-     * order -- reading only the first segment's worth missed a request whose
-     * netlink header straddled two of them, and the refusal it drew was then
-     * passed through where the guest was owed the ack. */
-    nlr_note_gvec(c, (int)a0, mi.gi, mi.nseg);
     ssize_t n = sendmsg((int)a0, &h, (int)a2);
     u64 e = n < 0 ? host_err() : (u64)n;   /* before the release below */
     msg_release(c, &mi);
@@ -1492,21 +1471,13 @@ SYSDEF(sendmsg) {
  * what a kernel does with a datagram whose destination buffer faults: the data
  * is gone and the call reports EFAULT. Reporting success instead would tell
  * the guest bytes were delivered to memory that never received them. */
-static int recvmsg_writeback(CPU *c, int fd, u64 hdr_va, GMsghdr *g,
+static int recvmsg_writeback(CPU *c, u64 hdr_va, GMsghdr *g,
                              struct msghdr *h, MsgImport *mi,
-                             struct sockaddr_storage *ss, ssize_t n, int peek) {
+                             struct sockaddr_storage *ss, ssize_t n) {
     /* The data: whatever of it was staged rather than received straight into
      * the guest's pages goes back now (sys.h, xfer_end). */
     mi->xfer = 0;
     if (xfer_end(c, &mi->x, n > 0 ? (size_t)n : 0) < 0) return -EFAULT;
-    /* Turn the refusal of a request against a faked network namespace into
-     * the kernel's own ack, before the guest sees the reply. MSG_TRUNC reports
-     * the untruncated length, so clamp to what the buffer actually holds. */
-    if (n > 0) {
-        size_t held = 0;
-        for (int i = 0; i < mi->nseg; i++) held += (size_t)mi->gi[i].iov_len;
-        nlr_fix_gvec(c, fd, mi->gi, mi->nseg, (size_t)n < held ? (size_t)n : held, peek);
-    }
     if (g->msg_name && h->msg_namelen) {
         socklen_t sl = h->msg_namelen;
         unix_path_out(c, ss, &sl);   /* host sun_path -> guest view */
@@ -1554,7 +1525,7 @@ SYSDEF(recvmsg) {
         msg_release(c, &mi);
         return e;
     }
-    int wb = recvmsg_writeback(c, (int)a0, a1, &g, &h, &mi, &ss, n, (int)a2 & MSG_PEEK);
+    int wb = recvmsg_writeback(c, a1, &g, &h, &mi, &ss, n);
     msg_release(c, &mi);
     return wb < 0 ? (u64)(s64)wb : (u64)n;
 }
@@ -1590,9 +1561,6 @@ SYSDEF(sendmmsg) {
             msg_release(c, mi);
             return sent ? (u64)sent : (u64)(s64)r;
         }
-        /* As sendmsg: note a reconfiguring rtnetlink request from a guest whose
-         * network namespace was faked, so its refusal can be rewritten. */
-        nlr_note_gvec(c, (int)a0, mi->gi, mi->nseg);
         ssize_t n = sendmsg((int)a0, &h, (int)a3);
         u64 e = n < 0 ? host_err() : 0;    /* before the release below */
         msg_release(c, mi);
@@ -1720,8 +1688,8 @@ SYSDEF(recvmmsg) {
             if (got) break;   /* return the messages received so far */
             return e;
         }
-        /* The data, the faked-namespace rewrite and the rest, as recvmsg. */
-        int wb = recvmsg_writeback(c, (int)a0, entry, &g, &h, mi, &ss, n, mf & MSG_PEEK);
+        /* The data and the rest, as recvmsg. */
+        int wb = recvmsg_writeback(c, entry, &g, &h, mi, &ss, n);
         u32 mlen = (u32)n;
         if (wb == 0 && copy_to_guest(c, entry + GMMSG_LEN_OFF, &mlen, 4) < 0)
             wb = -EFAULT;

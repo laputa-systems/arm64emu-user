@@ -1267,8 +1267,8 @@ First the combinations a kernel refuses before it creates anything
 `CLONE_SIGHAND` without `CLONE_VM`, `CLONE_FS` with `CLONE_NEWNS` or
 `CLONE_NEWUSER`, `CLONE_THREAD` with `CLONE_NEWUSER` or `CLONE_NEWPID`,
 `CLONE_NEWIPC` with `CLONE_SYSVSEM` — all `EINVAL`. The namespace flags are
-otherwise faked (below), but the rules about combining them are validation, not
-namespaces; a `clone(CLONE_THREAD|CLONE_VM)` without `CLONE_SIGHAND` got a
+otherwise refused with `EPERM` ([syscalls](syscalls.md), *Namespaces*), but the
+rules about combining them are validation and come first; a `clone(CLONE_THREAD|CLONE_VM)` without `CLONE_SIGHAND` got a
 thread here where every kernel says `EINVAL` (`tests/fixtures/cloneflags.c`,
 against a 6.x host row by row).
 

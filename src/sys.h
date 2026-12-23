@@ -303,11 +303,7 @@ int xfer_end(CPU *c, GuestXfer *x, size_t done);
  * if what it read could not be handed back into guest memory that went away
  * meanwhile. */
 u64 xfer_finish(CPU *c, GuestXfer *x, ssize_t n);
-/* The first min(len, cap) bytes of a guest vector, copied out into `out`:
- * what a hook that looks at a transfer's head needs (the /proc id maps, the
- * rtnetlink note). Returns the bytes copied. */
-size_t gvec_head(CPU *c, const GIovec *seg, int nseg, void *out, size_t cap);
-/* ...and back: the first `len` bytes of the vector written from `in`. */
+/* The first `len` bytes of a guest vector, written from `in`. */
 size_t gvec_put(CPU *c, const GIovec *seg, int nseg, const void *in, size_t len);
 
 /* ---- the guest's own descriptor ceiling ---------------------------------
@@ -375,12 +371,11 @@ int a64_mfdfile(int cloexec);
 /* ---- descriptors the emulator tracks by NUMBER ---------------------------
  * Four classes of fd are served, in whole or in part, from emulator state
  * rather than from the host object under them: a signalfd (sys_sig.c), a
- * written-through or time-varying synthesized /proc file (sys_procfs.c), a
- * substituted netlink socket (sys_netlink.c), and a fallback-tier memfd
- * (sys_misc.c). Each keeps a per-process table keyed by fd number, and every
+ * synthesized /proc file (sys_procfs.c), a substituted netlink socket
+ * (sys_netlink.c), and a fallback-tier memfd (sys_misc.c). Each keeps a per-process table keyed by fd number, and every
  * route by which a NUMBER comes to name a description, or stops naming one,
  * has to tell all four: an untracked second name reaches the bare host object
- * (a signalfd's eventfd, an id map's backing memfd, the AF_UNIX stand-in). The
+ * (a signalfd's eventfd, a /proc view's backing memfd, the AF_UNIX stand-in). The
  * two helpers below (sys_file.c) are those routes' single point of contact.
  *
  * fd_track_dup: newfd is now a second name for oldfd's description (dup,
@@ -641,11 +636,9 @@ int procfs_stat_fallback(CPU *c, const char *canon, int nofollow, int host_rc,
  * reports it as stx_mnt_id, which tools look up in that table. */
 int procfs_mount_id(struct Machine *m, const char *canon);
 
-/* Every synthesized file is a descriptor the emulator tracks by number, with
- * the access mode the guest opened it in: the backing memfd is O_RDWR
- * whatever the guest asked, so the mode is enforced here, not by the host --
- * a read of a write-only id map and a write to a read-only view are EBADF,
- * as they are on the kernel's own files.
+/* Every synthesized file is a descriptor the emulator tracks by number, and
+ * is open read-only: an open for writing is refused. The backing memfd is
+ * O_RDWR, so that is enforced by the emulator (procfs_fd_synth).
  *
  * The time-varying synthesized files (loadavg/uptime/stat) are regenerated
  * when a read starts at offset 0 — procps opens them once and lseek(0)+reads
@@ -656,26 +649,13 @@ int procfs_mount_id(struct Machine *m, const char *canon);
 int procfs_pre_read(CPU *c, int fd, s64 off, s64 *ret);
 /* Drop refresh tracking for a closing fd. */
 void procfs_unmark_fd(struct Machine *m, int fd);
-/* newfd is a second name for oldfd's file (fd_track_dup): a written-through
- * id-map file has to be recognised under it too. 0 or -ENOMEM. */
+/* newfd is a second name for oldfd's file (fd_track_dup). 0 or -ENOMEM. */
 int  procfs_track_dup(struct Machine *m, int oldfd, int newfd);
-/* A write to a synthesized /proc file: consumed by the ones that accept one
- * (the id maps of a faked user namespace), EBADF for a descriptor opened
- * read-only. `head` holds the first `have` of the `len` bytes being written
- * -- min(len, PF_WRITE_HEAD), which is all any of them reads (an id map
- * refuses a write of a page or more before it looks at a byte), or fewer
- * where the guest's memory stops, which is EFAULT at the point the kernel's
- * copy would meet it. Returns 1 with *ret set to the guest return value when
- * it consumed the write, 0 for an ordinary fd. */
-#define PF_WRITE_HEAD 4096
-int procfs_pre_write(CPU *c, int fd, const u8 *head, size_t have, size_t len,
-                     s64 off, s64 *ret);
-/* Is fd a synthesized /proc file? *acc receives the guest's O_ACCMODE. The
- * kernel's proc files take no splice_write and no mmap, so sendfile, splice
- * and copy_file_range INTO one, and a mapping of one, are refused by the
- * callers that ask (EBADF for a read-only descriptor first, as the kernel
- * checks FMODE_WRITE before anything else). */
-int procfs_fd_synth(struct Machine *m, int fd, int *acc);
+/* Is fd a synthesized /proc file? It is open read-only, so every call that
+ * would put bytes into it -- the write family, sendfile, splice,
+ * copy_file_range -- is EBADF, as the kernel checks FMODE_WRITE before anything
+ * about the file; the memfd behind it would take them. */
+int procfs_fd_synth(struct Machine *m, int fd);
 /* The guest's children's usage (sys_proc.c): RUSAGE_CHILDREN as the guest's
  * own children account for it -- the host's figure less what the emulator's
  * own reaped helpers charged (proctab.c), and the RSS high-water mark tracked
@@ -695,17 +675,11 @@ s32  proc_ppid_view(s32 ppid);
  * pidfd_send_signal accepts. 0, or -EBADF for a descriptor that names none. */
 int  pidfd_target(int fd, s32 *pid, int procdir_ok);
 /* mmap of a synthesized /proc file: 0, or the errno the kernel's own file
- * answers, in do_mmap's order -- EACCES for a mode the mapping needs and the
- * descriptor lacks (write for a shared writable one, read for any), then
- * ENODEV for a per-process file (no mmap operation at all) or EIO for a
- * global one (proc_reg_mmap, whose entry has no proc_mmap). `shared` and
+ * answers, in do_mmap's order -- EACCES for a shared writable mapping, which
+ * the read-only descriptor does not allow, then ENODEV for a per-process file
+ * (no mmap operation at all) or EIO for a global one (proc_reg_mmap, whose entry has no proc_mmap). `shared` and
  * `prot_write` are the mapping's. */
 int procfs_mmap_denied(struct Machine *m, int fd, int shared, int prot_write);
-/* Copy `from`'s recorded id maps into this Machine, for a fork child taking
- * over its parent's user namespace: maps a parent wrote for us went to the
- * shared registry, never to the Machine copy we inherit. */
-void procfs_idmap_inherit(struct Machine *m, s32 from);
-
 /* sys_sig.c: signalfd(2). The fd is a host signalfd; read(2) on one goes
  * through sigfd_fill for the translation of the records it returned (a
  * carrier back to guest 32/33, a timer's slot index back to its sigval). */

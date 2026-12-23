@@ -233,8 +233,7 @@ That asymmetry is only a problem for a value the owner records about itself and
 others re-check from outside, which is exactly what `proc_starttime` in
 `src/proctab.c` is: the PID registry's identity token, the thing that catches
 PID reuse. Registering the faked number made every reader see a live process as
-stale, so `/proc/<pid>/{exe,cwd,cmdline}` answered `ENOENT` for a running guest
-and a re-registering process had its recorded id maps cleared. So: **read a
+stale, so `/proc/<pid>/{exe,cwd,cmdline}` answered `ENOENT` for a running guest. So: **read a
 process's own `/proc` through a spelling an interposer does not special-case**
 (the `task/<tid>` form here), or have another process read it for you. And when
 a test fails only on an emulated tier, measure before blaming timing — this one

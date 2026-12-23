@@ -417,7 +417,7 @@ static void assign_mode(struct Machine *m, u8 mode) {
  * Both directions are wrong, so the guest's numbers come from its own chain.
  *
  * Publishing to the shared registry on every install keeps the answer available
- * to another process reading /proc/<pid>/status, the way the id maps are. */
+ * to another process reading /proc/<pid>/status. */
 static int seccomp_status_locked(struct Machine *m, u32 *nfilters) {
     u32 n = 0;
     for (struct SeccompProg *p = chain_head(m); p; p = p->prev) n++;

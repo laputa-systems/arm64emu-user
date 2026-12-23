@@ -318,59 +318,21 @@ void nl_fork_child(struct Machine *m)
     }
 }
 
-/* Is @fd in the real-NETLINK_ROUTE table? Caller holds nl_lock. */
-static int nlr_slot(struct Machine *m, int fd)
-{
-    for (int j = 0; j < m->nlr_fds_count; j++)
-        if (m->nlr_fds[j] == fd)
-            return j;
-    return -1;
-}
-
-/* Add @fd to the real-NETLINK_ROUTE table. Caller holds nl_lock. 0 or -ENOMEM. */
-static int nlr_add(struct Machine *m, int fd)
-{
-    int *t = fd_table_room(m->nlr_fds, m->nlr_fds_count, &m->nlr_fds_cap,
-                           sizeof *t);
-    if (!t)
-        return -ENOMEM;
-    m->nlr_fds = t;
-    t[m->nlr_fds_count++] = fd;
-    return 0;
-}
-
-/* Do two names name the same socket? A socket's inode is its own (sockfs
- * gives every socket one), so two descriptors reporting it are dups of each
- * other. Cold: asked only about an fd a noted ack is pending on. */
-static bool nl_same_socket(int a, int b)
-{
-    struct stat sa, sb;
-
-    if (a == b)
-        return true;
-    if (a < 0 || b < 0 || fstat(a, &sa) != 0 || fstat(b, &sb) != 0)
-        return false;
-    return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
-}
-
 /* A second name for whatever @oldfd is (dup, F_DUPFD, dup3). A substituted
- * socket's new name shares its NlSock; a real NETLINK_ROUTE socket's joins the
- * table the ack rewrite consults. 0, or -ENOMEM when a table could not grow
+ * socket's new name shares its NlSock. 0, or -ENOMEM when a table could not grow
  * -- the caller then withholds the name (sys.h, fd_track_dup). */
 int nl_track_dup(struct Machine *m, int oldfd, int newfd)
 {
     int r = 0;
 
     /* Unlocked fast path (see nl_is_fd): every dup passes here. */
-    if ((!m->nl_fds_count && !m->nlr_fds_count) || oldfd < 0 || newfd < 0 ||
+    if (!m->nl_fds_count || oldfd < 0 || newfd < 0 ||
         oldfd == newfd)
         return 0;
     EMU_LOCK(&nl_lock, EMU_LK_NL);
     int i = nl_slot(m, oldfd);
     if (i >= 0 && nl_slot(m, newfd) < 0)
         r = nl_add_name(m, newfd, m->nl_fds[i].sock);
-    if (r == 0 && nlr_slot(m, oldfd) >= 0 && nlr_slot(m, newfd) < 0)
-        r = nlr_add(m, newfd);
     EMU_UNLOCK(&nl_lock, EMU_LK_NL);
     return r;
 }
@@ -378,178 +340,13 @@ int nl_track_dup(struct Machine *m, int oldfd, int newfd)
 void nl_unmark_fd(struct Machine *m, int fd)
 {
     /* Unlocked fast path (see nl_is_fd): close(2) calls this for every fd. */
-    if (!m->nl_fds_count && !m->nlr_fds_count && !m->nl_ack_pending)
+    if (!m->nl_fds_count)
         return;
     EMU_LOCK(&nl_lock, EMU_LK_NL);
     int i = nl_slot(m, fd);
     if (i >= 0)
         nl_drop_name(m, i);
-    /* Same for the real-NETLINK_ROUTE table: an fd number outliving its socket
-     * there would make us inspect an unrelated file's traffic. */
-    int j = nlr_slot(m, fd);
-    if (j >= 0)
-        m->nlr_fds[j] = m->nlr_fds[--m->nlr_fds_count];
-    /* A noted ack belongs to the socket: when the name it was noted under
-     * closes, another name of the same socket -- a dup -- inherits the note,
-     * and only the socket's last name takes it away. The closing descriptor
-     * is still open here (close(2) unmarks first), so it can still be
-     * compared. */
-    if (m->nl_ack_pending && m->nl_ack_fd == fd) {
-        m->nl_ack_pending = 0;
-        for (int k = 0; k < m->nlr_fds_count; k++)
-            if (nl_same_socket(m->nlr_fds[k], fd)) {
-                m->nl_ack_fd = m->nlr_fds[k];
-                m->nl_ack_pending = 1;
-                break;
-            }
-    }
     EMU_UNLOCK(&nl_lock, EMU_LK_NL);
-}
-
-/* --- faked net namespace: ack what the host refuses (proot 87af48f5) ------
- * A guest whose CLONE_NEWNET we faked believes it configures a namespace of
- * its own, but its real NETLINK_ROUTE socket lives in the host's namespace
- * where it has no CAP_NET_ADMIN. rtnetlink answers every reconfiguring
- * request with NLMSG_ERROR(-EPERM) (or -EACCES), which kills bubblewrap's
- * loopback_setup(). Let the request reach the kernel untouched and rewrite
- * only that refusal in the reply the guest reads: the ack is the kernel's
- * own, so its sequence number and port id are the ones the caller expects. */
-
-/* rtnetlink message types come in groups of four -- NEW, DEL, GET, SET -- and
- * everything but the GET reconfigures the network. */
-static bool nlr_type_reconfigures(uint16_t type)
-{
-    if (type < RTM_BASE || type > RTM_MAX)
-        return false;
-    return ((type - RTM_BASE) & 3) != 2 /* RTM_GET* */;
-}
-
-/* True for a real NETLINK_ROUTE fd held by a guest that thinks it owns a
- * network namespace. Caller holds nl_lock. */
-static bool nlr_is_netns_fd(struct Machine *m, int fd)
-{
-    if (!m->fake_netns || fd < 0)
-        return false;
-    for (int i = 0; i < m->nlr_fds_count; i++)
-        if (m->nlr_fds[i] == fd)
-            return true;
-    return false;
-}
-
-int nlr_mark_fd(struct Machine *m, int fd)
-{
-    int r = 0;
-
-    if (fd < 0)
-        return -EBADF;
-    EMU_LOCK(&nl_lock, EMU_LK_NL);
-    if (nlr_slot(m, fd) < 0)
-        r = nlr_add(m, fd);
-    EMU_UNLOCK(&nl_lock, EMU_LK_NL);
-    return r;
-}
-
-void nlr_note_request(struct Machine *m, int fd, const void *msg, size_t len)
-{
-    struct nlmsghdr hdr;
-
-    /* Unlocked fast path (see nl_is_fd): every sendto/sendmsg passes here, and
-     * only a guest with both a faked network namespace and a real
-     * NETLINK_ROUTE socket can have anything to note. */
-    if (!m->fake_netns || !m->nlr_fds_count)
-        return;
-    if (!msg || len < sizeof(hdr))
-        return;
-    memcpy(&hdr, msg, sizeof(hdr));
-    if (!nlr_type_reconfigures(hdr.nlmsg_type))
-        return;
-
-    EMU_LOCK(&nl_lock, EMU_LK_NL);
-    if (nlr_is_netns_fd(m, fd)) {
-        m->nl_ack_pending = 1;
-        m->nl_ack_fd = fd;
-        m->nl_ack_seq = hdr.nlmsg_seq;
-    }
-    EMU_UNLOCK(&nl_lock, EMU_LK_NL);
-}
-
-void nlr_note_gvec(CPU *c, int fd, const GIovec *seg, int nseg)
-{
-    struct nlmsghdr hdr;
-
-    if (!c->m->fake_netns || !c->m->nlr_fds_count)   /* as nlr_note_request */
-        return;
-    size_t got = gvec_head(c, seg, nseg, &hdr, sizeof(hdr));
-    nlr_note_request(c->m, fd, &hdr, got);
-}
-
-void nlr_fix_gvec(CPU *c, int fd, const GIovec *seg, int nseg, size_t len,
-                  int peek)
-{
-    /* The refusal to rewrite is an NLMSG_ERROR of a few dozen bytes, alone in
-     * the datagram that answers the request; a reply larger than the staging
-     * cap is a dump, which carries none. */
-    if (!c->m->nl_ack_pending || !len)               /* as nlr_fix_reply */
-        return;
-    if (len > XFER_STAGE_MAX)
-        len = XFER_STAGE_MAX;
-    u8 *buf = malloc(len);
-    if (!buf)
-        return;
-    size_t got = gvec_head(c, seg, nseg, buf, len);
-    if (got && nlr_fix_reply(c->m, fd, buf, got, peek))
-        gvec_put(c, seg, nseg, buf, got);
-    free(buf);
-}
-
-int nlr_fix_reply(struct Machine *m, int fd, void *buf, size_t len, int peek)
-{
-    int fixed = 0;
-
-    /* Unlocked fast path (see nl_is_fd): every recvfrom/recvmsg that got bytes
-     * passes here, and nothing is ever pending unless a faked namespace's
-     * reconfiguring request is awaiting its refusal. */
-    if (!m->nl_ack_pending)
-        return 0;
-    EMU_LOCK(&nl_lock, EMU_LK_NL);
-    /* The note is the socket's, so a reply read through a dup of the noted
-     * name is the reply it awaits too (nl_same_socket: cold, an fstat each). */
-    if (!m->nl_ack_pending || !nl_same_socket(fd, m->nl_ack_fd)) {
-        EMU_UNLOCK(&nl_lock, EMU_LK_NL);
-        return 0;
-    }
-    /* Walk the datagram's messages for the NLMSG_ERROR carrying our sequence
-     * number. Only the expected permission refusal is rewritten -- a real
-     * error (EINVAL on a malformed request, say) must still reach the guest. */
-    for (size_t off = 0; off + NLMSG_HDRLEN + sizeof(int) <= len; ) {
-        struct nlmsghdr hdr;
-        memcpy(&hdr, (char *)buf + off, sizeof(hdr));
-        /* As in nl_datagram_len: reject a length that runs past the bytes
-         * actually received *before* aligning it, or a crafted nlmsg_len near
-         * UINT32_MAX aligns to 0 and spins this loop forever holding nl_lock.
-         * A guest can put one here -- netlink carries userspace-to-userspace
-         * unicast, so it can address a datagram to its own socket. */
-        size_t mlen = hdr.nlmsg_len;
-        if (mlen < NLMSG_HDRLEN || mlen > len - off)
-            break;
-        if (hdr.nlmsg_type == NLMSG_ERROR && hdr.nlmsg_seq == m->nl_ack_seq) {
-            int error;
-            memcpy(&error, (char *)buf + off + NLMSG_HDRLEN, sizeof(error));
-            if (error != -EPERM && error != -EACCES)
-                break;                     /* a real error: report it as is */
-            error = 0;
-            memcpy((char *)buf + off + NLMSG_HDRLEN, &error, sizeof(error));
-            fixed = 1;
-            break;
-        }
-        off += NLMSG_ALIGN(mlen);
-    }
-    /* MSG_PEEK leaves the reply in the socket: keep the note for the read that
-     * consumes it. */
-    if (!peek)
-        m->nl_ack_pending = 0;
-    EMU_UNLOCK(&nl_lock, EMU_LK_NL);
-    return fixed;
 }
 
 /* --- host netlink probe (cached process-wide) --- */

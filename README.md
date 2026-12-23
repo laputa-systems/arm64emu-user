@@ -165,40 +165,33 @@ are not shared between multiple emulator sessions.
 
 Caveat: the src/dst paths must not contain the colon character (`:`).
 
-### Sandboxes (bubblewrap, flatpak)
+### Namespaces and sandboxes
 
-Guest sandbox helpers run unmodified under `--fake-id`. `mount -t tmpfs` is
+The emulator creates no namespaces. A guest that asks for one with `unshare(2)`,
+`clone(2)` or `setns(2)` gets `EPERM`, as from a kernel that lets an unprivileged
+process create none, so it does not take itself for isolated.
+
+The exception is a mount namespace, asked for alone, under `--fake-id` as root.
+Mounts are emulated: `mount -t tmpfs` is
 backed by a fresh empty host directory bound at the mountpoint, `mount -t proc`
 and `-t devpts` bind the corresponding passthrough zone, `pivot_root(2)`
-re-roots like `chroot(2)` while exposing the old root at `put_old`, and a guest
+re-roots like `chroot(2)` while exposing the old root at `put_old`. A guest
 that unshares a mount namespace gets a private copy of the bind table, so its
-mounts stay its own:
+mounts stay its own. That is enough for bubblewrap without its `--unshare-*`
+options:
 
 ```sh
 arm64chroot --fake-id ./rootfs \
-    bwrap --unshare-all --bind / / --proc /proc --dev /dev /bin/sh
+    bwrap --bind / / --proc /proc --dev /dev --tmpfs /tmp /bin/sh
 ```
 
-Guest `seccomp` filters are the exception to the faking: they are evaluated for
-real, by the same dispatcher that runs every guest syscall, so `bwrap
---seccomp` and flatpak-style syscall blacklists actually block what they say
-they block.
+Guest `seccomp` filters are evaluated for real, by the same dispatcher that runs
+every guest syscall, so `bwrap --seccomp` and similar syscall blacklists block
+what they say they block.
 
-The rest is emulation, not containment — the sandbox is a rearranged view of
-the same rootfs, and the namespaces it thinks it created do not exist. It is
-enough for helpers that only check whether their setup calls succeeded.
-
-> **Do not treat a faked namespace as a security boundary.** `unshare(2)` and
-> `setns(2)` report success without creating anything, and the one with a
-> visible consequence is `CLONE_NEWNET`: the guest is told it owns a network
-> namespace, and rtnetlink refusals are rewritten into acks so its `ip`
-> commands appear to work, but ordinary `AF_INET`/`AF_INET6` sockets still
-> reach the **host** network exactly as before. A guest that relies on
-> `--unshare-net` (bubblewrap, flatpak) for network isolation does not have it.
-> The isolation this emulator does enforce is the rootfs path containment, the
-> per-rootfs abstract-socket namespace, the guest-visible process set, and
-> guest `seccomp` filters — all of which hold whether or not a namespace was
-> asked for.
+The isolation this emulator enforces is the rootfs path containment, the
+per-rootfs abstract-socket namespace, the guest-visible process set, and guest
+`seccomp` filters. `AF_INET`/`AF_INET6` sockets reach the **host** network.
 
 ### Fake identity
 
@@ -356,19 +349,17 @@ src/
   path.c        rootfs containment resolver handing every syscall a pinned
                 parent-directory fd rather than a re-resolvable path string,
                 bind table (runtime mount/umount/pivot_root; process-shared,
-                private per faked mount namespace), tmpfs backing dirs,
+                private per mount namespace), tmpfs backing dirs,
                 /proc & /dev special cases
   syscall.c sys_*.c   dispatcher + per-area handlers (~225 syscalls)
   strace.c      --strace-full argument decoder (flags, strings, structs, errno)
-  sys_procfs.c  synthesized guest /proc (maps, cmdline, mounts, stat, the
-                writable id maps of a faked user namespace — own or a
-                child's, per-process status rebuilt line by line, every
-                task's personality, ...)
+  sys_procfs.c  synthesized guest /proc (maps, cmdline, mounts, stat,
+                per-process status rebuilt line by line, every task's
+                personality, ...)
   sys_seccomp.c seccomp(2): classic-BPF evaluator over guest seccomp_data,
                 run by the dispatcher for every guest syscall
   proctab.c     shared-memory guest-PID registry (cross-process ps/top view,
-                the id maps of a faked user namespace, so a parent can write
-                its child's, each process's seccomp state, which its status is
+                each process's seccomp state, which its status is
                 read for, the host tasks in its thread group that are not
                 guest threads, which the guest must not be shown, its
                 threads' personalities, and a siginfo inbox for a host that
