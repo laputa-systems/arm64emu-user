@@ -69,9 +69,11 @@ the backend keeps a producer's flags in `EFLAGS` and materializes the architectu
 `NZCV` word only when it must, inverting the carry sense on subtraction (ARM `C`
 = NOT x86 borrow). It looks *through* flag-transparent ops (moves and
 the non-flag ALU forms) to decide a producer's fate: if a `cc`-consumer or an
-exit will read the flags first they stay live in host flags (the backend
+exit will read the flags first they stay live in host flags. A load, store or
+atomic counts as an exit here: if it faults, the signal frame shows `NZCV`
+(`tests/c/nzcvframe.c`). The backend
 even emits `lea`-based `ADD/SUB` so a `SUBS; …; B.cond` window never leaves
-`EFLAGS`); if an `S`-op will redefine them unread first, the recompose is
+`EFLAGS`. If an `S`-op will redefine them unread first, the recompose is
 skipped entirely.
 
 `ADC/ADCS/SBC/SBCS` (and the `NGC` aliases) consume the guest carry inline:
