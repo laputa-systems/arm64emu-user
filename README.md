@@ -421,7 +421,10 @@ assumed.
   bits are mirrored into the host's own FPCR — the same architecture, so the
   hardware does the flushing; elsewhere it is done in software, and `--jit`
   leaves floating point to the interpreter for as long as either bit is set (see
-  [`docs/jit.md`](docs/jit.md)). FPSR cumulative exception flags stay
+  [`docs/jit.md`](docs/jit.md)). One sliver is missed on an x86-64 host, whose
+  SSE judges tininess after rounding: an `FMUL` or fused multiply within a
+  quarter of the subnormal ULP below the boundary.
+  `FPCR.DN` and `FPCR.AHP` are not modelled. FPSR cumulative exception flags stay
   best-effort in denormal corners; normal values and NaN
   generation/propagation match hardware.
 - No vDSO (`AT_SYSINFO_EHDR` absent) — libc falls back to real syscalls.

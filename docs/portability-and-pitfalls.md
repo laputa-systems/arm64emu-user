@@ -369,10 +369,12 @@ boundary is carried up onto it by round-to-nearest and comes back looking
 normal, while one just above can round down onto it and must be kept. The two
 are indistinguishable in the result. What separates them is whether the
 operation underflowed: `FE_UNDERFLOW` is raised for a result that is tiny and
-inexact, and — contrary to the folklore this file used to repeat — SSE judges
-that tininess before rounding too, exactly as VFP does. Measured against
-`qemu-aarch64`, the three cases (below, on, above the boundary) agree flag for
-flag on an x86-64 host. So the test is "result is exactly the smallest normal
+inexact. VFP judges that tininess before rounding, as the architecture asks;
+SSE judges it after rounding to an unbounded exponent, so on an x86-64 host an
+FMUL or fused multiply whose exact result is within a quarter of the subnormal
+ULP below the smallest normal (`(1 - 2^-13) * (1 + 2^-13) * 2^-126` in single)
+raises no Underflow and is not flushed. That sliver is a known deviation, and
+hardware disagrees with us only there. Everywhere else the test is "result is exactly the smallest normal
 AND this operation raised Underflow", and it needs no recomputation — only the
 per-operation isolation `fz_bank` already provides. `tests/c/fpcr_ftz_tiny.c`
 pins all three cases for every operation that can reach the corner (FMUL,

@@ -253,23 +253,23 @@ static void fp_wr_h(CPU *c, unsigned d, u16 h) { c->v[d].d[0] = h; c->v[d].d[1] 
  * NaN and Inf excluded from every lane width:
  *   - f64-input fixed-point converts with 2^1000-scale overflow leak host OFC;
  *   - the FP16 widen-compute-narrow pipeline can miss UFC/IXC on a result
- *     that is inexact in half but exact in double (6/30000, FCMLA).
+ *     that is inexact in half but exact in double (6/30000, FCMLA);
+ *   - on an armv7 host, SCVTF/UCVTF of a 64-bit integer is a libcall that
+ *     rounds to nearest whatever FPCR.RMode says;
+ *   - SSE detects tininess after rounding where ARM detects it before, so an
+ *     FMUL or fused multiply whose exact result is within a quarter of the
+ *     subnormal ULP below the smallest normal (half, in a directed mode)
+ *     misses UFC on an x86-64 host, and under FPCR.FZ keeps the smallest
+ *     normal instead of flushing it (fz_op_tiny below).
  * These are values a guest only sees if it inspects the sticky flags after an
- * exceptional operation. Two entries have left this list. NaN *results* were
- * one, and are no longer: both which NaN an operation returns and what a
+ * exceptional operation, or in that last sliver under FPCR.FZ. NaN *results*
+ * are not on the list: both which NaN an operation returns and what a
  * generated one looks like are decided here rather than inherited from the
- * host -- see the
- * FPProcessNaNs / DefaultNaN block below. The other was the claim that x86
- * detects tininess after rounding where ARM detects it before, costing one
- * boundary ULP of UFC: it does not hold for the SSE math this builds with,
- * and the i386 build forces -mfpmath=sse for its own reasons, so x87 never
- * sees guest FP. 1.6M operations biased into the tiny range, over
- * FMUL/FDIV/FADD/FSUB/FMADD in both precisions, agree with qemu flag for flag
- * -- on the boundary and on either side of it. FPCR.FZ's before-rounding test
- * relies on that being true; fz_op_tiny below says how.
+ * host -- see the FPProcessNaNs / DefaultNaN block below.
  *
  * FPCR.DN (Default-NaN mode, which would make even a propagated NaN come back
- * as the default) is still not modelled; Linux userspace leaves it clear. */
+ * as the default) is still not modelled, nor is FPCR.AHP (the alternative
+ * half-precision format); Linux userspace leaves both clear. */
 #define FPSR_IOC 0x01u
 #define FPSR_DZC 0x02u
 #define FPSR_OFC 0x04u
@@ -344,9 +344,10 @@ void fpsr_sync(CPU *c) {
  * The architecture tests the exponent BEFORE rounding, and a rounded result
  * cannot always report that: an exact value inside the last ULP below the
  * smallest normal is carried up to it and comes back looking normal. The
- * Underflow flag supplies the missing bit (see fz_op_tiny below), so this is
- * exact rather than approximate -- which matters because the case is
- * reachable, by any FMUL/FDIV/fused multiply whose exact result lands there.
+ * Underflow flag supplies the missing bit (see fz_op_tiny below), exactly on
+ * ARM hosts and to within a quarter-ULP sliver on SSE -- which matters because
+ * the case is reachable, by any FMUL/FDIV/fused multiply whose exact result
+ * lands there.
  * FADD and FSUB cannot reach it at all: a subnormal difference of two normals
  * is exact, so it rounds to itself. The half pipeline computes in double and
  * every narrowing convert below is pure-integer, so both hold the exact value
@@ -459,8 +460,9 @@ static u16 fz_out_h(u16 v) {
  * answer it: an exact value inside the last ULP below the smallest normal is
  * carried up to it by round-to-nearest and comes back looking perfectly
  * normal. The Underflow flag is the missing bit. It is raised for a result
- * that is tiny and inexact -- tininess judged before rounding on every host
- * this builds for, SSE and VFP alike -- so a result that is exactly the
+ * that is tiny and inexact -- judged before rounding on VFP, and on SSE after
+ * rounding to an unbounded exponent, which differs only for the sliver named
+ * in the known corners at the top of this file -- so a result that is exactly the
  * smallest normal is tiny precisely when it is set, and a result that merely
  * rounded DOWN to the boundary from above leaves it clear. fz_bank() has
  * emptied the flag word for this operation alone, which is what makes the
@@ -475,7 +477,7 @@ static int fz_op_tiny(void) {
 static double fz_out_d(double x, int *flushed) {
     u64 b; memcpy(&b, &x, 8);
     u64 mag = b & 0x7fffffffffffffffULL;
-    *flushed = 0;
+    *flushed = g_fz && !mag && fz_op_tiny();           /* the host underflowed to zero itself */
     if (!g_fz || !mag || mag > 0x0010000000000000ULL) return x;
     if (mag == 0x0010000000000000ULL && !fz_op_tiny()) return x;  /* rounded down to it */
     g_fpexc |= FPSR_UFC; *flushed = 1;
@@ -485,7 +487,7 @@ static double fz_out_d(double x, int *flushed) {
 static float fz_out_s(float x, int *flushed) {
     u32 b; memcpy(&b, &x, 4);
     u32 mag = b & 0x7fffffffu;
-    *flushed = 0;
+    *flushed = g_fz && !mag && fz_op_tiny();
     if (!g_fz || !mag || mag > 0x00800000u) return x;
     if (mag == 0x00800000u && !fz_op_tiny()) return x;
     g_fpexc |= FPSR_UFC; *flushed = 1;
@@ -1485,6 +1487,7 @@ static void exec_fp_scalar(CPU *c, u32 insn) {
             case (3 << 3) | 6: {  /* FJCVTZS (FEAT_JSCVT): D -> Wd, ECMAScript ToInt32 */
                 if (!dbl || sf) break;         /* only the double -> W form exists */
                 double v = fz_in_d(fp_rd_d(c, Rn));
+                u64 raw = c->v[Rn].d[0];
                 u32 res; int exact = 0;
                 if (v != v || v == __builtin_inf() || v == -__builtin_inf()) {
                     res = 0;                   /* NaN / Inf -> 0, Z clear */
@@ -1494,9 +1497,11 @@ static void exec_fp_scalar(CPU *c, u32 insn) {
                     if (__builtin_fabs(t) < 9223372036854775808.0) {
                         res = (u32)d_to_s64_exact(t);   /* no cast: see the helper */
                         /* -0.0 is "inexact" for JavaScript: int32 0 round-trips
-                         * to +0.0, and engines use Z to detect exactly that. */
+                         * to +0.0, and engines use Z to detect exactly that. A
+                         * denormal FPCR.FZ flushed is not exact either, so only
+                         * an operand whose bits are +0.0 converts to an exact 0. */
                         exact = (t == v && t >= -2147483648.0 && t <= 2147483647.0 &&
-                                 !(v == 0.0 && __builtin_signbit(v)));
+                                 (v != 0.0 || raw == 0));
                         /* flags: wrap -> IOC; in-range rounding -> IXC (the
                          * -0.0 Z quirk is Z-only, not a flag) */
                         if (t < -2147483648.0 || t > 2147483647.0) g_fpexc |= FPSR_IOC;
@@ -1507,7 +1512,6 @@ static void exec_fp_scalar(CPU *c, u32 insn) {
                          * (it saturates instead of wrapping), so take the low 32
                          * bits from the significand directly; they are all zero
                          * once the unbiased exponent reaches 84. */
-                        u64 raw = c->v[Rn].d[0];
                         int e = (int)((raw >> 52) & 0x7ff) - 1023;
                         u64 frac = (raw & 0xfffffffffffffULL) | (1ULL << 52);
                         u32 lo = (e - 52 >= 32) ? 0 : (u32)(frac << (e - 52));
