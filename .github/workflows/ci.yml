@@ -41,14 +41,27 @@ jobs:
         run: python3 .github/scripts/path_filter.py
       - name: test workflow scripts
         run: python3 .github/scripts/workflow_scripts_test.py
+
   build-test:
-    name: build + test (x86_64 host)
+    name: build + test (gcc, ${{ matrix.label }}, x86_64 host)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: test
+            label: interpreter
+          - target: test-jit
+            label: JIT
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # gcc-aarch64-linux-gnu   -> aarch64-linux-gnu-gcc (the suite's $AGCC)
       # libc6-dev-arm64-cross   -> /usr/aarch64-linux-gnu glibc: static+dynamic
@@ -69,11 +82,10 @@ jobs:
       # run_tests.sh auto-provisions the Alpine + glibc test rootfs from scratch
       # into tests/.cache (one-time Alpine fetch from the CDN); no hand-staged
       # $HOME rootfs is required.
-      - name: Interpreter (64-bit host)
-        run: make test
-
-      - name: JIT (64-bit host)
-        run: make test-jit
+      - name: ${{ matrix.label }} (64-bit host)
+        env:
+          TARGET: ${{ matrix.target }}
+        run: make "$TARGET"
 
   # The same suite on a real AArch64 machine, where the guest binaries run on
   # the CPU rather than under qemu, so the oracle is hardware. Deliberately no
@@ -89,17 +101,22 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       # proot   -> Alpine minirootfs bootstrap + the shell-test oracle. Needs
       #            no qemu here: proot runs the rootfs binaries natively.
       # expect  -> interactive job-control (PTY) test
+      - name: Refresh the package index
+        run: sudo apt-get update
+
       - name: Install rootfs bootstrap tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends proot expect
+        run: sudo apt-get install -y --no-install-recommends proot expect
 
       - name: Build
         run: make
@@ -113,31 +130,42 @@ jobs:
   # decision C does not constrain: clang speculates FP ops out of their guards
   # and compares NaNs quietly where gcc does neither, so "gcc is green" is not
   # the same statement as "clang is green" — and for three FPSR bugs it wasn't.
-  # Cheap to keep honest: one job.
   build-test-clang:
-    name: build + test (clang)
+    name: build + test (clang, ${{ matrix.label }}, x86_64 host)
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: test
+            label: interpreter
+          - target: test-jit
+            label: JIT
+    env:
+      CC: clang
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Refresh the package index
+        run: sudo apt-get update
 
       - name: Install cross toolchain, qemu oracle and rootfs bootstrap tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang gcc-aarch64-linux-gnu libc6-dev-arm64-cross \
-            qemu-user qemu-user-static proot expect
+        run: sudo apt-get install -y --no-install-recommends clang gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user qemu-user-static proot expect
 
       - name: Build with clang
-        run: make CC=clang
+        run: make
 
-      - name: Interpreter (clang build)
-        run: make CC=clang test
-
-      - name: JIT (clang build)
-        run: make CC=clang test-jit
+      - name: ${{ matrix.label }} (clang build)
+        env:
+          TARGET: ${{ matrix.target }}
+        run: make "$TARGET"
 
   all:
     name: all
