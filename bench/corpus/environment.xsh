@@ -11,7 +11,6 @@ const SYSCTLS = [
   "kernel/pid_max",
   "kernel/yama/ptrace_scope",
   "net/ipv4/ping_group_range",
-  "user/max_user_namespaces",
   "vm/overcommit_memory",
 ]
 const TREE_DIGEST = """
@@ -84,6 +83,8 @@ proc probe(corpus: Path) -> Result[Map[Str], Error] {
     facts["memory.gib"] = f"{(row[1] as Int + 1048575) / 1048576}"
   }
   for name in SYSCTLS { facts[f"sysctl.{name}"] = text_or_error(fp"/proc/sys/{name}") }
+  let namespaces = p"/proc/sys/user/max_user_namespaces".read_text()?.trim() as Int
+  facts["sysctl.user/max_user_namespaces"] = if namespaces > 0 { "nonzero" } else { "0" }
   for variable in env.entries()? { facts[f"env.{variable.name as Str}"] = variable.value as Str }
   Ok(facts)
 }

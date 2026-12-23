@@ -44,6 +44,10 @@ jobs:
           path: /home/runner/work/_temp/inputs
       - name: Unpack the corpus rootfs
         run: sh bench/corpus/rootfs.sh unpack "$INPUTS/rootfs.tar" "$ROOTFS"
+      # Ubuntu's AppArmor policy refuses these to every unprivileged process, so
+      # the native side would skip the namespace tests that arm64chroot runs.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Environment (native)
         run: '"$CORPUS/xsh-bin/aarch64/xsh" bench/corpus/run.xsh -- environment native "$CORPUS" out/native "$ROOTFS"'
       - name: XSH (native)
@@ -79,6 +83,10 @@ jobs:
         run: |
           tar -xpf "$INPUTS/crabc-bin.tar" -C "$CORPUS"
           sh bench/corpus/rootfs.sh unpack "$INPUTS/rootfs.tar" "$ROOTFS"
+      # Ubuntu's AppArmor policy refuses these to every unprivileged process, so
+      # the native side would skip the namespace tests that arm64chroot runs.
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Environment (arm64chroot -j)
         run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- environment chroot "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot"'
       - name: XSH (arm64chroot -j)
