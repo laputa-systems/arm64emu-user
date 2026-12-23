@@ -799,8 +799,9 @@ int main(int argc, char **argv) {
             if (g_sig) {
                 /* How much of a multi-register or straddling access happened
                  * before the fault is the CPU's business, so memory is not
-                 * compared, nor what a structure load left in its list. */
-                if ((w & 0xbe000000) == 0x0c000000)
+                 * compared, nor the vector registers of a structure or pair
+                 * access: Neoverse N2 leaves the first of an LDP loaded. */
+                if ((w & 0xbe000000) == 0x0c000000 || (w & 0x3e000000) == 0x2c000000)
                     memset(g_frame.v, 0, sizeof g_frame.v);
                 printf("%08x S%d %016llx\n", w, g_sig,
                        (unsigned long long)digest_of(&g_frame, sizeof g_frame));
