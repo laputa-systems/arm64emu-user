@@ -4,19 +4,23 @@
  * answers VM_FAULT_BADACCESS; the emulator reported every instruction abort as
  * SEGV_MAPERR, so a guest telling a stray jump from a W^X violation (a JIT's
  * fault handler, a sandbox) was told the page was not there. si_addr is the
- * target either way. */
+ * target either way, and so is the pc in the handler's frame, which --jit
+ * left at the last instruction it had handed to the interpreter. */
 #include <setjmp.h>
 #include <signal.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <ucontext.h>
 
 static sigjmp_buf jb;
 static volatile int code;
 static void *volatile addr;
+static void *volatile pc;
 
 static void on_segv(int s, siginfo_t *si, void *uc) {
-    (void)s; (void)uc;
+    (void)s;
+    pc = (void *)((ucontext_t *)uc)->uc_mcontext.pc;
     code = si->si_code;
     addr = si->si_addr;
     siglongjmp(jb, 1);
@@ -27,6 +31,7 @@ static const char *jump(void *p) {
     addr = NULL;
     if (!sigsetjmp(jb, 1)) ((void (*)(void))p)();
     if (addr != p) return "wrong si_addr";
+    if (pc != p) return "wrong pc";
     return code == SEGV_ACCERR ? "SEGV_ACCERR" : code == SEGV_MAPERR ? "SEGV_MAPERR" : "?";
 }
 

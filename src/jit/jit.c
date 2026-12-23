@@ -1070,6 +1070,7 @@ void jit_run(CPU *c) {
         JBlock *b = jit_lookup(env, c->pc);
         if (!b) {
             u64 pt = UNLIKELY(g_sprof) ? sprof_now() : 0;
+            c->cur_insn_pc = c->pc;     /* what a fetch fault reports */
             b = jit_translate(env, c, c->pc);
             if (UNLIKELY(g_sprof) && b) sprof_add_jit(sprof_now() - pt);
             if (UNLIKELY(env->flush_count != flush_seen)) {
