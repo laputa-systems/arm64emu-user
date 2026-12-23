@@ -41,12 +41,12 @@ same Alpine rootfs with the tools the tests need, the same test ids, identity,
 limits, signals and variables. A probe checks that on every run, and the six
 facts that may differ are declared with a reason
 ([corpus comparison](corpus.md)). The comparison fails on a difference in
-either direction. Run 51304162700 (`df249c6`):
+either direction. Run 51331739067 (`81613ce`):
 
 | Suite | native arm64 | arm64chroot `-j` | Differ | Differ before equalization |
 |---|---|---|---|---|
-| Crabc | 777 ok, 3 failed, 5 ignored, 1 missing | 773 ok, 5 failed, 5 ignored, 3 missing | 6 | 7 |
-| XSH, every tenth test | 1,753 ok, 9 failed, 32 skipped | 1,742 ok, 15 failed, 36 skipped, 1 timeout | 11 | 51 |
+| Crabc | 778 ok, 3 failed, 5 ignored | 778 ok, 3 failed, 5 ignored | 0 | 7 |
+| XSH, every tenth test | 1,753 ok, 9 failed, 32 skipped | 1,742 ok, 16 failed, 36 skipped | 11 | 51 |
 
 The last column is run 51280569248 on `main`, counted by the same comparison.
 The old gate read only native passes, so it reported neither the 14 XSH
@@ -61,8 +61,8 @@ The remaining differences:
 |---|---|
 | namespaces that are requested but not created (known limitations) | 7 XSH |
 | Landlock unsupported by design | 1 XSH |
-| time limits on the 4-vCPU runner, listed as flaky: `gnu-od`, `uu-ln`, `seq` | 3 XSH |
-| native only: `signal_process` hung (known limitations) | 1 Crabc |
+| time limits on the 4-vCPU runner, listed as flaky: `uu-ln`, `seq` | 2 XSH |
+| `uu-sleep` signals the applet before it is ready, listed as flaky | 1 XSH |
 
 The nine XSH and three Crabc tests that fail on both sides are workload
 failures: the pinned XSH release has no `xsh-test-helper` and no
