@@ -26,7 +26,7 @@ proc guest(target: Target, cwd: Path, log: Path, errors: Path, command: List[Str
   ]
   log.write("")
   errors.write("")
-  let done = run.status sudo unshare --mount --uts $host $enter -- @settings @command < /dev/null >> $log 2>> $errors
+  let done = run.status sudo unshare --mount --uts --wd=/ $host $enter -- @settings @command < /dev/null >> $log 2>> $errors
   Ok(done.shell_code()?)
 }
 
