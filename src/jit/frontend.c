@@ -1635,6 +1635,16 @@ static int op_writes_flags(const IROp *o) {
     }
 }
 
+/* A fault delivers a signal frame, which carries NZCV. */
+static int op_may_fault(const IROp *o) {
+    switch (o->op) {
+        case IRO_LD: case IRO_ST: case IRO_LDV: case IRO_STV: case IRO_ATOMIC:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
 static void fe_liveness(IRBlock *ir) {
     /* Guest registers are always live-out (successor blocks read them);
      * temps die inside the block. NZCV is live-out too (conservative). */
@@ -1655,7 +1665,7 @@ static void fe_liveness(IRBlock *ir) {
             }
             flags_live = 0;
         }
-        if (op_reads_flags(o)) flags_live = 1;
+        if (op_reads_flags(o) || op_may_fault(o)) flags_live = 1;
         /* register liveness: def kills, uses gen */
         switch (o->op) {
             case IRO_JMP: case IRO_NOP:

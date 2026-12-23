@@ -34,11 +34,22 @@
  *       instruction started clear of, and NaN payload propagation is a
  *       documented deviation from qemu, not a bug to rediscover.
  *
+ *   wide <seed> <count>
+ *       The same table with the operands the other modes keep out: register
+ *       31 as XZR and as SP, the other vector length (Q flipped), NaN and Inf
+ *       lanes, FPCR's rounding modes and flush-to-zero, misaligned bases, and
+ *       bases beside an inaccessible and a read-only page. An access that
+ *       faults is compared too: signal, si_code, si_addr and the registers in
+ *       the frame, with a flag producer on either side of it so that a
+ *       translator which drops flags as dead is caught doing it. Both qemu
+ *       and the three engines referee it.
+ *
  *   dump <mode> <seed> <index>
  *       Replays to one iteration and prints the full input/output state. A
  *       digest mismatch on its own says nothing; this turns it into numbers.
  *
- * Harness safety is structural, not by inspection: every register field of a
+ * Harness safety is structural, not by inspection: outside wide, whose stub
+ * saves SP and FPCR around the instruction, every register field of a
  * generated word (bits 4:0, 9:5, 14:10, 20:16) is masked to 0..15, so a
  * chaos word can only touch x0..x15 / v0..v15. x16/x17 (temps), x27/x28
  * (state pointers), x30 and SP are therefore untouched by construction, and
@@ -67,6 +78,8 @@
 #include <signal.h>
 #include <setjmp.h>
 #include <sys/mman.h>
+#include <ucontext.h>
+#include <asm/sigcontext.h>
 
 typedef struct {
     uint64_t x[16];      /* offset 0   */
@@ -261,7 +274,14 @@ static const Tmpl templates[] = {
     { 0x5e224c23, 0 },   /* sqshl b3, b1, b2 */
     { 0x5e614823, 0 },   /* sqxtn h3, s1 */
     { 0x5e62b423, 0 },   /* sqdmulh h3, h1, h2 */
+    { 0x5f0b7423, 0 },   /* sqshl b3, b1, #3 */
+    { 0x5f157423, 0 },   /* sqshl h3, h1, #5 */
+    { 0x7f2d7423, 0 },   /* uqshl s3, s1, #13 */
+    { 0x7f536423, 0 },   /* sqshlu d3, d1, #19 */
     /* ---- fp ---- */
+    { 0x6e30f823, K_FP },   /* fmaxv s3, v1.4s */
+    { 0x6eb0c823, K_FP },   /* fminnmv s3, v1.4s */
+    { 0x2e616823, K_FP },   /* fcvtxn v3.2s, v1.2d */
     { 0x1e222823, K_FP },   /* fadd s3, s1, s2 */
     { 0x1e623823, K_FP },   /* fsub d3, d1, d2 */
     { 0x1e220823, K_FP },   /* fmul s3, s1, s2 */
@@ -408,9 +428,29 @@ static const Tmpl templates[] = {
 #define SEQ_PAGES 1024
 #define SEQ_MAX_INSNS 24
 
+/* wide mode's data: a writable page, a hole, a read-only page, a hole. */
+#define EDGE_ADDR 0x6a000000UL
+
 static jmp_buf jb;
 static volatile int g_sig;
-static void on_sig(int s) { g_sig = s; siglongjmp(jb, 1); }
+static struct {
+    uint64_t x[16], sp, pc, nzcv, code, addr, v[32];
+} g_frame;
+static void on_sig(int s, siginfo_t *si, void *u) {
+    const mcontext_t *mc = &((ucontext_t *)u)->uc_mcontext;
+    memset(&g_frame, 0, sizeof g_frame);
+    for (int i = 0; i < 16; i++) g_frame.x[i] = mc->regs[i];
+    g_frame.sp = mc->sp;
+    g_frame.pc = mc->pc;
+    g_frame.nzcv = mc->pstate & 0xf0000000;
+    g_frame.code = (uint64_t)si->si_code;
+    g_frame.addr = (uint64_t)si->si_addr;
+    const struct fpsimd_context *fc = (const void *)mc->__reserved;
+    if (fc->head.magic == FPSIMD_MAGIC) memcpy(g_frame.v, fc->vregs, sizeof g_frame.v);
+    __asm__ volatile("msr fpcr, xzr");
+    g_sig = s;
+    siglongjmp(jb, 1);
+}
 
 static uint32_t *stub, *seq_stub;
 static char scratch[1 << 18] __attribute__((aligned(4096)));
@@ -512,11 +552,81 @@ static uint64_t scratch_digest(void) {
     return h;
 }
 
-static uint64_t digest(const State *s) {
+static uint64_t digest_of(const void *s, size_t n) {
     uint64_t h = 0xcbf29ce484222325ULL;
-    const unsigned char *p = (const unsigned char *)s;
-    for (size_t i = 0; i < sizeof *s; i++) { h ^= p[i]; h *= 0x100000001b3ULL; }
+    const unsigned char *p = s;
+    for (size_t i = 0; i < n; i++) { h ^= p[i]; h *= 0x100000001b3ULL; }
     return h;
+}
+static uint64_t digest(const State *s) { return digest_of(s, sizeof *s); }
+
+/* Exclusives, ordered accesses and LSE atomics: aligned or a fault, unless the
+ * CPU has FEAT_LSE2, so their bases stay aligned. */
+static int is_atomic(uint32_t w) {
+    return (w & 0x3f000000) == 0x08000000 || (w & 0x3f200c00) == 0x38200000;
+}
+
+/* Whether clearing Q leaves an allocated vector form: not with 64-bit lanes,
+ * nor for a copy or a reduction, whose element or arrangement needs 128. */
+static int has_64bit_form(const Tmpl *t) {
+    uint32_t w = t->insn;
+    if ((w >> 31) || ((w >> 28) & 1)) return 0;
+    if (((w >> 22) & 3) == 3 || (t->kind == K_FP && ((w >> 22) & 1))) return 0;
+    if ((w & 0x0f800400) == 0x0f000400) return !((w >> 22) & 1);
+    if ((w & 0x0fe08400) == 0x0e000400) return 0;
+    if ((w & 0x0f3e0c00) == 0x0e300800) return 0;
+    return 1;
+}
+
+static uint32_t widen(const Tmpl *t) {
+    uint32_t w = t->insn;
+    if (((w >> 25) & 7) == 7) {                  /* scalar FP and SIMD */
+        if (has_64bit_form(t) && !(rnd() & 1)) w &= ~(1u << 30);
+        return w;
+    }
+    int ccmp = ((w >> 21) & 0xff) == 0xd2;       /* bits 4:0 are not Rd */
+    if (!(rnd() & 3) && !((w >> 26) & 1) && !ccmp) w |= 0x1f;
+    if (!(rnd() & 3)) w |= 0x1f << 5;
+    if (t->kind == K_ALU && ((w >> 16) & 0x1f) == 2 && !(rnd() & 3)) w |= 0x1f << 16;
+    return w;
+}
+
+/* All a wide access can reach that is writable, put back before each one so
+ * that a difference stays with the instruction that made it. */
+#define WIDE_LOW (scratch + sizeof scratch / 2 - 0x100)
+#define WIDE_LEN 0x1000
+#define WIDE_EDGE ((void *)(EDGE_ADDR + 0x1000 - 0x100))
+static void wide_reset(void) {
+    memset(WIDE_LOW, 0x5a, WIDE_LEN);
+    memset(WIDE_EDGE, 0x5a, 0x100);
+}
+static uint64_t wide_digest(void) {
+    return digest_of(WIDE_LOW, WIDE_LEN) ^ digest_of(WIDE_EDGE, 0x100);
+}
+
+static uint64_t wide_base(uint32_t w) {
+    uint64_t low = (rnd() & 0x7f) & (is_atomic(w) ? ~15ULL : ~0ULL);
+    switch (rnd() & 3) {
+    case 0:  return EDGE_ADDR + 0x1000 - 0x80 + low;     /* below the hole */
+    case 1:  return EDGE_ADDR + 0x2000 + low;            /* read-only */
+    default: return (uint64_t)(uintptr_t)scratch + sizeof scratch / 2 + low;
+    }
+}
+
+/* x15 goes in as SP and comes back as SP, x14 goes in as FPCR. */
+static unsigned wide_stub(uint32_t *p, uint32_t w, int kind) {
+    unsigned n = 0;
+    p[n++] = 0x910003f0;                         /* mov x16, sp */
+    p[n++] = 0x910001ff;                         /* mov sp, x15 */
+    p[n++] = 0xd51b440e;                         /* msr fpcr, x14 */
+    if (kind == K_MEM) p[n++] = 0x6b02002d;      /* subs w13, w1, w2 */
+    p[n++] = w;
+    if (kind == K_MEM) p[n++] = 0xab02002c;      /* adds x12, x1, x2 */
+    p[n++] = 0x910003ef;                         /* mov x15, sp */
+    p[n++] = 0x9100021f;                         /* mov sp, x16 */
+    p[n++] = 0xd51b441f;                         /* msr fpcr, xzr */
+    p[n++] = 0xd65f03c0;                         /* ret */
+    return n;
 }
 
 /* Confine every register field to x0..x15 / v0..v15 (see the header). */
@@ -559,8 +669,11 @@ static void dump_state(long n, uint32_t w, const State *in, const State *out) {
 int main(int argc, char **argv) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
-    sa.sa_handler = on_sig;
-    sa.sa_flags = SA_NODEFER;
+    static char altstack[65536] __attribute__((aligned(16)));
+    stack_t ss = { .ss_sp = altstack, .ss_size = sizeof altstack };
+    sigaltstack(&ss, 0);
+    sa.sa_sigaction = on_sig;
+    sa.sa_flags = SA_NODEFER | SA_SIGINFO | SA_ONSTACK;
     sigaction(SIGILL, &sa, 0); sigaction(SIGSEGV, &sa, 0);
     sigaction(SIGBUS, &sa, 0); sigaction(SIGFPE, &sa, 0);
     sigaction(SIGTRAP, &sa, 0);
@@ -575,19 +688,29 @@ int main(int argc, char **argv) {
     const char *mode = (argc > 1) ? argv[1] : "";
     long dumpidx = -1;
     if (!strcmp(mode, "dump")) {
-        if (argc < 5) { puts("usage: insnfuzz dump <conform|chaos|seq> <seed> <idx>"); return 1; }
+        if (argc < 5) { puts("usage: insnfuzz dump <conform|chaos|seq|wide> <seed> <idx>"); return 1; }
         mode = argv[2]; rnd_state = strtoull(argv[3], 0, 0);
         dumpidx = strtol(argv[4], 0, 0);
     } else if (argc >= 4) {
         rnd_state = strtoull(argv[2], 0, 0);
     } else {
-        puts("usage: insnfuzz <conform|chaos|seq> <seed> <count> | dump <mode> <seed> <idx>");
+        puts("usage: insnfuzz <conform|chaos|seq|wide> <seed> <count> | dump <mode> <seed> <idx>");
         return 1;
     }
     int chaos = !strcmp(mode, "chaos");
     int seq = !strcmp(mode, "seq");
-    if (!chaos && !seq && strcmp(mode, "conform")) { puts("bad mode"); return 1; }
-    if (seq) {
+    int wide = !strcmp(mode, "wide");
+    if (!chaos && !seq && !wide && strcmp(mode, "conform")) { puts("bad mode"); return 1; }
+    if (wide) {
+        char *e = mmap((void *)EDGE_ADDR, 4 * 4096, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+        if (e == MAP_FAILED) { puts("edge mmap failed"); return 1; }
+        memset(e, 0x5a, 4 * 4096);
+        mprotect(e + 4096, 4096, PROT_NONE);
+        mprotect(e + 2 * 4096, 4096, PROT_READ);
+        mprotect(e + 3 * 4096, 4096, PROT_NONE);
+    }
+    if (seq || wide) {
         seq_stub = mmap(SEQ_STUB_ADDR, SEQ_PAGES * 4096,
                         PROT_READ | PROT_WRITE | PROT_EXEC,
                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
@@ -596,7 +719,7 @@ int main(int argc, char **argv) {
     long count = (dumpidx >= 0) ? dumpidx + 1 : strtol(argv[3], 0, 0);
 
     for (long n = 0; n < count; n++) {
-        uint32_t w;
+        volatile uint32_t w;
         int mem_mode;
         if (chaos) {
             do { w = confine((uint32_t)rnd()); } while (!chaos_ok(w));
@@ -642,6 +765,52 @@ int main(int argc, char **argv) {
             else printf("%03u %016llx %016llx\n", k,
                         (unsigned long long)digest(&sout),
                         (unsigned long long)scratch_digest());
+            continue;
+        }
+        if (wide) {
+            const Tmpl *t = &templates[n % NTMPL];
+            static const uint32_t modes[] = { 0, 1u << 22, 2u << 22, 3u << 22, 1u << 24 };
+            uint32_t *sp = seq_stub + (size_t)(n % SEQ_PAGES) * 1024;
+            w = widen(t);
+            if (t->kind == K_MEM) wide_reset();
+            State win, wout;
+            make_state(&win, t->kind == K_MEM ? K_MEM : K_ALU);
+            win.x[14] = t->kind == K_FP ? modes[rnd() % 5] : 0;
+            if (t->kind == K_MEM) win.x[0] = wide_base(w);
+            win.x[15] = t->kind == K_MEM ? wide_base(w) & ~15ULL : win.x[15];
+            unsigned k = wide_stub(sp, w, t->kind);
+            __builtin___clear_cache((char *)sp, (char *)(sp + k));
+            memset(&wout, 0, sizeof wout);
+            g_sig = 0;
+            if (sigsetjmp(jb, 1) == 0) run_one(&win, &wout, sp);
+            if (g_sig) {
+                memcpy(wout.x, g_frame.x, sizeof wout.x);
+                memcpy(wout.v, g_frame.v, sizeof wout.v);
+                wout.nzcv = g_frame.nzcv;
+            }
+            if (n == dumpidx) {
+                dump_state(n, w, &win, &wout);
+                if (g_sig) printf("  code %d addr %llx pc %llx sp %llx\n",
+                                  (int)g_frame.code, (unsigned long long)g_frame.addr,
+                                  (unsigned long long)g_frame.pc,
+                                  (unsigned long long)g_frame.sp);
+                return 0;
+            }
+            if (g_sig) {
+                /* How much of a multi-register or straddling access happened
+                 * before the fault is the CPU's business, so memory is not
+                 * compared, nor the vector registers of a structure or pair
+                 * access: Neoverse N2 leaves the first of an LDP loaded. */
+                if ((w & 0xbe000000) == 0x0c000000 || (w & 0x3e000000) == 0x2c000000)
+                    memset(g_frame.v, 0, sizeof g_frame.v);
+                printf("%08x S%d %016llx\n", w, g_sig,
+                       (unsigned long long)digest_of(&g_frame, sizeof g_frame));
+            } else if (t->kind == K_MEM) {
+                printf("%08x %016llx %016llx\n", w, (unsigned long long)digest(&wout),
+                       (unsigned long long)wide_digest());
+            } else {
+                printf("%08x %016llx\n", w, (unsigned long long)digest(&wout));
+            }
             continue;
         }
         State in, out;

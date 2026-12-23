@@ -125,6 +125,12 @@ static void run(const char *tag, uint64_t c) {
     printf("%s smul  at    %08x f=%llx\n", tag, smul(SMIN, SONE, c), F);
     printf("%s smul  above %08x f=%llx\n", tag, smul(SMINP, SNE1, c), F);
     printf("%s sdiv  below %08x f=%llx\n", tag, sdiv(SNE1, S126, c), F);
+    /* so small that rounding alone already makes it zero */
+    printf("%s dmul  zero  %016llx f=%llx\n", tag,
+           (unsigned long long)dmul(DMIN, DMIN, c), F);
+    printf("%s dmadd zero  %016llx f=%llx\n", tag,
+           (unsigned long long)dmadd(DMIN, DMIN, c), F);
+    printf("%s smul  zero  %08x f=%llx\n", tag, smul(SMIN, SMIN, c), F);
 
     static const uint64_t da[2] = { DMIN, DMINP };
     static const uint64_t db[2] = { DNE1, DNE1 };

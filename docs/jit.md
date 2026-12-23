@@ -69,9 +69,11 @@ the backend keeps a producer's flags in `EFLAGS` and materializes the architectu
 `NZCV` word only when it must, inverting the carry sense on subtraction (ARM `C`
 = NOT x86 borrow). It looks *through* flag-transparent ops (moves and
 the non-flag ALU forms) to decide a producer's fate: if a `cc`-consumer or an
-exit will read the flags first they stay live in host flags (the backend
+exit will read the flags first they stay live in host flags. A load, store or
+atomic counts as an exit here: if it faults, the signal frame shows `NZCV`
+(`tests/c/nzcvframe.c`). The backend
 even emits `lea`-based `ADD/SUB` so a `SUBS; …; B.cond` window never leaves
-`EFLAGS`); if an `S`-op will redefine them unread first, the recompose is
+`EFLAGS`. If an `S`-op will redefine them unread first, the recompose is
 skipped entirely.
 
 `ADC/ADCS/SBC/SBCS` (and the `NGC` aliases) consume the guest carry inline:
@@ -186,8 +188,11 @@ Inlined per the backend's fidelity table (`be_vop_ok`):
   is gated because the interpreter's widen-through-double quiets SNaN lanes),
   FSQRT, the FCMxx-#0 masks, and every FRINT mode via SSE4.1 `roundps`
   except FRINTA (no ties-away encoding), with FRINTX/FRINTI gated on
-  `FPCR.RMode == RN`, since the interpreter honors the guest mode in
-  software while native code runs in the host's round-to-nearest. The
+  `FPCR.RMode == RN`, because their immediate names the mode. The
+  arithmetic needs no gate: `fpcr_host_sync()` keeps the host's own rounding
+  mode on the guest's, for native code and interpreter alike. The `.2s` forms
+  run the packed operation on the low half repeated, so that a lane the guest
+  did not ask for cannot raise an exception flag. The
   by-element FMLA/FMLS/FMUL broadcast the element with `pshufd` and use
   `mulps`/FMA3. The FMULX/FRECPS/FRSQRTS step family and FRECPE/FRSQRTE
   keep the helper.

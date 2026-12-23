@@ -2,8 +2,8 @@
  * used to compute these as `(a>b)?a:b`, which mishandles a NaN first operand
  * and max(+0,-0). ARM semantics: FMAX/FMIN propagate NaN and order +0 > -0;
  * FMAXNM/FMINNM return the numeric operand when exactly one input is NaN.
- * qemu is the oracle; result bits must be byte-identical (qNaN inputs only —
- * SNaN quieting/payloads are not modelled, same policy as the FCVT tests). */
+ * A signaling NaN beats a number even for the NM forms, and comes back
+ * quieted. qemu is the oracle; result bits must be byte-identical. */
 #include <stdio.h>
 #include <stdint.h>
 #include <arm_neon.h>
@@ -45,5 +45,25 @@ int main(void) {
     printf("d 5,nan  max=%016llx min=%016llx maxnm=%016llx minnm=%016llx\n",
            (ull)bd(fmax_d(fived, qnan_d)), (ull)bd(fmin_d(fived, qnan_d)), (ull)bd(fmaxnm_d(fived, qnan_d)), (ull)bd(fminnm_d(fived, qnan_d)));
     printf("d 3,5    max=%016llx min=%016llx\n", (ull)bd(fmax_d(threed, fived)), (ull)bd(fmin_d(threed, fived)));
+
+    static volatile uint32_t sn[4] = { 0x7f812345, 0x40a00000, 0x7fc00077, 0xffa00001 };
+    static volatile uint64_t dn[2] = { 0x7ff0000000001234ull, 0x4014000000000000ull };
+    uint32x4_t v = vld1q_u32((const uint32_t *)sn), w = vextq_u32(v, v, 1);
+    float32x4_t a = vreinterpretq_f32_u32(v), b = vreinterpretq_f32_u32(w);
+    float64x2_t d = vreinterpretq_f64_u64(vld1q_u64((const uint64_t *)dn));
+    float snan_s = vgetq_lane_f32(a, 0);
+    double snan_d = vgetq_lane_f64(d, 0);
+    printf("s snan,5 maxnm=%08x minnm=%08x\n", bs(fmaxnm_s(snan_s, five)), bs(fminnm_s(snan_s, five)));
+    printf("s 5,snan maxnm=%08x minnm=%08x\n", bs(fmaxnm_s(five, snan_s)), bs(fminnm_s(five, snan_s)));
+    printf("s qnan,snan maxnm=%08x\n", bs(fmaxnm_s(qnan_s, snan_s)));
+    printf("d snan,5 maxnm=%016llx minnm=%016llx\n", (ull)bd(fmaxnm_d(snan_d, fived)), (ull)bd(fminnm_d(snan_d, fived)));
+    uint32_t o[4];
+#define SHOW4(tag, val) do { vst1q_u32(o, vreinterpretq_u32_f32(val));        \
+        printf("%s %08x %08x %08x %08x\n", tag, o[0], o[1], o[2], o[3]); } while (0)
+    SHOW4("4s  maxnm ", vmaxnmq_f32(a, b));
+    SHOW4("4s  minnm ", vminnmq_f32(a, b));
+    SHOW4("4s  maxnmp", vpmaxnmq_f32(a, b));
+    printf("4s  minnmv %08x\n", bs(vminnmvq_f32(a)));
+    printf("2d  maxnmp %016llx\n", (ull)bd(vpmaxnmqd_f64(d)));
     return 0;
 }

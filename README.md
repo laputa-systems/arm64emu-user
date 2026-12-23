@@ -293,10 +293,13 @@ runtime. The Alpine tree needs a one-time network fetch.
 
 The suite ends with a differential instruction fuzzer
 (`tests/fixtures/insnfuzz.c`), which runs guest code against a varying
-register/vector state and compares a digest of the result. It has three modes
+register/vector state and compares a digest of the result. It has four modes
 because the useful comparisons have different oracles. `conform` replays a
 table of real, allocated encodings one instruction at a time and requires an
-exact match against the oracle. `chaos` feeds fully random instruction
+exact match against the oracle. `wide` replays the same table with the operands
+`conform` keeps out — register 31, NaN and Inf, FPCR's rounding modes and
+flush-to-zero, and accesses that fault, whose signal frame is compared — against
+the oracle and across the engines. `chaos` feeds fully random instruction
 words — where qemu is *not* an oracle, since the emulator still executes some
 unallocated encodings and implements no MTE/SM3/SM4/I8MM — and instead
 requires the decode cache, the plain decoder and the JIT to agree with each
@@ -409,6 +412,10 @@ assumed.
 
 - `DCZID_EL0` advertises a 64-byte DC ZVA block (self-consistent with the
   implementation); it differs from QEMU's advertised value but libc memset works.
+- `FEAT_LSE2` (`HWCAP_USCAT`) is not advertised: a misaligned exclusive,
+  acquire/release access or LSE atomic is a `SIGBUS` even inside one 16-byte
+  granule, where a CPU that has it performs the access. `LDAPUR`/`STLUR` do
+  follow the granule rule.
 - FPCR flush-to-zero (`FZ`, `FZ16`) is implemented, including the boundary:
   the architecture judges tininess *before* rounding, so an exact result
   inside the last ULP below the smallest normal is flushed even though
@@ -417,7 +424,10 @@ assumed.
   bits are mirrored into the host's own FPCR — the same architecture, so the
   hardware does the flushing; elsewhere it is done in software, and `--jit`
   leaves floating point to the interpreter for as long as either bit is set (see
-  [`docs/jit.md`](docs/jit.md)). FPSR cumulative exception flags stay
+  [`docs/jit.md`](docs/jit.md)). One sliver is missed on an x86-64 host, whose
+  SSE judges tininess after rounding: an `FMUL` or fused multiply within a
+  quarter of the subnormal ULP below the boundary.
+  `FPCR.DN` and `FPCR.AHP` are not modelled. FPSR cumulative exception flags stay
   best-effort in denormal corners; normal values and NaN
   generation/propagation match hardware.
 - No vDSO (`AT_SYSINFO_EHDR` absent) — libc falls back to real syscalls.

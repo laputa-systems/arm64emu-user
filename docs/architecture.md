@@ -146,7 +146,9 @@ still execute and implements extensions we do not — but the three engines
 refereeing each other needs no oracle at all, and a guard that reaches
 `decode.c` alone shows up there immediately. Its sibling `conform` mode covers
 the other half: a table of real allocated encodings, replayed against varying
-input state, where qemu *is* the oracle and the match must be exact.
+input state, where qemu *is* the oracle and the match must be exact. `wide`
+replays that table with register 31, NaN, non-default FPCR modes and faulting
+accesses, and is refereed both ways.
 
 A third mode, `seq`, runs 2..24 allocated instructions as a single basic
 block under the same three-engine rule. Single-instruction stubs can only
@@ -174,7 +176,8 @@ emu_loop:
   if g_tls.pend_exc.valid:
       switch on ESR.EC:
         EC_SVC64            -> syscall_dispatch(c)          // x8=nr, x0..x5 args, x0=ret
-        EC_DABORT/EC_IABORT -> sig_deliver_fault(SIGSEGV)   // MAPERR vs ACCERR from mem.c
+        EC_DABORT/EC_IABORT -> sig_deliver_fault(SIGSEGV)   // MAPERR vs ACCERR from mem.c;
+                                                            // an alignment DABORT is SIGBUS
         EC_PC_ALIGN/SP      -> sig_deliver_fault(SIGBUS)
         EC_BRK64            -> sig_deliver_fault(SIGTRAP)
         EC_UNKNOWN/default   -> sig_deliver_fault(SIGILL)

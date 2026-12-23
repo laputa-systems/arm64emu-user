@@ -54,5 +54,7 @@ int main(void) {
     show_s("scalar3  ", 0x7ff0000000000000ull);  /* +Inf -> 0x7f800000 */
     show_s("scalar4  ", 0x0000000000000001ull);  /* tiny subnormal -> 0x00000001 */
     show_s("scalar5  ", 0x400921fb54442d18ull);  /* pi -> inexact */
+    show_s("snan     ", 0xfff123456789abcdull);  /* NaN: sign and top payload bits kept, quieted */
+    show_s("qnan     ", 0x7ff8000040000000ull);
     return 0;
 }

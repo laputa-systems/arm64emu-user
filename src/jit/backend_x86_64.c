@@ -1046,13 +1046,13 @@ static void vcvtph2ps_rr(Emit *e, int xdst, int xsrc) {
     e8(e, (u8)(0xC0 | ((xdst & 7) << 3) | (xsrc & 7)));
 }
 /* vcvtps2ph xmm_dst, xmm_src, imm8: narrow 4 singles -> 4 halves (low 64b of
- * dst). imm bit2=0 selects rounding from imm[1:0]; 0 = round-to-nearest-even.
- * Encoding is store-shaped: ModRM.reg = source, ModRM.rm = dest. */
-static void vcvtps2ph_r(Emit *e, int xdst, int xsrc, u8 imm) {
+ * dst), rounding by MXCSR (imm bit2). Encoding is store-shaped: ModRM.reg =
+ * source, ModRM.rm = dest. */
+static void vcvtps2ph_r(Emit *e, int xdst, int xsrc) {
     vex3(e, 0x03, xsrc, xdst);
     e8(e, 0x1D);
     e8(e, (u8)(0xC0 | ((xsrc & 7) << 3) | (xdst & 7)));
-    e8(e, imm);
+    e8(e, 4);
 }
 /* cvtsi2ss/sd xmm, r32/r64 */
 static void cvtsi2f(Emit *e, int dbl, int w64, int xdst, int rsrc) {
@@ -1342,6 +1342,13 @@ static void vop_src(BE *be, int xscratch, unsigned vn) {
     if (!vra_enabled()) { vld_q(be, xscratch, vn); return; }
     sse_rr(be->e, 0x66, 0x6F, xscratch, vra_use(be, vn));
 }
+/* As vop_src for packed FP. A .2s form (half) computes two lanes of four, so
+ * they are repeated in the upper half: whatever the register held there must
+ * not reach the host's sticky flags. */
+static void vop_src_fp(BE *be, int xscratch, unsigned vn, int half) {
+    vop_src(be, xscratch, vn);
+    if (half) sse_rr(be->e, 0x66, 0x6C, xscratch, xscratch);    /* punpcklqdq */
+}
 /* Recipe result commit: Vd = xscratch; !q zero-extends first (the scalar /
  * 64-bit forms' architectural clear-high). */
 static void vop_dst(BE *be, int xscratch, unsigned vn, int q) {
@@ -1559,9 +1566,8 @@ static void vop_slowpath(BE *be, const IROp *o, u8 *slow, int res_scratch) {
     vop_slowpath2(be, o, slow, NULL, res_scratch);
 }
 
-/* FRINTX/FRINTI gate: the interpreter honors guest FPCR.RMode in software
- * while the inline roundss below hardwires round-to-nearest (MXCSR never
- * changes). A nonzero RMode takes the helper. Clobbers eax and EFLAGS. */
+/* FRINTX/FRINTI gate: the inline roundss below hardwires round-to-nearest in
+ * its immediate. A nonzero RMode takes the helper. Clobbers eax and EFLAGS. */
 static u8 *rmode_gate(BE *be) {
     Emit *e = be->e;
     ld32(e, RAX, R14, (s32)offsetof(CPU, fpcr));
@@ -2423,12 +2429,12 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             u8 pfx = sz ? 0x66 : 0;              /* pd : ps */
             int res = 0;
             materialize_flags(be);
-            vop_src(be, 0, rn);
-            vop_src(be, 1, rm);
+            vop_src_fp(be, 0, rn, !Q && !sz);
+            vop_src_fp(be, 1, rm, !Q && !sz);
             if (opc3 == 0x19) {                  /* FMLA / FMLS: FMA3 fused —
                                                   * be_vop_ok declined us if
                                                   * the host has none */
-                vop_src(be, 2, rd);              /* Vd is the accumulator */
+                vop_src_fp(be, 2, rd, !Q && !sz);    /* Vd is the accumulator */
                 fma231_rr(e, a23 ? 0xBC : 0xB8, (int)sz, 2, 0, 1);
                 res = 2;
             } else if (opc3 == 0x1a && U && !a23) { /* FADDP (a23 set is FABD):
@@ -2483,8 +2489,8 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             unsigned opc3 = (insn >> 11) & 0x1f, U = (insn >> 29) & 1;
             u8 pfx = sz ? 0x66 : 0;
             int res;
-            vop_src(be, 0, rn);
-            vop_src(be, 1, rm);
+            vop_src_fp(be, 0, rn, !Q && !sz);
+            vop_src_fp(be, 1, rm, !Q && !sz);
             if (opc3 == 0x1d) {                  /* FACGE/FACGT: abs first */
                 sse_rr(e, 0x66, 0x76, 2, 2);
                 sse_shift_i(e, sz ? 0x73 : 0x72, 2, 2, 1);
@@ -2543,7 +2549,7 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             int res = 0, gated = 1;
             materialize_flags(be);
             if (key == 0x59 || key == 0x79) slow2 = rmode_gate(be);
-            vop_src(be, 0, rn);
+            vop_src_fp(be, 0, rn, !Q && !sz);
             switch (key) {
                 case 0x2f:                       /* FABS: clear sign bits */
                     sse_rr(e, 0x66, 0x76, 1, 1);
@@ -2698,14 +2704,14 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             u8 pfx = dbl ? 0x66 : 0;
             int res = 0;
             materialize_flags(be);
-            vop_src(be, 0, rn);
+            vop_src_fp(be, 0, rn, !Q && !dbl);
             vop_src(be, 1, rm);
             sse_rr(e, 0x66, 0x70, 1, 1);                 /* broadcast elem */
             e8(e, dbl ? (idx ? 0xEE : 0x44) : (u8)(idx * 0x55));
             if (eopc == 0x9) {                           /* FMUL */
                 sse_rr(e, pfx, 0x59, 0, 1);
             } else {                                     /* FMLA / FMLS */
-                vop_src(be, 2, rd);
+                vop_src_fp(be, 2, rd, !Q && !dbl);
                 fma231_rr(e, eopc == 0x5 ? 0xBC : 0xB8, dbl, 2, 0, 1);
                 res = 2;
             }
@@ -2755,10 +2761,10 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             op_rr(e, 0, 0x85, RAX, RAX);
             u8 *slow = jcc_fwd(e, CC_NE);
             icount_add(be, 1);
-            vcvtps2ph_r(e, 4, 0, 0);                 /* narrow lo -> 4 halves */
+            vcvtps2ph_r(e, 4, 0);                 /* narrow lo -> 4 halves */
             movq_rax_x(e, 1, 4);
             st64(e, RAX, R14, OFF_V(rd));
-            if (Q) { vcvtps2ph_r(e, 5, 1, 0); movq_rax_x(e, 1, 5);
+            if (Q) { vcvtps2ph_r(e, 5, 1); movq_rax_x(e, 1, 5);
                      st64(e, RAX, R14, OFF_V(rd) + 8); }
             else st_imm_r14(e, OFF_V(rd) + 8, 0);
             vop_slowpath(be, o, slow, -1);
@@ -2850,9 +2856,9 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             sse_rr(e, 0, 0x50, RAX, 4); op_rr(e, 0, 0x85, RAX, RAX);
             u8 *slow = jcc_fwd(e, CC_NE);
             icount_add(be, 1);
-            vcvtps2ph_r(e, 4, 0, 0); movq_rax_x(e, 1, 4);
+            vcvtps2ph_r(e, 4, 0); movq_rax_x(e, 1, 4);
             st64(e, RAX, R14, OFF_V(rd));
-            if (Q) { vcvtps2ph_r(e, 5, 1, 0); movq_rax_x(e, 1, 5);
+            if (Q) { vcvtps2ph_r(e, 5, 1); movq_rax_x(e, 1, 5);
                      st64(e, RAX, R14, OFF_V(rd) + 8); }
             else st_imm_r14(e, OFF_V(rd) + 8, 0);
             vop_slowpath(be, o, slow, -1);
@@ -2889,7 +2895,7 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             }
             sse_rr(e, 0, 0x2E, 0, 0);                /* ucomiss NaN? */
             u8 *slow = jcc_fwd(e, CC_P);
-            vcvtps2ph_r(e, 1, 0, 0);                 /* narrow -> half */
+            vcvtps2ph_r(e, 1, 0);                 /* narrow -> half */
             icount_add(be, 1);
             movq_rax_x(e, 0, 1);
             alu_ri32(e, 0, 4, RAX, 0xffff);
@@ -2921,7 +2927,7 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             }
             sse_rr(e, 0, 0x2E, 0, 0);                /* ucomiss NaN? */
             u8 *slow = jcc_fwd(e, CC_P);
-            vcvtps2ph_r(e, 1, 0, 0);                 /* narrow -> half */
+            vcvtps2ph_r(e, 1, 0);                 /* narrow -> half */
             icount_add(be, 1);
             movq_rax_x(e, 0, 1);
             alu_ri32(e, 0, 4, RAX, 0xffff);
@@ -2976,7 +2982,7 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
                     sse_rr(e, dbl ? 0x66 : 0, 0x2E, 0, 0);    /* NaN? on source */
                     slow = jcc_fwd(e, CC_P);
                     if (dbl) sse_rr(e, 0xF2, 0x5A, 0, 0);     /* cvtsd2ss */
-                    vcvtps2ph_r(e, 1, 0, 0);                  /* xmm1 low16 = half */
+                    vcvtps2ph_r(e, 1, 0);                  /* xmm1 low16 = half */
                     icount_add(be, 1);
                     movq_rax_x(e, 0, 1);                       /* movd eax */
                     alu_ri32(e, 0, 4, RAX, 0xffff);           /* keep lane0 only */
@@ -3001,7 +3007,7 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
                     sse_rr(e, 0, 0x50, RAX, 1);
                     op_rr(e, 0, 0x85, RAX, RAX);
                     slow = jcc_fwd(e, CC_NE);
-                    vcvtps2ph_r(e, 1, 0, 0);                  /* xmm1 low64 = 4h */
+                    vcvtps2ph_r(e, 1, 0);                  /* xmm1 low64 = 4h */
                     icount_add(be, 1);
                     movq_rax_x(e, 1, 1);                       /* rax = 4 halves */
                     if (Q) {                                  /* FCVTN2: keep low */

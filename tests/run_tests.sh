@@ -3531,6 +3531,10 @@ check_fixture altstackflags $'sigaltstack_badflag: 22\nsigaltstack_small: 12\nsi
 # pointer, a seccomp shift by X >= 32. Self-checking: qemu differs on most.
 check_fixture smallabi $'domainname_set=1\ngetfl_largefile=1\ngetdents_short: r=one errno=0\ngetdents_unmapped: r=-1 errno=14 pos_kept=1\ngetdents_rest: r=some errno=0\nstatx_badflag: 22\nstatx_synctype_both: 22\nstatx_reserved_mask: 22\nstatx_badflag_noent: 22\nstatx_ok: 0\nfchownat_badflag: 22\nfchownat_ok: 0\nifflags_devnull: 25\nifconf_devnull_fault: 25\nifname_devnull_null: 25\nifflags_sock: r=0 errno=0 up=1\nifflags_fault: 14\nifflags_null: 14\nifconf_fault: 14\nifname_fault: 14\nifflags_badfd: 9\nseccomp_shift_x: exited=1 code=0\ndone'
 
+# FJCVTZS of a denormal that FPCR.FZ flushed is an inexact zero, Z clear.
+# Self-checking: Neoverse N2 and Arm's pseudocode say so, qemu sets Z.
+check_fixture jscvtftz $'fz=0\ndenormal: 0 nzcv=0\n-denormal: 0 nzcv=0\n0.0: 0 nzcv=4\n-0.0: 0 nzcv=0\n1.0: 1 nzcv=4\n0.5: 0 nzcv=0\nfz=1\ndenormal: 0 nzcv=0\n-denormal: 0 nzcv=0\n0.0: 0 nzcv=4\n-0.0: 0 nzcv=0\n1.0: 1 nzcv=4\n0.5: 0 nzcv=0\ndone'
+
 # POSIX timers past any small table: 300 created with deletions in between,
 # and a signalling one from the far end delivering its own sigval and id. The
 # emulator used to hold 64. Self-checking: qemu-user holds 32 of its own.
@@ -4087,7 +4091,7 @@ else
 fi
 
 # ---- differential instruction fuzzer (tests/fixtures/insnfuzz.c) ----
-# Two comparisons, because they have different oracles.
+# Three comparisons, because they have different oracles.
 #
 # conform: a table of real, allocated encodings run against a varying random
 # register/vector state. qemu is the oracle and the match must be exact. The
@@ -4102,6 +4106,10 @@ fi
 # decoder, so a guard missing from it changes architectural behaviour in two
 # engines while --no-predecode keeps the old one. --jit degrades to the
 # interpreter where no backend exists, which still leaves the check valid.
+#
+# wide: conform's table with the operands conform keeps out -- register 31 as
+# XZR and SP, 64-bit vectors, NaN and Inf, FPCR's rounding modes and FZ, and
+# accesses that fault, whose signal frame is compared. Both oracles apply.
 if [ -n "$AGCC" ]; then
     ifb=tests/fixtures/insnfuzz.bin
     if "$AGCC" -static -O1 -o "$ifb" tests/fixtures/insnfuzz.c 2>/dev/null; then
@@ -4111,7 +4119,18 @@ if [ -n "$AGCC" ]; then
         if ! skip_unsupported "insnfuzz: conform" tests/fixtures/insnfuzz.c; then
             for seed in 1 7 12345; do
                 run_diff "insnfuzz: conform (seed $seed)" "$ifb" conform "$seed" 15200
+                run_diff "insnfuzz: wide (seed $seed)" "$ifb" wide "$seed" 15200
             done
+        fi
+        w_pd=$(timeout -k 5 120 "$EMU" / "$ifb" wide 5 15200 2>/dev/null)
+        w_np=$(timeout -k 5 120 "$EMU" --no-predecode / "$ifb" wide 5 15200 2>/dev/null)
+        w_jit=$(timeout -k 5 120 "$EMU" --jit / "$ifb" wide 5 15200 2>/dev/null)
+        if [ -n "$w_pd" ] && [ "$w_pd" = "$w_np" ] && [ "$w_pd" = "$w_jit" ]; then
+            pass=$((pass+1)); echo "PASS insnfuzz: wide (engines agree)"
+        else
+            fail=$((fail+1)); echo "FAIL insnfuzz: wide (engines disagree)"
+            diff <(echo "$w_pd") <(echo "$w_np") | head -4 | sed 's/^/     pd-vs-decoder /'
+            diff <(echo "$w_pd") <(echo "$w_jit") | head -4 | sed 's/^/     pd-vs-jit     /'
         fi
         c_pd=$(timeout -k 5 120 "$EMU" / "$ifb" chaos 1 15000 2>/dev/null)
         c_np=$(timeout -k 5 120 "$EMU" --no-predecode / "$ifb" chaos 1 15000 2>/dev/null)

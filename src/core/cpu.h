@@ -161,6 +161,22 @@ void cpu_dump(CPU *c);
 /* Decoder entry: execute one already-fetched instruction word. Defined in decode.c. */
 void exec_a64(CPU *c, u32 insn);
 
+/* exec_fpsimd.c: latch the guest's FZ, FZ16 and RMode for the interpreter, and
+ * mirror into the host's own control register those it has, so that generated
+ * code rounds and flushes as the guest asked. Every FP helper instruction runs
+ * the check, so it is one inline compare; g_fpcr_latched is 64 bits wide to
+ * hold a "none" that no FPCR equals (a sigreturn or a ptrace regset can store
+ * any 32-bit value there). */
+extern __thread u64 g_fpcr_latched;
+void fpcr_latch(u32 fpcr);
+static inline void fpcr_host_sync(u32 fpcr) {
+    if (__builtin_expect(fpcr != g_fpcr_latched, 0)) fpcr_latch(fpcr);
+}
+/* exec_fpsimd.c: this thread's host rounding mode may have changed behind
+ * fpcr_host_sync()'s back (x86 enters a signal handler with the default one,
+ * and an unwind out of the handler keeps it). */
+void fpcr_host_forget(void);
+
 /* Condition code evaluation (cond 0..15) using current NZCV. */
 bool cond_holds(CPU *c, unsigned cond);
 

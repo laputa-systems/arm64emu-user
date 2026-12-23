@@ -253,23 +253,23 @@ static void fp_wr_h(CPU *c, unsigned d, u16 h) { c->v[d].d[0] = h; c->v[d].d[1] 
  * NaN and Inf excluded from every lane width:
  *   - f64-input fixed-point converts with 2^1000-scale overflow leak host OFC;
  *   - the FP16 widen-compute-narrow pipeline can miss UFC/IXC on a result
- *     that is inexact in half but exact in double (6/30000, FCMLA).
+ *     that is inexact in half but exact in double (6/30000, FCMLA);
+ *   - on an armv7 host, SCVTF/UCVTF of a 64-bit integer is a libcall that
+ *     rounds to nearest whatever FPCR.RMode says;
+ *   - SSE detects tininess after rounding where ARM detects it before, so an
+ *     FMUL or fused multiply whose exact result is within a quarter of the
+ *     subnormal ULP below the smallest normal (half, in a directed mode)
+ *     misses UFC on an x86-64 host, and under FPCR.FZ keeps the smallest
+ *     normal instead of flushing it (fz_op_tiny below).
  * These are values a guest only sees if it inspects the sticky flags after an
- * exceptional operation. Two entries have left this list. NaN *results* were
- * one, and are no longer: both which NaN an operation returns and what a
+ * exceptional operation, or in that last sliver under FPCR.FZ. NaN *results*
+ * are not on the list: both which NaN an operation returns and what a
  * generated one looks like are decided here rather than inherited from the
- * host -- see the
- * FPProcessNaNs / DefaultNaN block below. The other was the claim that x86
- * detects tininess after rounding where ARM detects it before, costing one
- * boundary ULP of UFC: it does not hold for the SSE math this builds with,
- * and the i386 build forces -mfpmath=sse for its own reasons, so x87 never
- * sees guest FP. 1.6M operations biased into the tiny range, over
- * FMUL/FDIV/FADD/FSUB/FMADD in both precisions, agree with qemu flag for flag
- * -- on the boundary and on either side of it. FPCR.FZ's before-rounding test
- * relies on that being true; fz_op_tiny below says how.
+ * host -- see the FPProcessNaNs / DefaultNaN block below.
  *
  * FPCR.DN (Default-NaN mode, which would make even a propagated NaN come back
- * as the default) is still not modelled; Linux userspace leaves it clear. */
+ * as the default) is still not modelled, nor is FPCR.AHP (the alternative
+ * half-precision format); Linux userspace leaves both clear. */
 #define FPSR_IOC 0x01u
 #define FPSR_DZC 0x02u
 #define FPSR_OFC 0x04u
@@ -344,9 +344,10 @@ void fpsr_sync(CPU *c) {
  * The architecture tests the exponent BEFORE rounding, and a rounded result
  * cannot always report that: an exact value inside the last ULP below the
  * smallest normal is carried up to it and comes back looking normal. The
- * Underflow flag supplies the missing bit (see fz_op_tiny below), so this is
- * exact rather than approximate -- which matters because the case is
- * reachable, by any FMUL/FDIV/fused multiply whose exact result lands there.
+ * Underflow flag supplies the missing bit (see fz_op_tiny below), exactly on
+ * ARM hosts and to within a quarter-ULP sliver on SSE -- which matters because
+ * the case is reachable, by any FMUL/FDIV/fused multiply whose exact result
+ * lands there.
  * FADD and FSUB cannot reach it at all: a subnormal difference of two normals
  * is exact, so it rounds to itself. The half pipeline computes in double and
  * every narrowing convert below is pure-integer, so both hold the exact value
@@ -354,6 +355,19 @@ void fpsr_sync(CPU *c) {
 #define FPCR_FZ16 (1u << 19)
 #define FPCR_FZ   (1u << 24)
 static __thread int g_fz, g_fz16;
+
+/* FPCR.RMode, latched beside them. Every host C operation below rounds in the
+ * host's own mode, which fpcr_host_sync() keeps on the guest's; this copy is
+ * for the narrows and estimates that round in integer code. */
+#define FPCR_RMODE (3u << 22)
+enum { RM_NEAREST = 0, RM_UP = 1, RM_DOWN = 2, RM_ZERO = 3 };
+static __thread unsigned g_rmode;
+
+/* FPRound's overflow_to_inf: whether a finite result past the format's range
+ * becomes an infinity or stays at the largest finite value. */
+static int overflow_to_inf(int negative) {
+    return g_rmode == RM_NEAREST || g_rmode == (negative ? RM_DOWN : RM_UP);
+}
 
 /* ---- and the host's own FPCR, where it has one ----
  * An AArch64 host implements FZ and FZ16 to the very architecture the guest
@@ -372,33 +386,49 @@ static __thread int g_fz, g_fz16;
  *     asked -- which is the whole reason the inline surface has to be
  *     withdrawn on a host without this (see jit/ir.h).
  *
- * The mirror is maintained by the places that read c->fpcr before running
- * guest FP -- the latch below, and the JIT's helper and dispatch loop --
- * rather than by hooking every write to the register: nothing between an MSR
- * FPCR and the next FP operation can tell the difference, and a check against
- * a cached value costs a compare. The cache starts at a value no FPCR field
- * can hold, so the first sync on a thread always writes: a thread inherits
- * its creator's FPCR, which need not be the default.
+ * The mirror and the latches above are maintained together, by the places
+ * that read c->fpcr before running guest FP -- exec_fpsimd, and the JIT's
+ * helper and dispatch loop -- rather than by hooking every write to the
+ * register: nothing between an MSR FPCR and the next FP operation can tell the
+ * difference, and fpcr_host_sync() (cpu.h) costs a compare against the
+ * value last latched. That starts wider than any FPCR, so the first sync on a
+ * thread always writes: a thread inherits its creator's FPCR, which need not
+ * be the default.
  *
- * Only these two bits are touched, read-modify-write, so the host's rounding
- * mode and its (disabled) exception traps stay as the emulator set them. */
+ * RMode is mirrored on every host, since they all have the four IEEE modes:
+ * x86 in MXCSR, ARM in FPCR/FPSCR. Nothing in the emulator outside guest FP
+ * computes in floating point, so the mode can stay set between instructions.
+ *
+ * Only these fields are touched, read-modify-write, so the host's (disabled)
+ * exception traps stay as the emulator set them. */
 #if defined(__aarch64__)
-static __thread u32 g_host_fzmode = ~0u;
-static void __attribute__((noinline)) fpcr_host_set(u32 want) {
+#define FPCR_MIRRORED (FPCR_FZ | FPCR_FZ16 | FPCR_RMODE)
+#else
+#define FPCR_MIRRORED FPCR_RMODE
+#endif
+__thread u64 g_fpcr_latched = ~0ull;
+void fpcr_host_forget(void) { g_fpcr_latched = ~0ull; }
+#if defined(__aarch64__)
+static void fpcr_host_set(u32 want) {
     u64 h;
     __asm__ volatile("mrs %0, fpcr" : "=r"(h));
-    h = (h & ~(u64)(FPCR_FZ | FPCR_FZ16)) | want;
+    h = (h & ~(u64)FPCR_MIRRORED) | want;
     __asm__ volatile("msr fpcr, %0" :: "r"(h));
-    g_host_fzmode = want;
-}
-void fpcr_host_sync(u32 fpcr) {
-    u32 want = fpcr & (FPCR_FZ | FPCR_FZ16);
-    if (want != g_host_fzmode) fpcr_host_set(want);
 }
 #else
-/* No host equivalent: the software flush is the whole implementation. */
-void fpcr_host_sync(u32 fpcr) { (void)fpcr; }
+/* No host flush-to-zero: the software flush is the whole implementation. */
+static void fpcr_host_set(u32 want) {
+    static const int mode[4] = { FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO };
+    fesetround(mode[(want & FPCR_RMODE) >> 22]);
+}
 #endif
+void fpcr_latch(u32 fpcr) {
+    g_fz    = (fpcr & FPCR_FZ)   != 0;
+    g_fz16  = (fpcr & FPCR_FZ16) != 0;
+    g_rmode = (fpcr & FPCR_RMODE) >> 22;
+    fpcr_host_set(fpcr & FPCR_MIRRORED);
+    g_fpcr_latched = fpcr;
+}
 
 /* FPProcessDenorm: a denormal operand reads as zero of its own sign. */
 static double fz_in_d(double x) {
@@ -459,8 +489,9 @@ static u16 fz_out_h(u16 v) {
  * answer it: an exact value inside the last ULP below the smallest normal is
  * carried up to it by round-to-nearest and comes back looking perfectly
  * normal. The Underflow flag is the missing bit. It is raised for a result
- * that is tiny and inexact -- tininess judged before rounding on every host
- * this builds for, SSE and VFP alike -- so a result that is exactly the
+ * that is tiny and inexact -- judged before rounding on VFP, and on SSE after
+ * rounding to an unbounded exponent, which differs only for the sliver named
+ * in the known corners at the top of this file -- so a result that is exactly the
  * smallest normal is tiny precisely when it is set, and a result that merely
  * rounded DOWN to the boundary from above leaves it clear. fz_bank() has
  * emptied the flag word for this operation alone, which is what makes the
@@ -475,7 +506,7 @@ static int fz_op_tiny(void) {
 static double fz_out_d(double x, int *flushed) {
     u64 b; memcpy(&b, &x, 8);
     u64 mag = b & 0x7fffffffffffffffULL;
-    *flushed = 0;
+    *flushed = g_fz && !mag && fz_op_tiny();           /* the host underflowed to zero itself */
     if (!g_fz || !mag || mag > 0x0010000000000000ULL) return x;
     if (mag == 0x0010000000000000ULL && !fz_op_tiny()) return x;  /* rounded down to it */
     g_fpexc |= FPSR_UFC; *flushed = 1;
@@ -485,7 +516,7 @@ static double fz_out_d(double x, int *flushed) {
 static float fz_out_s(float x, int *flushed) {
     u32 b; memcpy(&b, &x, 4);
     u32 mag = b & 0x7fffffffu;
-    *flushed = 0;
+    *flushed = g_fz && !mag && fz_op_tiny();
     if (!g_fz || !mag || mag > 0x00800000u) return x;
     if (mag == 0x00800000u && !fz_op_tiny()) return x;
     g_fpexc |= FPSR_UFC; *flushed = 1;
@@ -705,7 +736,7 @@ static float fcvt_h2s(u16 h) {
     return f;
 }
 
-/* binary64 -> binary16, round-to-nearest-even. This is the single "to half"
+/* binary64 -> binary16, rounding by FPCR.RMode. This is the single "to half"
  * routine: S->H widens the float to double first (exact), so one rounding step
  * here yields the correct single-rounded result without a second routine.
  * Raises the conversion's FPSR flags into g_fpexc (pure-integer path, so the
@@ -742,7 +773,7 @@ static u16 f64_to_f16_round(double x, int fz) {
 
     if (he >= 0x1f) {                                  /* overflow -> Inf */
         g_fpexc |= FPSR_OFC | FPSR_IXC;
-        return (u16)(sign | 0x7c00u);
+        return (u16)(sign | (overflow_to_inf(sign != 0) ? 0x7c00u : 0x7bffu));
     }
     if (fz && he <= 0) {                               /* FPCR.FZ16 */
         g_fpexc |= FPSR_UFC;
@@ -754,17 +785,18 @@ static u16 f64_to_f16_round(double x, int fz) {
         shift = 42;                                    /* 52 - 10 fraction bits */
     } else {                                           /* subnormal / underflow */
         shift = 43 - he;                               /* extra right shift */
-        if (shift >= 54) {                             /* below half a ULP -> +/-0 */
+        if (shift >= 54) {                             /* below half a ULP */
             g_fpexc |= FPSR_UFC | FPSR_IXC;
-            return sign;
+            return (u16)(sign | (g_rmode == (sign ? RM_DOWN : RM_UP)));
         }
     }
 
     u64 rounded  = sig >> shift;
     u64 rem      = sig & (((u64)1 << shift) - 1);
     u64 halfway  = (u64)1 << (shift - 1);
-    if (rem > halfway || (rem == halfway && (rounded & 1)))
-        rounded++;                                     /* nearest, ties to even */
+    if (g_rmode == RM_NEAREST ? rem > halfway || (rem == halfway && (rounded & 1))
+                              : rem && g_rmode == (sign ? RM_DOWN : RM_UP))
+        rounded++;
 
     if (rem) g_fpexc |= (he > 0) ? FPSR_IXC : (FPSR_UFC | FPSR_IXC);
 
@@ -795,7 +827,9 @@ static u32 f64_to_f32_round_odd(double x) {
     if (mag >= 0x7ff0000000000000ULL) {                /* Inf / NaN */
         if (mag > 0x7ff0000000000000ULL && !(mag & 0x8000000000000ULL))
             g_fpexc |= FPSR_IOC;                       /* signaling NaN */
-        return sign | (mag > 0x7ff0000000000000ULL ? 0x7fc00000u : 0x7f800000u);
+        if (mag > 0x7ff0000000000000ULL)               /* FPConvertNaN keeps the top payload bits */
+            return sign | 0x7fc00000u | (u32)((mag >> 29) & 0x3fffffu);
+        return sign | 0x7f800000u;
     }
     if (mag == 0) return sign;                         /* +/- zero */
     if (g_fz && mag < 0x3810000000000000ULL) {         /* FPCR.FZ: |x| < 2^-126 */
@@ -977,9 +1011,12 @@ static A64_NOSPEC double d_from_s64(s64 v) {
     i2f_inexact(v < 0 ? -(u64)v : (u64)v, 53);
     return (double)v;
 }
+/* x86-64 has no unsigned conversion, and clang's expansion of the cast rounds
+ * correctly only to nearest (0 even becomes -0 toward minus infinity). Halve a
+ * value past the signed range, keeping the lost bit as sticky, and double. */
 static A64_NOSPEC double d_from_u64(u64 v) {
     i2f_inexact(v, 53);
-    return (double)v;
+    return (s64)v >= 0 ? (double)(s64)v : (double)(s64)(v >> 1 | (v & 1)) * 2;
 }
 static A64_NOSPEC float  f_from_s64(s64 v) {
     i2f_inexact(v < 0 ? -(u64)v : (u64)v, 24);
@@ -987,7 +1024,7 @@ static A64_NOSPEC float  f_from_s64(s64 v) {
 }
 static A64_NOSPEC float  f_from_u64(u64 v) {
     i2f_inexact(v, 24);
-    return (float)v;
+    return (s64)v >= 0 ? (float)(s64)v : (float)(s64)(v >> 1 | (v & 1)) * 2;
 }
 
 /* FSQRT's Invalid-Operation flag, raised here rather than inherited from
@@ -1029,13 +1066,11 @@ static void fsqrt_raise_s(float x) {
  * that far down), so compressing the lost bits into one sticky flag can
  * neither be cancelled away nor turn an exact sum inexact: the kept
  * magnitude stays >= 2^124 of the window, far wider than either precision.
- * The exact (magnitude, window-floor, sticky) triple then rounds to
- * nearest-even — the only mode this can meet: the emulator never moves the
- * host rounding mode, guest FPCR.RMode being honored only in the software
- * paths (FRINT, the converts, the f16 narrows), a documented model corner.
+ * The exact (magnitude, window-floor, sticky) triple then rounds by
+ * FPCR.RMode.
  * Flags fall out of the same pass: Inexact = any bit lost to rounding or
  * the window; Overflow = the rounded unbounded-exponent value's top past
- * the format (which in RN is exactly ARM's FPRound condition); Underflow =
+ * the format (exactly ARM's FPRound condition); Underflow =
  * tiny before rounding, as the architecture asks, and inexact. NaNs,
  * infinities and zero operands are screened first (invalid = any sNaN, or
  * inf*0 whatever the addend, or an addend infinity opposing an infinite
@@ -1083,7 +1118,7 @@ static fx128 fx_sub(fx128 a, fx128 b) {     /* a >= b */
 }
 
 /* r = (-1)^psign*P*2^pe + (-1)^asign*am*2^ae evaluated exactly, then rounded
- * to nearest-even: the FPSR flags come back as the return value, the
+ * by FPCR.RMode: the FPSR flags come back as the return value, the
  * result's raw bit pattern lands in *rraw. P is the exact product (nonzero),
  * am the addend mantissa (0 = no addend; then ae/asign are ignored).
  * prec/emin/wmax/wtiny/width/eoff parameterize the format:
@@ -1109,7 +1144,10 @@ static u32 fused_eval(fx128 P, int pe, int psign, u64 am, int ae, int asign,
         if (psign == asign) { M = fx_add(Pw, Aw); sticky = p_lost | a_lost; }
         else {
             int cmp = fx_cmp(Pw, Aw);
-            if (!cmp && !p_lost && !a_lost) { *rraw = 0; return 0; } /* n*m == -a: exact +0 in RN */
+            if (!cmp && !p_lost && !a_lost) {    /* n*m == -a: exact zero */
+                *rraw = g_rmode == RM_DOWN ? 1ull << (width - 1) : 0;
+                return 0;
+            }
             int p_big = cmp > 0 || (!cmp && p_lost);
             fx128 big  = p_big ? Pw : Aw, small = p_big ? Aw : Pw;
             int small_lost = p_big ? a_lost : p_lost;
@@ -1142,18 +1180,20 @@ static u32 fused_eval(fx128 P, int pe, int psign, u64 am, int ae, int asign,
         E = F + low;
         sticky |= lost2;
         inexact = sticky | guard;
-        if (guard && (sticky || (RM & 1))) {
-            RM++;                           /* nearest-even */
+        if (g_rmode == RM_NEAREST ? guard && (sticky || (RM & 1))
+                                  : inexact && g_rmode == (rsign ? RM_DOWN : RM_UP)) {
+            RM++;
             if (RM == 1ull << prec) { RM >>= 1; E++; }
         }
     }
     if (!RM) {                              /* everything rounded away */
-        *rraw = sbit;                       /* signed zero, RN keeps the sign */
+        *rraw = sbit;                       /* a zero keeps the sign */
         return FPSR_IXC | FPSR_UFC;
     }
     int rtop = E + 63 - __builtin_clzll(RM);
-    if (rtop > wmax) {                      /* ARM FPRound overflow, in RN */
+    if (rtop > wmax) {                      /* ARM FPRound overflow */
         *rraw = sbit | (ones((unsigned)(width - prec)) << (prec - 1));  /* inf */
+        if (!overflow_to_inf(rsign)) (*rraw)--;                         /* largest finite */
         return FPSR_OFC | FPSR_IXC;
     }
     u32 fl = 0;
@@ -1210,7 +1250,10 @@ static double a64_fma(double n, double m, double a) {
     }
     if (__builtin_isinf(a)) return a;                          /* exact */
     if (n == 0.0 || m == 0.0) {                                /* exact +-0 or a */
-        if (a == 0.0) return sp && !!__builtin_signbit(a) ? -0.0 : 0.0;
+        if (a == 0.0) {
+            int sa0 = !!__builtin_signbit(a);
+            return (sp == sa0 ? sp : g_rmode == RM_DOWN) ? -0.0 : 0.0;
+        }
         return a;
     }
     int sn, sm, sa, en, em, ea; u64 mn, mm, ma, rraw;
@@ -1248,7 +1291,10 @@ static float a64_fmaf(float n, float m, float a) {
     }
     if (__builtin_isinf(a)) return a;
     if (n == 0.0f || m == 0.0f) {
-        if (a == 0.0f) return sp && !!__builtin_signbit(a) ? -0.0f : 0.0f;
+        if (a == 0.0f) {
+            int sa0 = !!__builtin_signbit(a);
+            return (sp == sa0 ? sp : g_rmode == RM_DOWN) ? -0.0f : 0.0f;
+        }
         return a;
     }
     int sn, sm, sa, en, em, ea; u64 mn, mm, ma, rraw;
@@ -1483,6 +1529,7 @@ static void exec_fp_scalar(CPU *c, u32 insn) {
             case (3 << 3) | 6: {  /* FJCVTZS (FEAT_JSCVT): D -> Wd, ECMAScript ToInt32 */
                 if (!dbl || sf) break;         /* only the double -> W form exists */
                 double v = fz_in_d(fp_rd_d(c, Rn));
+                u64 raw = c->v[Rn].d[0];
                 u32 res; int exact = 0;
                 if (v != v || v == __builtin_inf() || v == -__builtin_inf()) {
                     res = 0;                   /* NaN / Inf -> 0, Z clear */
@@ -1492,9 +1539,11 @@ static void exec_fp_scalar(CPU *c, u32 insn) {
                     if (__builtin_fabs(t) < 9223372036854775808.0) {
                         res = (u32)d_to_s64_exact(t);   /* no cast: see the helper */
                         /* -0.0 is "inexact" for JavaScript: int32 0 round-trips
-                         * to +0.0, and engines use Z to detect exactly that. */
+                         * to +0.0, and engines use Z to detect exactly that. A
+                         * denormal FPCR.FZ flushed is not exact either, so only
+                         * an operand whose bits are +0.0 converts to an exact 0. */
                         exact = (t == v && t >= -2147483648.0 && t <= 2147483647.0 &&
-                                 !(v == 0.0 && __builtin_signbit(v)));
+                                 (v != 0.0 || raw == 0));
                         /* flags: wrap -> IOC; in-range rounding -> IXC (the
                          * -0.0 Z quirk is Z-only, not a flag) */
                         if (t < -2147483648.0 || t > 2147483647.0) g_fpexc |= FPSR_IOC;
@@ -1505,7 +1554,6 @@ static void exec_fp_scalar(CPU *c, u32 insn) {
                          * (it saturates instead of wrapping), so take the low 32
                          * bits from the significand directly; they are all zero
                          * once the unbiased exponent reaches 84. */
-                        u64 raw = c->v[Rn].d[0];
                         int e = (int)((raw >> 52) & 0x7ff) - 1023;
                         u64 frac = (raw & 0xfffffffffffffULL) | (1ULL << 52);
                         u32 lo = (e - 52 >= 32) ? 0 : (u32)(frac << (e - 52));
@@ -2051,10 +2099,8 @@ static u64 vreg_shift(u64 val, int sh, unsigned e, int sgn, int round, int sat) 
 static u16 pmull8(u8 a, u8 b);                      /* defined in the crypto section */
 
 /* ===================== Floating-point vector helpers =====================
- * Computed in host float/double. NaN-payload propagation, denormal flushing and
- * non-default rounding modes are NOT bit-exact to ARM (same caveat as the scalar
- * FP path); normal values match. FMAX/FMIN propagate NaN (unlike host fmax);
- * FMAXNM/FMINNM return the numeric operand. The FOP_* selectors are declared
+ * Computed in host float/double. FMAX/FMIN propagate NaN (unlike host fmax);
+ * FMAXNM/FMINNM return the numeric operand beside a quiet NaN. The FOP_* selectors are declared
  * above (before exec_fp_scalar, their first user). */
 
 static double fop_d_raw(unsigned op, double n, double m, double d) {
@@ -2120,12 +2166,18 @@ static double fop_d_raw(unsigned op, double n, double m, double d) {
             if (n == m) return __builtin_signbit(n) ? n : m;
             return n < m ? n : m;
         case FOP_MAXNM:
-            if (is_snan_d(n) || is_snan_d(m)) g_fpexc |= FPSR_IOC;
+            if (is_snan_d(n) || is_snan_d(m)) {        /* only a quiet NaN yields to a number */
+                g_fpexc |= FPSR_IOC;
+                return is_snan_d(n) ? n : m;
+            }
             if (__builtin_isnan(n)) return m;
             if (__builtin_isnan(m)) return n;
             return fop_d_raw(FOP_MAX, n, m, d);
         case FOP_MINNM:
-            if (is_snan_d(n) || is_snan_d(m)) g_fpexc |= FPSR_IOC;
+            if (is_snan_d(n) || is_snan_d(m)) {        /* only a quiet NaN yields to a number */
+                g_fpexc |= FPSR_IOC;
+                return is_snan_d(n) ? n : m;
+            }
             if (__builtin_isnan(n)) return m;
             if (__builtin_isnan(m)) return n;
             return fop_d_raw(FOP_MIN, n, m, d);
@@ -2176,12 +2228,18 @@ static float fop_s_raw(unsigned op, float n, float m, float d) {
             if (n == m) return __builtin_signbit(n) ? n : m;
             return n < m ? n : m;
         case FOP_MAXNM:
-            if (is_snan_s(n) || is_snan_s(m)) g_fpexc |= FPSR_IOC;
+            if (is_snan_s(n) || is_snan_s(m)) {        /* only a quiet NaN yields to a number */
+                g_fpexc |= FPSR_IOC;
+                return is_snan_s(n) ? n : m;
+            }
             if (__builtin_isnan(n)) return m;
             if (__builtin_isnan(m)) return n;
             return fop_s_raw(FOP_MAX, n, m, d);
         case FOP_MINNM:
-            if (is_snan_s(n) || is_snan_s(m)) g_fpexc |= FPSR_IOC;
+            if (is_snan_s(n) || is_snan_s(m)) {        /* only a quiet NaN yields to a number */
+                g_fpexc |= FPSR_IOC;
+                return is_snan_s(n) ? n : m;
+            }
             if (__builtin_isnan(n)) return m;
             if (__builtin_isnan(m)) return n;
             return fop_s_raw(FOP_MIN, n, m, d);
@@ -2793,8 +2851,9 @@ static void simd_across(CPU *c, u32 insn) {
     if (U == 1 && (opc == 0x0c || opc == 0x0f)) {
         unsigned a = BIT(23);
         unsigned fop = (opc == 0x0f) ? (a ? FOP_MIN : FOP_MAX) : (a ? FOP_MINNM : FOP_MAXNM);
-        float acc = vget_s(&c->v[Rn], 0);
-        for (unsigned i = 1; i < 4; i++) acc = fop_s(fop, acc, vget_s(&c->v[Rn], i), 0);
+        /* Reduce() halves the vector, which decides among several NaNs. */
+        float acc = fop_s(fop, fop_s(fop, vget_s(&c->v[Rn], 0), vget_s(&c->v[Rn], 1), 0),
+                               fop_s(fop, vget_s(&c->v[Rn], 2), vget_s(&c->v[Rn], 3), 0), 0);
         V128 r; r.d[0] = r.d[1] = 0; vset_s(&r, 0, acc); c->v[Rd] = r;
         return;
     }
@@ -2803,10 +2862,11 @@ static void simd_across(CPU *c, u32 insn) {
         unsigned a = BIT(23);
         unsigned fop = (opc == 0x0f) ? (a ? FOP_MIN : FOP_MAX) : (a ? FOP_MINNM : FOP_MAXNM);
         unsigned n = Q ? 8 : 4;
-        double acc = f16_to_f64(c->v[Rn].h[0]);
-        for (unsigned i = 1; i < n; i++)
-            acc = fop_d(fop, acc, f16_to_f64(c->v[Rn].h[i]), 0);
-        V128 r; r.d[0] = r.d[1] = 0; r.h[0] = f64_to_f16(acc); c->v[Rd] = r;
+        double t[8];
+        for (unsigned i = 0; i < n; i++) t[i] = f16_to_f64(c->v[Rn].h[i]);
+        for (; n > 1; n /= 2)
+            for (unsigned i = 0; i < n / 2; i++) t[i] = fop_d(fop, t[2 * i], t[2 * i + 1], 0);
+        V128 r; r.d[0] = r.d[1] = 0; r.h[0] = f64_to_f16(t[0]); c->v[Rd] = r;
         return;
     }
 
@@ -2977,7 +3037,7 @@ static double frint_d(double v, int rmode, int exact) {
  * (FPRecipEstimate / FPRSqrtEstimate and the RecipEstimate / RecipSqrtEstimate
  * table functions), so the 8-bit-mantissa estimate matches the architecture
  * bit-for-bit (Newton-Raphson refinement via FRECPS/FRSQRTS depends on the
- * precise starting value). Pure-integer; assumes default rounding.
+ * precise starting value). Pure-integer; only FRECPE's overflow reads RMode.
  * Bit-exactness is validated against the qemu-aarch64 oracle.
  *
  * Flush-to-zero enters at both ends. On the operand it is FPUnpack's, so a
@@ -3058,9 +3118,9 @@ static u32 recpe_f32(u32 v) {
         g_fpexc |= FPSR_DZC;
         return sbit | 0x7f800000u;
     }
-    if ((v & 0x7fffffff) < (1u << 21)) {                           /* |x|<2^-128 -> inf */
+    if ((v & 0x7fffffff) < (1u << 21)) {                           /* |x|<2^-128 overflows */
         g_fpexc |= FPSR_OFC | FPSR_IXC;
-        return sbit | 0x7f800000u;
+        return sbit | (overflow_to_inf(sbit != 0) ? 0x7f800000u : 0x7f7fffffu);
     }
     u64 f = call_recip_estimate(&exp, 253, ((u64)frac) << 29);
     return fz_out_bits_s(sbit | ((u32)(exp & 0xff) << 23) | (u32)((f >> 29) & 0x7fffff));
@@ -3098,7 +3158,7 @@ static u64 recpe_f64(u64 v) {
     }
     if ((v & 0x7fffffffffffffffULL) < (1ULL << 50)) {
         g_fpexc |= FPSR_OFC | FPSR_IXC;
-        return sbit | 0x7ff0000000000000ULL;
+        return sbit | (overflow_to_inf(sbit != 0) ? 0x7ff0000000000000ULL : 0x7fefffffffffffffULL);
     }
     u64 f = call_recip_estimate(&exp, 2045, frac);   /* 52-bit frac: MSB already at bit 51 */
     return fz_out_bits_d(sbit | ((u64)(exp & 0x7ff) << 52) | f);
@@ -3134,9 +3194,9 @@ static u16 recpe_f16(u16 v) {
         return sbit;
     }
     if (exp == 0 && frac == 0) { g_fpexc |= FPSR_DZC; return sbit | 0x7c00; } /* 0 -> inf */
-    if ((v & 0x7fff) < (1u << 8)) {                                /* |x| < 2^-16 -> inf */
+    if ((v & 0x7fff) < (1u << 8)) {                                /* |x| < 2^-16 overflows */
         g_fpexc |= FPSR_OFC | FPSR_IXC;
-        return sbit | 0x7c00;
+        return sbit | (overflow_to_inf(sbit != 0) ? 0x7c00 : 0x7bff);
     }
     u64 f = call_recip_estimate(&exp, 29, ((u64)frac) << 42);
     return fz_out_h((u16)(sbit | ((u16)(exp & 0x1f) << 10) | (u16)((f >> 42) & 0x3ff)));
@@ -3715,9 +3775,9 @@ static void simd_shift_imm(CPU *c, u32 insn) {
     c->v[Rd] = r;
 }
 
-/* AdvSIMD scalar shift by immediate — the 64-bit D-form SHL / SSHR / USHR.
- * Emitted by libc float formatting (e.g. `SHL d,d,#52` to assemble a mantissa).
- * Only esize=64 is defined for these scalar same-width shifts (immh top bit set). */
+/* AdvSIMD scalar shift by immediate. SHL / SSHR / USHR and the other plain
+ * same-width shifts are 64-bit only (immh top bit set); libc float formatting
+ * emits them (e.g. `SHL d,d,#52` to assemble a mantissa). */
 static void simd_scalar_shift(CPU *c, u32 insn) {
     unsigned U = BIT(29), immh = BITS(22, 19), immb = BITS(18, 16);
     unsigned opc = BITS(15, 11), Rn = BITS(9, 5), Rd = BITS(4, 0);
@@ -3770,6 +3830,16 @@ static void simd_scalar_shift(CPU *c, u32 insn) {
         c->v[Rd] = r; return;
     }
 
+    /* SQSHL/UQSHL/SQSHLU exist at every element width. */
+    if (opc == 0x0e || (opc == 0x0c && U == 1)) {
+        u64 emask = (esize == 64) ? ~0ULL : ((1ULL << esize) - 1);
+        u64 a = velem_get(&c->v[Rn], size, 0);
+        int sh = (int)(immhb - esize);
+        u64 v = (opc == 0x0c) ? sqshlu_sat(sx(a, esize), sh, emask)
+                              : vreg_shift(a, sh, esize, U == 0, 0, 1);
+        V128 r; r.d[0] = r.d[1] = 0; velem_set(&r, size, 0, v & emask); c->v[Rd] = r; return;
+    }
+
     if (!(immh & 8)) { fpsimd_undef(c, insn); return; }   /* remaining same-width shifts are 64-bit */
     u64 a = c->v[Rn].d[0], v;
     int rsh = -(int)(128 - immhb);                                          /* right-shift amount */
@@ -3790,10 +3860,6 @@ static void simd_scalar_shift(CPU *c, u32 insn) {
         case (1 << 5) | 0x04: v = vreg_shift(a, rsh, 64, 0, 1, 0); break;   /* URSHR */
         case (0 << 5) | 0x06: v = c->v[Rd].d[0] + vreg_shift(a, rsh, 64, 1, 1, 0); break; /* SRSRA */
         case (1 << 5) | 0x06: v = c->v[Rd].d[0] + vreg_shift(a, rsh, 64, 0, 1, 0); break; /* URSRA */
-        case (0 << 5) | 0x0e: v = vreg_shift(a, (int)(immhb - 64), 64, 1, 0, 1); break;    /* SQSHL  */
-        case (1 << 5) | 0x0e: v = vreg_shift(a, (int)(immhb - 64), 64, 0, 0, 1); break;    /* UQSHL  */
-        case (1 << 5) | 0x0c:                                            /* SQSHLU (signed -> unsigned) */
-            v = sqshlu_sat((s64)a, (int)(immhb - 64), ~0ULL); break;
         default: fpsimd_undef(c, insn); return;
     }
     c->v[Rd].d[0] = v; c->v[Rd].d[1] = 0;
@@ -4380,11 +4446,9 @@ static void simd_scalar_three_same_extra(CPU *c, u32 insn) {
 }
 
 void exec_fpsimd(CPU *c, u32 insn) {
-    /* Flush-to-zero for this instruction: latched here so the lane kernels
-     * need no CPU pointer (see the FPCR.FZ block above), and mirrored into
-     * the host's FPCR where the host has the same modes. */
-    g_fz   = (c->fpcr & FPCR_FZ)   != 0;
-    g_fz16 = (c->fpcr & FPCR_FZ16) != 0;
+    /* Flush-to-zero and rounding for this instruction: latched so the lane
+     * kernels need no CPU pointer (see the FPCR.FZ block above), and mirrored
+     * into the host's FPCR where the host has the same modes. */
     fpcr_host_sync(c->fpcr);
 
     /* Scalar floating-point (bit30=0 distinguishes from scalar AdvSIMD). */

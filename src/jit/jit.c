@@ -55,8 +55,8 @@ __thread JitEnv g_jit_env;
 /* The guest's flush-to-zero modes, as the IR spells them. What they cost the
  * inline FP surface is ir.h's vop_fpcr_blocked: nothing at all on a host that
  * can carry them in its own FPCR, the whole sensitive surface elsewhere.
- * FPCR.RMode is NOT here -- the classes that care about it carry their own
- * runtime gate. */
+ * FPCR.RMode is NOT here -- the host rounds in the guest's mode
+ * (fpcr_host_sync), and FRINTX/FRINTI carry their own runtime gate. */
 static inline u8 jit_fpmode(const CPU *c) {
     return (u8)(((c->fpcr >> 24) & 1u) * FPMODE_FZ |
                 ((c->fpcr >> 19) & 1u) * FPMODE_FZ16);
@@ -1070,6 +1070,7 @@ void jit_run(CPU *c) {
         JBlock *b = jit_lookup(env, c->pc);
         if (!b) {
             u64 pt = UNLIKELY(g_sprof) ? sprof_now() : 0;
+            c->cur_insn_pc = c->pc;     /* what a fetch fault reports */
             b = jit_translate(env, c, c->pc);
             if (UNLIKELY(g_sprof) && b) sprof_add_jit(sprof_now() - pt);
             if (UNLIKELY(env->flush_count != flush_seen)) {

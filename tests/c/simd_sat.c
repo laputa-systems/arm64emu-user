@@ -174,6 +174,23 @@ int main(void) {
     QC("no:sqshl 0 wide",  (a[0]=a[1]=0, b[0]=b[1]=0x2a0000002aULL),
         "sqshl v3.4s, v0.4s, v1.4s");
 
+    /* The scalar immediate forms exist at every element width; the b, h and s
+     * ones were taken for undefined encodings. */
+    SHV("sqshl b #3",      (a[0]=a[1]=0x7090a0b0c0d0e0f0ULL), "sqshl b3, b0, #3");
+    SHV("sqshl b #0",      (a[0]=a[1]=ONES), "sqshl b3, b0, #0");
+    SHV("sqshl h #15",     (a[0]=a[1]=ONES), "sqshl h3, h0, #15");
+    SHV("sqshl s #31",     (a[0]=a[1]=2),    "sqshl s3, s0, #31");
+    SHV("sqshl d #4",      (a[0]=a[1]=ONES), "sqshl d3, d0, #4");
+    SHV("uqshl b #1",      (a[0]=a[1]=S8MIN), "uqshl b3, b0, #1");
+    SHV("uqshl h #4",      (a[0]=a[1]=0x0123ULL), "uqshl h3, h0, #4");
+    SHV("uqshl s #8",      (a[0]=a[1]=0x01000000ULL), "uqshl s3, s0, #8");
+    SHV("sqshlu b #1",     (a[0]=a[1]=ONES), "sqshlu b3, b0, #1");
+    SHV("sqshlu h #2",     (a[0]=a[1]=0x4001ULL), "sqshlu h3, h0, #2");
+    SHV("sqshlu s #1",     (a[0]=a[1]=0x7fffffffULL), "sqshlu s3, s0, #1");
+    QC("sqshl b QC",       (a[0]=a[1]=S8MAX), "sqshl b3, b0, #1");
+    QC("sqshlu h QC",      (a[0]=a[1]=ONES),  "sqshlu h3, h0, #0");
+    QC("no:uqshl s",       (a[0]=a[1]=1),     "uqshl s3, s0, #31");
+
     /* must NOT set QC */
     QC("no:sqadd",    (a[0]=a[1]=SMALL, b[0]=b[1]=SMALL), "sqadd v3.16b, v0.16b, v1.16b");
     QC("no:sqshl",    (a[0]=a[1]=0, b[0]=b[1]=SMALL),     "sqshl v3.16b, v0.16b, v1.16b");
