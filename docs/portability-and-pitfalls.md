@@ -349,6 +349,14 @@ pending outlived the write. `feholdexcept`/`fesetenv` are exactly how a guest
 asks for that. The rule is on the declaration in `machine.h`;
 `tests/c/fpsr_sigframe.c` and `tests/ptrace/fpregs.c` pin both ends.
 
+`FPCR.RMode` is mirrored into every host's own control register
+(`fpcr_host_set` in `exec_fpsimd.c`), because every host has the four IEEE
+modes and nothing in the emulator outside guest FP computes in floating point.
+A path that abandons a guest instruction half way calls `fpcr_host_forget()`,
+so that the next one writes the register again. The narrows and estimates that
+round in integer code read the mode from `g_rmode` instead.
+`tests/c/fpcr_rmode.c` pins the four modes.
+
 Where the host has the same modes — an AArch64 host — the guest's FZ/FZ16 are
 mirrored into the host's own FPCR and the hardware does the flushing, which is
 what lets the JIT go on inlining floating point (`docs/jit.md`). That puts a

@@ -914,6 +914,10 @@ u64  sig_host_wait_mask(u64 gset);      /* ... plus the gate's: a wait's mask */
  * value out and leaves pending flags behind to resurrect after the guest has
  * cleared them. Runs on the CPU's own thread; the pending set is per-thread. */
 void fpsr_sync(CPU *c);
+/* exec_fpsimd.c: this thread's host rounding mode may have changed behind
+ * fpcr_host_sync()'s back (x86 enters a signal handler with the default one,
+ * and an unwind out of the handler keeps it). */
+void fpcr_host_forget(void);
 /* Touch every handler-reachable __thread variable from ordinary context: on
  * Bionic (emulated TLS) the first access mallocs, and a signal handler must
  * never be the one doing it. Run by main() before handlers install and by

@@ -222,9 +222,9 @@ u64  be_codegen_caps(void);
 
 /* ---- helpers called from generated code (jit.c) ---- */
 
-/* exec_fpsimd.c: mirror the guest's FZ/FZ16 into the host's own FPCR where
- * the host has them, so generated code flushes to zero as the guest asked.
- * A no-op on every other host. See the block comment there. */
+/* exec_fpsimd.c: mirror the guest's rounding mode into the host's, and FZ/FZ16
+ * where the host has them, so generated code rounds and flushes as the guest
+ * asked. See the block comment there. */
 void fpcr_host_sync(u32 fpcr);
 
 u32 jit_exec1(CPU *c, u64 pc, u32 insn);

@@ -189,6 +189,8 @@ int emu_loop(CPU *c) {
                 c->icount++;
             }
         }
+        } else {
+            fpcr_host_forget();
         }
         as_bus_disarm();
 

@@ -230,8 +230,8 @@ enum {
                              * masks, FRECPE/FRSQRTE (a64-only). NaN-gated
                              * except the compares; self-counting. */
     VC_FRINTS,              /* scalar FRINT N/P/M/Z/A/X/I, S/D/H. X and I gate
-                             * on FPCR.RMode == RN (the interpreter honors the
-                             * guest mode in software; native runs host-RN).
+                             * on FPCR.RMode == RN (their rounding immediate is
+                             * fixed at translation).
                              * a64 replays all; x86 does S/D via SSE4.1 roundss
                              * and declines FRINTA (no ties-away) and half.
                              * NaN-gated, self-counting. */
