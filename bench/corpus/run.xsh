@@ -130,7 +130,7 @@ proc parse_shard_log(shard: Int, expected: List[Str], lines: List[Str]) -> Resul
   guard declared == expected.len() else {
     fail f"xsh shard {shard}: header says {declared} tests, selection has {expected.len()}"
   }
-  let summary_match = rx"^test result: (ok|FAILED)\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) skipped.*$".captures(lines[last])
+  let summary_match = rx"^test result: (ok|FAILED|INCOMPLETE)\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) skipped.*$".captures(lines[last])
   guard ! summary_match.is_empty() else {
     fail f"xsh shard {shard}: truncated or unparsable log: no final 'test result:' line"
   }
@@ -183,8 +183,13 @@ proc parse_shard_log(shard: Int, expected: List[Str], lines: List[Str]) -> Resul
   guard expected.len() == passed + failed + skipped else {
     fail f"xsh shard {shard}: header says {expected.len()} tests, summary total {passed + failed + skipped}"
   }
-  guard (failed > 0 and summary_status == "FAILED") or (failed == 0 and summary_status == "ok") else {
-    fail f"xsh shard {shard}: summary status {summary_status} disagrees with {failed} failed"
+  let agrees = match summary_status {
+    "FAILED" => failed > 0
+    "INCOMPLETE" => failed == 0 and skipped > 0
+    else => failed == 0
+  }
+  guard agrees else {
+    fail f"xsh shard {shard}: summary status {summary_status} disagrees with {failed} failed and {skipped} skipped"
   }
   Ok(ShardLog(body: body, passed: passed, failed: failed, skipped: skipped))
 }

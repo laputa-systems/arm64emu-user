@@ -1011,10 +1011,7 @@ operand (`path_fd_link_target`). `fchdir` is the one reader that skips it
 (`dirfd_mount_path`): a root fd kept across `pivot_root(".", ".")` must name the
 mount *now* covering its directory — the old root, stacked on the new one and
 about to be detached — which is what makes the cwd it sets the right thing for
-`umount2(".")`. With this, `bwrap --unshare-all --bind / / --proc /proc --dev
-/dev CMD` runs with Alpine's bubblewrap 0.12 as it does with 0.9, and so do
-`--tmpfs`, `--ro-bind` and a further `--bind` after a whole-root one.
-`tests/fixtures/sandbox_probe.c` pins it (`fdname_*`).
+`umount2(".")`. `tests/fixtures/sandbox_probe.c` pins it (`fdname_*`).
 
 The bind table is **process-shared** — a `MAP_SHARED` region created before the
 first fork (`path.c` `bindtab_init`), not per-`Machine` state — so a bind made by
@@ -1022,9 +1019,10 @@ the `mount` command, which runs as a *child* process, is visible to the parent
 shell and the whole session, as a single shared mount namespace would be; the
 lock-free slot claim (an `active` CAS mirroring `m->gtid`) keeps the hot-path
 readers lock-free and fork-safe. A guest that asks for a **mount namespace of
-its own** (`clone`/`unshare` with `CLONE_NEWNS`, both faked) moves onto a private
-copy of the table (`bindtab_unshare`) that its own fork children keep sharing, so
-a sandbox's mounts and re-rooting stay invisible to the rest of the session.
+its own** (`clone`/`unshare` with `CLONE_NEWNS`, as fake root; see *Namespaces*
+below) moves onto a private copy of the table (`bindtab_copy`, `bindtab_adopt`)
+that its own fork children keep sharing, so a sandbox's mounts and re-rooting
+stay invisible to the rest of the session.
 Each mount records its position in a session-wide stack, so two mounts at one
 point resolve to the topmost and `umount` uncovers the one underneath — which is
 what makes `pivot_root`'s idiom below work. The model has no real mounts, so two caveats stand: a
@@ -1086,16 +1084,29 @@ outside the current root are dropped, as the kernel drops what is unreachable in
 the namespace. A sandbox looks its own mounts up in `/proc/self/mountinfo` by
 the path it just got from `readlink`, so the two have to agree.
 
-**Sandbox helpers.** Together with the faked namespaces (`unshare`/`setns`
-succeed, `clone` strips `CLONE_NEW*`), the writable id maps of a faked user
-namespace, `signalfd`, enforced `seccomp` filters and the rtnetlink ack for a
-faked network namespace, this is enough to run **bubblewrap** unmodified:
-`bwrap --unshare-all --bind / / --proc /proc --dev /dev CMD` works, including its
-`--tmpfs`, `--ro-bind` and pid-namespace monitor. It is emulation, not
-containment: the sandbox is a rearranged view of the same rootfs, enforced only
-because the emulator mediates every syscall, and a faked `CLONE_NEWPID` leaves
-the guest's pids alone. `tests/fixtures/sandbox_probe.c` pins the whole stack
-down (qemu cannot be the oracle: the real kernel refuses all of it unprivileged).
+**Namespaces** are refused (`ns_refused`, `sys_proc.c`), with one exception.
+`unshare` and `clone` with a `CLONE_NEW*` flag — user, net, pid, ipc, uts,
+cgroup, mount, and time for `unshare` — answer `EPERM`, as a kernel does that
+lets an unprivileged process create none. The whole request fails, whatever else
+it asks for, and nothing is recorded. `setns` answers `EPERM` for a namespace or
+a pidfd, `EINVAL` for a descriptor that is neither or not of the type asked for,
+and `EBADF` for none. `clone3` stays `ENOSYS`, and its callers fall back to
+`clone` (`tests/fixtures/nsrefuse.c`). Success would tell a guest it has an
+isolation it does not have: its sockets would still be on the host's network.
+
+The exception is a **mount namespace asked for alone by a fake-root guest**
+(`--fake-id`). Every mount such a guest can make is an entry of the bind table,
+and the private copy above keeps those entries its own. Two things still differ
+from a kernel's: `/proc/self/ns/mnt` names the same namespace before and after,
+and there is no propagation between the copies. When the copy cannot be
+allocated the call fails with `ENOMEM`.
+
+So a sandbox helper runs as fake root as long as it asks for nothing but mounts:
+`bwrap --bind / / --proc /proc --dev /dev --tmpfs /tmp CMD` works, and
+`bwrap --unshare-net` or `--unshare-all` reports that the namespace was refused.
+The result is a rearranged view of the same rootfs.
+`tests/fixtures/sandbox_probe.c` pins the mount calls down (qemu cannot be the
+oracle: the real kernel refuses all of it unprivileged).
 
 **`seccomp(2)`** (`src/sys_seccomp.c`) is *enforced*, not faked. A guest filter
 is classic BPF over `struct seccomp_data` and is meant to constrain **guest**
@@ -1185,8 +1196,7 @@ literal, the rest follow symlinks), and `getsockname`/`getpeername`/`accept`/
 host path. **Abstract-namespace sockets** (leading NUL in `sun_path`) have no
 filesystem node, so they can't be scoped by the rootfs prefix — and the
 unprivileged emulator can't give the guest its own network namespace
-(`unshare`/`setns` only *pretend* to — see the netlink section below). Instead
-they are isolated per rootfs by
+(`unshare` is refused, above). Instead they are isolated per rootfs by
 splicing a short per-rootfs tag (`\x01a64<hash>`, from `fnv1a32(rootfs)`) right
 after the leading NUL on `bind`/`connect`/`sendto`/`sendmsg` and stripping it
 back on the readback calls: same-rootfs guests still rendezvous, while the host
@@ -1407,8 +1417,7 @@ alternative is to invent one — this used to return success with `sa_family` 0,
 value no kernel produces and a guest cannot tell from a real answer.
 
 **`AF_NETLINK` / `NETLINK_ROUTE`** (`src/sys_netlink.c`, ported from Termux
-PRoot) is emulated in two independent tiers, because two different things can
-go wrong:
+PRoot) is substituted on a host that denies it:
 
 - **The host denies netlink outright** — Android's SELinux policy on
   `untrusted_app`, an inherited seccomp filter, a hardened container. Probed
@@ -1476,18 +1485,7 @@ go wrong:
   whole of a twenty-byte request and answered with `EINVAL` for a message the
   guest had sent correctly. The tail is demanded too — before, a send whose
   second segment the guest could not back went through, with a reply queued
-  behind it. The **ack rewrite** on a *real* socket is keyed on that same
-  gathered message (`nlr_note_request`, `sys_net.c`): noted from the first
-  segment, one shorter than a header was not recognised as a reconfiguring
-  request at all, and the kernel's refusal was passed through where a guest
-  whose namespace was faked is owed the ack. That note is taken on **every**
-  face a request can be sent through, `write` and `writev` included
-  (`sys_file.c`) — a netlink socket needs no destination address, so a
-  reconfiguring request arrives through them as readily as a dump request does
-  (which is the face busybox's `ip` already uses for its dumps, above). With
-  those two unnoted the same request came back acked through `sendmsg` and
-  refused through `write`, which is a way for a guest to tell the two tiers
-  apart: the substitute answers all four faces alike.
+  behind it.
 
   The iovec array is imported **once and up front** for the receives as well,
   and not read piecemeal while scattering into it: an array the guest cannot
@@ -1510,7 +1508,7 @@ go wrong:
   afterwards: consuming it for a read the kernel treats as a no-op threw the
   answer away, and rebuilding the reply slot for a send that never happened
   replaced it with an ack for a message the guest never sent, carrying
-  sequence number zero. `tests/fixtures/netns_ack.c` (`zerolen=`) holds both
+  sequence number zero. `tests/fixtures/netlink_sock.c` (`zerolen=`) holds both
   tiers to it.
 
   The reply is handed back one datagram at a time, with the `NLMSG_DONE` that
@@ -1550,116 +1548,18 @@ go wrong:
   socket points at one refcounted `NlSock` (the pending reply, its offset,
   the readiness state), freed with its last name. A request sent through one
   name is read back through another, readiness reaches both, and closing the
-  original leaves the copy whole. The real-`NETLINK_ROUTE` table the ack
-  rewrite consults learns the copy too, and the noted ack follows the socket
-  rather than the name it was asked through (compared by socket inode, cold).
-  An untracked copy sent its request to the AF_UNIX stand-in itself — which
-  refused the `sockaddr_nl` — and on a real socket went unnoted, so the
-  kernel's refusal came back where the faked namespace was owed its ack
-  (`tests/fixtures/netns_ack.c`, `dup=`). Both tables grow as needed; a
+  original leaves the copy whole.
+  An untracked copy sent its request to the AF_UNIX stand-in itself, which
+  refused the `sockaddr_nl`
+  (`tests/fixtures/netlink_sock.c`, `dup=`). The table grows as needed; a
   stand-in that could not be tracked is closed and the `socket()` refused
   with `ENOMEM`, since an untracked stand-in is a bare AF_UNIX socket.
-- **The host grants netlink, but the guest has no `CAP_NET_ADMIN` in it.**
-  Namespace creation is impossible here, so `clone(CLONE_NEW*)` silently drops
-  the flags and `unshare`/`setns` return 0 without doing anything — sandbox
-  helpers like bubblewrap and flatpak only check the return value. A guest that
-  asked for `CLONE_NEWNET` therefore believes it owns a network namespace and
-  proceeds to configure "its" loopback, but its socket sits in the host's
-  namespace, where rtnetlink answers every reconfiguring request with
-  `NLMSG_ERROR(-EPERM)` — killing bubblewrap's `loopback_setup()`. Substituting
-  the socket wholesale would cost the guest the real answers to its queries, so
-  only that refusal is rewritten: a guest with a faked namespace
-  (`m->fake_netns`, inherited across fork) has its real `NETLINK_ROUTE` fds
-  tracked, a reconfiguring request noted (rtnetlink types come in NEW/DEL/GET/
-  SET groups of four; everything but `GET` reconfigures), and the error field of
-  the matching reply zeroed as it is received. The ack the caller reads is the
-  kernel's own, so its sequence number and port id are the ones it expects.
-  Requests from a guest that never asked for a namespace, and errors other than
-  the expected refusal, are left alone; `MSG_PEEK` keeps the note pending for
-  the read that consumes the reply.
+Where the host grants netlink, the guest has the socket itself. A request to
+reconfigure the network then gets the kernel's own answer, `EPERM` for a host
+user without `CAP_NET_ADMIN`, and the guest reads it as it is.
 
-  **This is presentation, not isolation, and the distinction matters here more
-  than anywhere else in the emulator.** A faked `CLONE_NEWNET` leaves the
-  guest's `AF_INET`/`AF_INET6` sockets in the host's network namespace: it can
-  still reach the host's loopback services, the local network and the internet,
-  and it now believes it cannot. Nothing in here can change that — an
-  unprivileged process cannot create a network namespace, and refusing the
-  `unshare` instead would only stop the sandbox helpers this exists for. A guest
-  that needs real network isolation has to be given it from outside (a real
-  namespace, a firewall), and README says so where the sandbox support is
-  described.
-
-Limits: one pending note per process (matching upstream), so a guest that
-pipelines two reconfiguring requests before reading either gets the ack only
-for whichever reply it reads first — the sequential request/ack pattern every
-real caller uses is unaffected. Likewise the substituted tier keeps one reply
-per socket, so a guest that pipelines two dumps reads only the second; a real
-netlink socket queues both.
-
-The other faked namespaces are answered in the same spirit — accept the request,
-then make the consequences the caller depends on true:
-
-- `CLONE_NEWNS` gives the process a private copy of the bind table, so its
-  mounts and re-rooting stay its own (see the mount section above).
-- `CLONE_NEWUSER` makes `uid_map`, `gid_map` and `setgroups` writable for that
-  process: the host files describe the *initial* namespace, whose map is fixed,
-  so a real write is refused and bubblewrap dies with "setting up uid map".
-  They are synthesized instead (`sys_procfs.c`), take one write each as the
-  kernel's one-shot rule requires (a second returns `EPERM` whatever it holds,
-  since the rule is tested before the parse — though a write of a page or more
-  is `EINVAL` before even that), and read back in the kernel's
-  `%10u %10u %10u` form. What a write must look like is `map_write`'s own
-  grammar, line for line: the buffer is a string of lines, a line with nothing
-  on it an error rather than a blank to skip; a field is a `simple_strtoul`,
-  decimal digits with no sign or radix prefix and no overflow — the value lands
-  in a `u32`, so it is taken modulo 2^32 (the emulator accumulates in one for
-  that reason, where an `unsigned long` used to answer `EINVAL` on a 64-bit
-  host and wrap on a 32-bit one); a `first` or `lower_first` of `-1`, a zero
-  count, a count that carries either range past 2^32, and an extent whose
-  upper or lower range meets an earlier one's are refused; and a map holds up
-  to the kernel's 340 extents (`UID_GID_MAP_MAX_EXTENTS`), kept as extents
-  rather than as text so the whole ceiling fits (a 256-byte text record used to
-  cut a map off at seven). `setgroups` takes fewer than 8 bytes, `allow` or
-  `deny` followed by whitespace alone (`denyx` used to pass); `deny` is refused
-  once `gid_map` is written, `allow` once `deny` stands, and `allow` is
-  otherwise a no-op that succeeds — after `gid_map` too, which used to be
-  refused. `tests/fixtures/idmapparse.c` holds all of it, verdicts read off
-  the kernel source since no oracle can take the writes. The maps are
-  *reported*, not applied: they change no id the guest sees — `--fake-id` is
-  how a guest becomes root here.
-
-  Both spellings are served, because both are used. `/proc/self/...` covers a
-  guest that maps its own ids; `/proc/<child>/...` covers the usual arrangement,
-  where the child unshares and waits while the **parent** writes its maps — a
-  process that just unshared generally has no privilege to map anything itself,
-  so this is the path `newuidmap`, LXC, runc and `unshare -U` take. Writing
-  another process's file means the state cannot live in the writer's `Machine`,
-  so a faked namespace and its maps are recorded in the shared PID registry
-  (`proctab.c`) instead: kept across `execve` (which keeps the namespace) and
-  cleared whenever a slot passes to a different process. `Machine` still carries
-  a copy and answers when the registry has nothing for the pid — no slot, or a
-  table that degraded off — and then only for the process itself; a fork child
-  copies its parent's registry record into that `Machine` at once
-  (`procfs_idmap_inherit`), because maps written *for* the parent went to the
-  registry and are in no `Machine` state a fork hands down. One write per map is
-  enforced by a CAS on the registry's claim flag, and a published map is never
-  rewritten, so a reader needs no seqlock.
-
-  What makes that record race-free is **who writes it, and when**. Parent and
-  child run concurrently from the fork on, so an unshare in the child and a seed
-  from the parent have no order between them, and either landing last is wrong
-  for a different reason. The registry therefore hands out a slot *before* the
-  fork (`proctab_reserve`): the parent clears it, seeds the child's namespace
-  into it — fresh for `CLONE_NEWUSER`, a copy of its own otherwise — and only
-  then forks. Both sides inherit the slot index as an ordinary local, so the
-  child can reach its own entry the instant it starts, without waiting for the
-  parent to publish it and without racing the parent for a free slot (which
-  would leave two entries for one pid). After the fork the child is the only
-  writer of its own record. A reserved slot carries a pid sentinel no scan
-  matches, so the entry stays invisible until it is built; the same trick covers
-  the searched-out claims that `execve` and the initial exec use.
-- `CLONE_NEWPID` and the rest change nothing beyond the return value: the
-  guest's pids stay the host's.
+Limit: the substituted tier keeps one reply per socket, so a guest that
+pipelines two dumps reads only the second; a real netlink socket queues both.
 
 **Special zones** are checked on the canonical guest path before prefixing:
 
@@ -1743,28 +1643,19 @@ then make the consequences the caller depends on true:
   inode**, for the closes the table cannot see (`execve`'s CLOEXEC sweep) —
   and *copied* when the guest `dup`s the fd (`procfs_track_dup`, reached from
   `fd_track_dup` like every other class tracked by number): the two names
-  share one open file, so a rewind through either refreshes for both, and a
-  write of an id map through the copy reaches the namespace state exactly as
-  one through the original does rather than the backing memfd, which is what
-  an untracked copy did (`tests/fixtures/sandbox_probe.c` writes `uid_map`
-  through an `F_DUPFD` copy with the original closed). An open the guest's
+  share one open file, so a rewind through either refreshes for both, and
+  neither takes a write. An open the guest's
   `RLIMIT_NOFILE` refuses *after* the view was built drops its row before
   closing the descriptor, in that order: once the number is closed it is
   anyone's, and a row left behind would aim the next refresh's `ftruncate` at
   whatever opened next — and when the table held eight rows, that many of
   them stopped every later view from being tracked at all
   (`tests/c/procfsrefresh.c`). Every synthesized view is in that table, not
-  only the time-varying and the written-through ones, because the table is
-  also where the **access mode** lives: the memfd behind a view is `O_RDWR`
-  whatever the guest asked for, so the mode the guest opened it in
-  (`PfFd.acc`) is enforced by the emulator — `EBADF` for a write through a
-  descriptor opened `O_RDONLY` (a guest could rewrite its own `maps`, or set
-  an id map through a read-only descriptor) and for a read through one opened
-  `O_WRONLY`, from every read and write face including `pwritev`, which used
-  to bypass the id-map write hook altogether; `sendfile`, `splice` and
-  `copy_file_range` *into* a view answer `EBADF` for a read-only descriptor
-  and otherwise `EINVAL` (no `splice_write` on a proc file) or `EXDEV`
-  (`copy_file_range` across superblocks, 5.19+); the reflink ioctls
+  only the time-varying ones, because the table is also what keeps a view
+  **read-only**: an open for writing is `EACCES`, but the memfd behind a view is
+  `O_RDWR`, so a write has to be refused by the emulator. Every write face,
+  and `sendfile`, `splice` and `copy_file_range` *into* a view, answer `EBADF`
+  (a guest could rewrite its own `maps`); the reflink ioctls
   (`FICLONE`, `FICLONERANGE`) with a view on *either* side answer in
   `do_clone_file_range`'s order — `EXDEV` across superblocks before anything
   is asked about either file (every `/proc` file is one superblock, the
@@ -1772,8 +1663,7 @@ then make the consequences the caller depends on true:
   (procfs has no `remap_file_range`) — rather than reaching the backing,
   which on a reflinking host filesystem the host used to clone straight into
   (`reflink_denied`, `tests/fixtures/reflinkobj.c`); and `mmap` of one answers,
-  in `do_mmap`'s order, `EACCES` for a mode the mapping needs and the
-  descriptor lacks, then `ENODEV` for a per-process file (no mmap operation)
+  in `do_mmap`'s order, `EACCES` for a shared writable mapping, then `ENODEV` for a per-process file (no mmap operation)
   or `EIO` for a `proc_create`d global (`proc_reg_mmap` with no `proc_mmap`)
   — asked before the address-space lock, whose rank is below the table's. A
   view the table cannot take is withheld with `ENOMEM`, since an unenforced
@@ -1824,7 +1714,7 @@ then make the consequences the caller depends on true:
   (`procfs_stat_fallback`), with the attributes a kernel's procfs gives the
   file: a regular file of size 0 — proc files have none — with one link, on the
   proc filesystem's own device, 1 KiB blocks, mode 0444 (0400 for `environ`,
-  `auxv`, `mountstats` and `personality`, 0644 for the id maps and the
+  `auxv`, `mountstats` and `personality`, 0644 for the
   sysctls), root's if it belongs to the system and the emulator's user's (the
   guest's fake id under `--fake-id`) if it belongs to a process; `/proc/mounts`
   is a link to `self/mounts` under `lstat`, as it is. A name is recognized by
@@ -1895,14 +1785,12 @@ then make the consequences the caller depends on true:
   its `/proc` and signal it. It is read through the entry's seqlock, since a
   64-bit field is two stores on a 32-bit host and a torn one would call a
   running guest process stale. A fork child's slot is reserved
-  by its parent *before* the fork, so both know it without searching (see
-  `CLONE_NEWUSER` above), and a slot stays invisible — a pid sentinel no scan
-  matches — until its entry is built. Two things sit outside the owner-only
-  seqlock: the id maps of a faked user namespace, because another process is
-  what writes them, and the owner's seccomp mode plus filter count, because
-  unlike everything else in the entry those keep changing — a filter can be
-  installed at any point in a process's life — and are read by anyone opening
-  that process's `status`.
+  by its parent *before* the fork, so both know it without searching, without
+  racing for a free slot (which would leave two entries for one pid), and a slot stays invisible — a pid sentinel no scan
+  matches — until its entry is built. The owner's seccomp mode plus filter
+  count sit outside the owner-only seqlock, because those keep changing — a
+  filter can be installed at any point in a process's life — and are read by
+  anyone opening that process's `status`.
   `procfs_open` then synthesizes
   `/proc/<pid>/cmdline`, `/proc/<pid>/environ` and `/proc/<pid>/auxv` for any
   guest PID (otherwise the host files show the `arm64chroot …` invocation and

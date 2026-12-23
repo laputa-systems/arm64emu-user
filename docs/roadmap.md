@@ -59,7 +59,7 @@ The remaining differences:
 
 | Cause | Tests |
 |---|---|
-| namespaces that are requested but not created (known limitations) | 7 XSH |
+| namespaces, which are not created (known limitations); the tests skip | 7 XSH |
 | Landlock unsupported by design | 1 XSH |
 | time limits on the 4-vCPU runner, listed as flaky: `uu-ln`, `seq` | 2 XSH |
 | `uu-sleep`: a signal sent as the process started was lost; fixed since (`tests/fixtures/earlysig.c`) | 1 XSH |
@@ -124,26 +124,26 @@ personality rather than repaired in the legacy one.
   `--strict` stops `xsht` itself when `tests/xsh/stdlib/linux_confined.xsh`
   probes for Landlock. Natively those tests pass; under the emulator they skip.
   XSH corpus runs therefore stay non-strict (#22, draft).
-- **Namespaces are requested, not created.** `unshare` and `clone` succeed and
-  record the request ([syscalls](syscalls.md)). A guest that then uses the
-  namespace sees the difference: a dummy or veth link is acknowledged but does
-  not exist (`dhcp-integration`, `dhcp-world`, `ethtool`, `net-state`),
-  `/proc/self/ns/user` keeps its inode (`lsns`), and changing the
-  propagation of `/` answers EPERM (`unshare`). Real namespaces belong to the
-  kernel-backed personality.
+- **Namespaces are not created.** `unshare`, `clone` and `setns` answer `EPERM`,
+  but for a mount namespace as fake root ([syscalls](syscalls.md)). Seven XSH
+  tests that build one natively skip (`dhcp-integration`, `dhcp-world`,
+  `ethtool`, `ifconfig`, `lsns`, `net-state`, `unshare`). Real namespaces belong
+  to the kernel-backed personality.
 - **`SIOCSIFADDR` and `SIOCSIFNETMASK`** are unsupported. Translating them is
   not enough for the `ifconfig` test that sets addresses, which first creates a
-  dummy link in a namespace of its own; and while namespaces are only requested,
-  the translated call would change the host's interface.
+  dummy link in a namespace of its own; and without one the translated call would
+  change the host's interface.
 - **Mount table.** Every bind reports the rootfs's file system type, so a bound
   `/sys` reads as `ext4`. No corpus test depends on it.
 - **A native Crabc test can hang.** `signal_process` hung on arm64 in run
-  51304162700 and passed in run 51292685404. Its child asserts that no signal is
+  51304162700 and in attempt 1 of run 51373923076, and passed in the other 9 of
+  11 native results checked on 2026-12-23. Its child asserts that no signal is
   pending after it has told the parent to send one; if the signal arrives first,
   the child dies and the parent waits on a pipe it holds open itself. That
   reading comes from the source at `4162c56`; the hung child was not captured.
-  The comparison reports it as a changed native result. The fix belongs in
-  crabc-rs.
+  The comparison reports it as a changed native result, which fails the gate;
+  rerun the failed jobs once. The fix belongs in crabc-rs
+  (https://github.com/joshuarli/crabc/pull/68 files the ticket).
 - **`tests/ptrace/attachwait.c` and `ignoredwait.c` assume a pre-7.3
   kernel.** On Linux 7.3 a `sigtimedwait` interrupted by a ptrace stop is
   restarted, and it returns EAGAIN when its timeout expires instead of EINTR.

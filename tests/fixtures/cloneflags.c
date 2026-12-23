@@ -3,9 +3,8 @@
  * might not. Self-checking: qemu-user validates clone flags its own way
  * (EINVAL for everything but the exact thread shape and a small fork subset),
  * so it cannot be the oracle; the expected block in run_tests.sh is what a
- * real 6.x kernel prints for this program, as fake root (the namespace flags
- * need a capability there -- CLONE_NEWUSER supplies it in the rows that
- * combine them -- and are faked here regardless).
+ * real 6.x kernel prints for this program, but for newuser_newpid: that
+ * combination is valid, and refused here because no namespace is created.
  *
  * Every child is given a stack of its own and leaves through the raw exit
  * syscall: the glibc wrapper's _exit is exit_group, which for the thread rows

@@ -1,16 +1,8 @@
-/* Faked network namespace + rtnetlink ack emulation (src/sys_netlink.c),
- * self-checking: qemu cannot be the oracle here, since the whole point is that
- * the emulator answers differently from the bare kernel.
+/* A NETLINK_ROUTE socket, real or substituted (src/sys_netlink.c).
+ * Self-checking: the two tiers are held to one block.
  *
- * Mimics bubblewrap's loopback_setup(): unshare(CLONE_NEWNET), then configure
- * "lo" over a real NETLINK_ROUTE socket. The kernel refuses (no CAP_NET_ADMIN
- * in the host's namespace) with NLMSG_ERROR(-EPERM); the emulator must turn
- * that into a plain ack carrying the request's own sequence number.
- *
- * The socket-shaped checks (empty=, self=, peer=, src=) are the ones a guest
- * could use to tell the two tiers apart, so they must answer the same whether a
- * real netlink socket or the AF_UNIX substitute is underneath: an empty receive
- * queue reports EAGAIN rather than a zero-length message (which rtnetlink never
+ * A guest must not be able to tell from the socket whether a real netlink
+ * socket or the AF_UNIX substitute is underneath: an empty receive queue reports EAGAIN rather than a zero-length message (which rtnetlink never
  * delivers, and which strands every caller that reads a dump until NLMSG_DONE),
  * a reply names the kernel as its sender, the socket names itself, and it names
  * the kernel as its peer.
@@ -26,13 +18,12 @@
  * guest's memory itself -- cannot run under qemu-arm.
  * NEEDS-HOST-SYSCALL: iov-fault */
 #ifndef _GNU_SOURCE
-#define _GNU_SOURCE   /* unshare(2), CLONE_NEWNET */
+#define _GNU_SOURCE
 #endif
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/mman.h>
-#include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include <unistd.h>
@@ -222,10 +213,9 @@ static const char *dump_walk(int fd) {
 }
 
 /* Send a minimal RTM_NEWADDR (a reconfiguring request) and report the reply:
- * "ack" (error == 0), "eperm", another errno name, or a non-error message.
+ * "acked" (error == 0), "refused", or what is wrong with it.
  * @src_pid takes the port id the reply claims to come from. */
 static const char *newaddr_roundtrip(int fd, unsigned seq, unsigned *src_pid) {
-    static char out[64];
     struct { struct nlmsghdr n; struct ifaddrmsg i; } r;
     struct sockaddr_nl snl;
     socklen_t sl = sizeof snl;
@@ -253,9 +243,7 @@ static const char *newaddr_roundtrip(int fd, unsigned seq, unsigned *src_pid) {
     if ((size_t)n < NLMSG_HDRLEN || h->nlmsg_type != NLMSG_ERROR) return "nonerror";
     if (h->nlmsg_seq != seq) return "badseq";
     struct nlmsgerr *e = NLMSG_DATA(h);
-    if (e->error == 0) return "ack";
-    snprintf(out, sizeof out, "err%d", -e->error);
-    return out;
+    return e->error == 0 ? "acked" : "refused";
 }
 
 /* One request out via sendmmsg and one reply back via recvmmsg. */
@@ -606,9 +594,9 @@ static const char *split_send(int fd) {
     return "ok";
 }
 
-/* The reconfiguring request the ack rewrite is about, and what came back for
- * it: an ack (the emulator's answer for a guest whose namespace was faked) or
- * the refusal rtnetlink really gave. */
+/* A reconfiguring request, and whether it was answered: an NLMSG_ERROR with its
+ * own sequence number, whatever it says -- a refusal from a real socket, unless
+ * the emulator's host user may configure the network. */
 static void newaddr_req(struct nlmsghdr *n, struct ifaddrmsg *i, unsigned seq) {
     memset(n, 0, NLMSG_LENGTH(sizeof *i));
     n->nlmsg_len = NLMSG_LENGTH(sizeof *i);
@@ -620,24 +608,17 @@ static void newaddr_req(struct nlmsghdr *n, struct ifaddrmsg *i, unsigned seq) {
     i->ifa_index = 1;
 }
 
-static const char *ack_reply(int fd, unsigned seq) {
+static const char *answer(int fd, unsigned seq) {
     char buf[4096];
     ssize_t n = recv(fd, buf, sizeof buf, 0);
     struct nlmsghdr *h = (struct nlmsghdr *)buf;
 
     if (n < (ssize_t)NLMSG_HDRLEN) return "short";
     if (h->nlmsg_type != NLMSG_ERROR) return "nonerror";
-    if (h->nlmsg_seq != seq) return "badseq";
-    struct nlmsgerr *e = NLMSG_DATA(h);
-    return e->error == 0 ? "ack" : "refused";
+    return h->nlmsg_seq == seq ? "answered" : "badseq";
 }
 
-/* ...and the ack rewrite is keyed on the same gathered message: a request
- * whose header straddles segments has to be recognised as the reconfiguring
- * request it is, or the kernel's refusal is passed through where the guest
- * whose namespace was faked is owed an ack. Read from the first segment
- * alone, an eight-byte one was too short to hold a header and was not
- * recognised at all. */
+/* ...and so is a reconfiguring request whose header straddles segments. */
 static const char *split_ack(int fd, unsigned seq) {
     struct { struct nlmsghdr n; struct ifaddrmsg i; } r;
     struct iovec iov[2];
@@ -650,16 +631,12 @@ static const char *split_ack(int fd, unsigned seq) {
     mh.msg_iov = iov;
     mh.msg_iovlen = 2;
     if (sendmsg(fd, &mh, 0) != (ssize_t)r.n.nlmsg_len) return "sendfail";
-    return ack_reply(fd, seq);
+    return answer(fd, seq);
 }
 
-/* ...and the rewrite has to reach every face a request can be sent through. A
- * netlink socket needs no destination address, so busybox's `ip` configures an
- * interface with plain write(2) -- and writev(2) is the same message in a
- * vector. The substituted socket answers all four faces alike; the real one is
- * noted per send, and these two were not noted at all, so the same request
- * came back acked one way and refused the other. Sending it both ways is all
- * it took for a guest to tell the tiers apart. */
+/* ...and every face a request can be sent through answers it. A netlink socket
+ * needs no destination address, so busybox's `ip` configures an interface with
+ * plain write(2) -- and writev(2) is the same message in a vector. */
 static const char *plain_ack(int fd, unsigned seq, int vectored) {
     struct { struct nlmsghdr n; struct ifaddrmsg i; } r;
     struct iovec iov;
@@ -672,19 +649,17 @@ static const char *plain_ack(int fd, unsigned seq, int vectored) {
     } else if (write(fd, &r, r.n.nlmsg_len) != (ssize_t)r.n.nlmsg_len) {
         return "sendfail";
     }
-    return ack_reply(fd, seq);
+    return answer(fd, seq);
 }
 
 /* A second name for the socket IS the socket. dup(2), fcntl(F_DUPFD) and
  * dup3(2) hand out one, and everything the socket carries -- the reply a
- * request drew, the readiness that says so, the ack a faked namespace is owed
+ * request drew, the readiness that says so
  * -- belongs to the socket, not to the name it was asked through: a request
  * sent through one name is read back through another, and closing the
- * original leaves the copy whole. The emulator tracks both tiers by fd
- * number, so each name has to be registered; an untracked one sent its
- * request to the AF_UNIX stand-in itself (which refused a sockaddr_nl), and
- * on a real socket went unnoted, so the kernel's refusal came back where the
- * ack was owed. Every stage names itself on failure. */
+ * original leaves the copy whole. The emulator tracks a substituted socket
+ * by fd number, so each name has to be registered; an untracked one sent its
+ * request to the AF_UNIX stand-in itself (which refused a sockaddr_nl). Every stage names itself on failure. */
 static const char *dup_names(int fd) {
     static char out[64];
     const char *r;
@@ -693,8 +668,8 @@ static const char *dup_names(int fd) {
     if (d < 0) return "nodup";
     /* Asked through the copy, answered through the original. */
     if (!ask_ack(d, 1016)) { close(d); return "dup:sendfail"; }
-    r = ack_reply(fd, 1016);
-    if (strcmp(r, "ack") != 0) { snprintf(out, sizeof out, "dup:%s", r); close(d); return out; }
+    r = answer(fd, 1016);
+    if (strcmp(r, "answered") != 0) { snprintf(out, sizeof out, "dup:%s", r); close(d); return out; }
     /* A dump asked through the original is readiness on the copy. */
     ep = epoll_create1(EPOLL_CLOEXEC);
     if (ep < 0) { close(d); return "noepoll"; }
@@ -710,24 +685,23 @@ static const char *dup_names(int fd) {
         close(d);
         return out;
     }
-    /* The original closed: the copy still holds the socket, and still owes
-     * the ack. Then the other two faces a second name comes through. */
+    /* The original closed: the copy still holds the socket. Then the other two faces a second name comes through. */
     close(fd);
     if (!ask_ack(d, 1018)) { close(d); return "orphan:sendfail"; }
-    r = ack_reply(d, 1018);
-    if (strcmp(r, "ack") != 0) { snprintf(out, sizeof out, "orphan:%s", r); close(d); return out; }
+    r = answer(d, 1018);
+    if (strcmp(r, "answered") != 0) { snprintf(out, sizeof out, "orphan:%s", r); close(d); return out; }
     int f = fcntl(d, F_DUPFD_CLOEXEC, 50);
     if (f < 0) { close(d); return "nofdupfd"; }
     if (!ask_ack(f, 1019)) { close(f); close(d); return "fdupfd:sendfail"; }
-    r = ack_reply(d, 1019);
+    r = answer(d, 1019);
     close(f);
-    if (strcmp(r, "ack") != 0) { snprintf(out, sizeof out, "fdupfd:%s", r); close(d); return out; }
+    if (strcmp(r, "answered") != 0) { snprintf(out, sizeof out, "fdupfd:%s", r); close(d); return out; }
     if (dup3(d, 60, 0) != 60) { close(d); return "nodup3"; }
     close(d);
     if (!ask_ack(60, 1020)) { close(60); return "dup3:sendfail"; }
-    r = ack_reply(60, 1020);
+    r = answer(60, 1020);
     close(60);
-    if (strcmp(r, "ack") != 0) { snprintf(out, sizeof out, "dup3:%s", r); return out; }
+    if (strcmp(r, "answered") != 0) { snprintf(out, sizeof out, "dup3:%s", r); return out; }
     return "ok";
 }
 
@@ -735,8 +709,8 @@ int main(void) {
     unsigned src_pid;
     int fd = nl_open();
     if (fd < 0) {   /* no real netlink here: the AF_UNIX fallback answers */
-        printf("empty=skip\nself=skip\npeer=skip\nno_netns=skip\nunshare=1\n"
-               "after_netns=skip\nsrc=skip\nquery=skip\nwrdump=skip\nready=skip\n"
+        printf("empty=skip\nself=skip\npeer=skip\nnewaddr=skip\n"
+               "src=skip\nquery=skip\nwrdump=skip\nready=skip\n"
                "frame=skip\nmmsg=skip\nfault=skip\nsendfault=skip\n"
                "addrfault=skip\nzerolen=skip\nsplit=skip\nsplitack=skip\nwrack=skip\nwvack=skip\ndup=skip\n");
         return 0;
@@ -748,25 +722,9 @@ int main(void) {
     printf("self=%s\n", sockname(fd));
     printf("peer=%s\n", peername(fd));
 
-    /* Before any unshare: a refusal must reach the caller untouched. The host
-     * may legitimately allow this (running as root), so accept either, but
-     * never an ack that the emulator invented -- that is the bug this guards. */
-    const char *before = newaddr_roundtrip(fd, 1001, &src_pid);
-    printf("no_netns=%s\n", strcmp(before, "ack") == 0 ? "acked" : "passed-through");
-    close(fd);
-
-    printf("unshare=%d\n", unshare(CLONE_NEWNET) == 0);
-
-    /* After the faked unshare, the same refusal must come back as an ack. */
-    fd = nl_open();
-    if (fd < 0) {
-        printf("after_netns=skip\nsrc=skip\nquery=skip\nwrdump=skip\nready=skip\n"
-               "frame=skip\nmmsg=skip\nfault=skip\nsendfault=skip\n"
-               "addrfault=skip\nzerolen=skip\nsplit=skip\nsplitack=skip\nwrack=skip\nwvack=skip\ndup=skip\n");
-        return 0;
-    }
-    const char *after = newaddr_roundtrip(fd, 1002, &src_pid);
-    printf("after_netns=%s\n", strcmp(after, "ack") == 0 ? "ack" : after);
+    /* The kernel's refusal reaches the caller as it is; the substitute acks
+     * every request (see the suite, which knows the tier). */
+    printf("newaddr=%s\n", newaddr_roundtrip(fd, 1001, &src_pid));
     /* The reply comes from the kernel, which owns port id 0. Callers rely on
      * it: glibc's __netlink_request() discards a buffer whose source claims a
      * port id of its own, then reads on for a reply already delivered. */
@@ -774,7 +732,7 @@ int main(void) {
                        src_pid == (unsigned)-1 ? "noaddr" : "self");
 
     /* A query (RTM_GET*) is not a reconfiguration: it must still deliver real
-     * data from the host's namespace, not a synthesised ack. */
+     * data, not a synthesised ack. */
     struct { struct nlmsghdr n; struct ifaddrmsg i; } q;
     struct sockaddr_nl snl;
     char buf[8192];

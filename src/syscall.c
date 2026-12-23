@@ -417,8 +417,8 @@ static const u16 quiet_enosys[] = {
     G_NR_process_madvise, G_NR_membarrier /* handled, listed for symmetry */,
     G_NR_futex_wake, G_NR_futex_wait, G_NR_futex_requeue,
     /* mount / namespaces (mount/umount2/chroot are emulated in sys_file.c —
-     * bind mounts and guest re-root; unshare/setns fake success in sys_proc.c
-     * — so they are handled, not ENOSYS'd) */
+     * bind mounts and guest re-root; unshare/setns answer in sys_proc.c —
+     * so they are handled, not ENOSYS'd) */
     G_NR_open_tree, G_NR_move_mount, G_NR_fsopen, G_NR_fsconfig,
     G_NR_fsmount, G_NR_fspick, G_NR_mount_setattr,
     /* privileged / system-global */

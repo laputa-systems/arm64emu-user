@@ -64,7 +64,6 @@ enum {
     PF_CMDLINE, PF_MAPS, PF_MOUNTS, PF_MOUNTINFO,
     PF_LOADAVG, PF_UPTIME, PF_VERSION, PF_STAT,
     PF_ENVIRON, PF_MOUNTSTATS, PF_AUXV,
-    PF_UIDMAP, PF_GIDMAP, PF_SETGROUPS,
     PF_OVERFLOWID, PF_STATUS, PF_LIMITS, PF_STATM, PF_PIDSTAT, PF_CPUINFO,
     PF_LOCKS, PF_PERS, PF_SYSCALL,
     PF_SNAPSHOT,   /* an open-time snapshot with no refresh of its own */
@@ -773,273 +772,15 @@ static void put_stat(int fd, struct Machine *m) {
             (long long)(time(NULL) - ts.tv_sec), getpid());
 }
 
-/* ---- id maps of a faked user namespace ----
- *
- * A guest that thinks it unshared CLONE_NEWUSER writes uid_map, gid_map and
- * setgroups exactly once and expects the values back; the host files describe
- * the *initial* namespace, whose map is fixed, so a real write is refused
- * (bubblewrap dies with "setting up uid map"). These three are therefore
- * synthesized whenever the namespace was faked, and pass through untouched
- * otherwise -- outside the fiction the host file is the truthful answer. The
- * recorded maps are reported, not applied: they change no id the guest sees
- * (that is what --fake-id does).
- *
- * Both spellings are served, because both are used: /proc/self/... by a guest
- * that maps its own ids, and /proc/<child>/... by a parent doing it on the
- * child's behalf -- the usual arrangement, since a process that just unshared
- * generally has no privilege to map anything itself. Cross-process means the
- * maps cannot live in the writer's Machine, so they live in the shared PID
- * registry (proctab.c) and Machine only backs the case where the registry has
- * no answer: no slot for the pid, or a table that degraded off entirely. */
-
-/* Registry-side name for a PF_UIDMAP / PF_GIDMAP kind. */
-static int pt_idmap_kind(int kind) {
-    return kind == PF_UIDMAP ? PT_IDMAP_UID : PT_IDMAP_GID;
-}
-
-/* The kernel's read-back form, one line an extent (uid_m_show). */
-static void put_extents(int fd, const IdExtent *e, u32 n) {
-    char line[40];
-    for (u32 i = 0; i < n; i++) {
-        int k = snprintf(line, sizeof line, "%10u %10u %10u\n",
-                         e[i].first, e[i].lower_first, e[i].count);
-        ssize_t w = write(fd, line, (size_t)k);
-        (void)w;
-    }
-}
-
-/* `pid` is the process whose namespace this is: 0 means our own.
- *
- * Whichever side holds a value wins, rather than the registry unconditionally.
- * The two only ever disagree by one being empty -- a namespace the registry
- * never got a slot for lives in Machine alone, and maps written for us by
- * somebody else reach the registry alone -- so preferring the side that has an
- * answer is what makes a degraded registry cost nothing. */
-static void put_idmap(int fd, struct Machine *m, int kind, s32 pid) {
-    if (!pid) pid = (s32)getpid();
-    int self = pid == (s32)getpid();
-    if (kind == PF_SETGROUPS) {
-        /* "deny" is a one-way latch, so either side holding it decides. */
-        int rdeny = 0;
-        int reg = proctab_setgroups_read(pid, &rdeny);
-        if (!reg && !self) return;      /* only we can answer from Machine */
-        int deny = (reg && rdeny) || (self && m->setgroups_deny);
-        const char *s = deny ? "deny\n" : "allow\n";
-        ssize_t w = write(fd, s, strlen(s));
-        (void)w;
-        return;
-    }
-    IdExtent ext[IDMAP_EXTENTS];
-    u32 n = 0;
-    int reg = proctab_idmap_read(pid, pt_idmap_kind(kind), ext, &n);
-    if (!reg && !self) return;          /* only we can answer from Machine */
-    if (reg && n) { put_extents(fd, ext, n); return; }
-    if (kind == PF_UIDMAP) put_extents(fd, m->uid_map, m->uid_map_n);
-    else                   put_extents(fd, m->gid_map, m->gid_map_n);
-}
-
-/* A fork child taking over its parent's user namespace. Maps written *for* the
- * parent reached its registry record and nothing else -- a Machine is private,
- * so whoever wrote them had nowhere else to put them -- which leaves the copy
- * this child inherits empty. Pull them across at fork, so the Machine side is
- * complete: it is the whole answer for a child the registry could find no slot
- * for, and the registry's own copy of them is seeded separately (into the slot
- * reserved for this child before the fork, see proctab.c). */
-void procfs_idmap_inherit(struct Machine *m, s32 from) {
-    u32 n = 0;
-    if (!m->uid_map_set && proctab_idmap_read(from, PT_IDMAP_UID, m->uid_map, &n) && n) {
-        m->uid_map_n = (u16)n;
-        m->uid_map_set = 1;
-    }
-    if (!m->gid_map_set && proctab_idmap_read(from, PT_IDMAP_GID, m->gid_map, &n) && n) {
-        m->gid_map_n = (u16)n;
-        m->gid_map_set = 1;
-    }
-    int deny = 0;
-    if (proctab_setgroups_read(from, &deny) && deny) {
-        m->setgroups_deny = 1;   /* a one-way latch: only ever pulled forward */
-    }
-}
-
-/* The kernel's isspace(): what skip_spaces() steps over and what may follow
- * a field. */
-static int ksp(char ch) {
-    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\v' || ch == '\f' || ch == '\r';
-}
-
-/* Parse one written map exactly as map_write does (kernel/user_namespace.c):
- * the buffer is a string (a NUL ends it; a line is up to a newline, and a
- * line there is nothing on is an error, not a blank to skip); each of the
- * three fields is a decimal simple_strtoul() -- no sign, no radix prefix,
- * and no overflow error either: the value lands in a u32, so it is the
- * number modulo 2^32, which is why the fields are accumulated in one -- with
- * whitespace after the first two and nothing but whitespace after the third;
- * a first or lower_first of -1 is refused, so is a count of zero or one that
- * carries either range past 2^32, and so is an extent whose upper or lower
- * range meets an earlier extent's; the kernel holds at most IDMAP_EXTENTS,
- * and an empty map is no map. Returns the extent count, or -EINVAL.
- *
- * It used to accumulate in an unsigned long and refuse anything past
- * 0xffffffff -- a value the kernel wraps -- which on an ILP32 host could not
- * even be reached, so the two hosts disagreed with each other and both with
- * the kernel; and it skipped blank lines, took no notice of a wrapping or
- * overlapping extent, and held seven extents' worth of text. */
-static int idmap_parse(const u8 *in, size_t len, IdExtent *out) {
-    size_t i = 0, end = len;
-    for (size_t k = 0; k < len; k++) if (!in[k]) { end = k; break; }   /* memdup_user_nul */
-    int n = 0;
-    for (;;) {
-        /* Find the end of this line. A newline that ends the buffer ends the
-         * loop after this line; one followed by more text starts another. */
-        size_t eol = i;
-        while (eol < end && in[eol] != '\n') eol++;
-        int more = eol < end && eol + 1 < end;
-        u32 v[3];
-        for (int f = 0; f < 3; f++) {
-            while (i < eol && ksp((char)in[i])) i++;
-            if (i >= eol || in[i] < '0' || in[i] > '9') return -EINVAL;
-            u32 acc = 0;
-            while (i < eol && in[i] >= '0' && in[i] <= '9')
-                acc = acc * 10u + (u32)(in[i++] - '0');
-            v[f] = acc;
-            /* whitespace must follow the first two fields; the third may end
-             * the line */
-            if (f < 2 && !(i < eol && ksp((char)in[i]))) return -EINVAL;
-        }
-        while (i < eol && ksp((char)in[i])) i++;
-        if (i < eol) return -EINVAL;             /* trailing junk */
-        if (v[0] == 0xffffffffu || v[1] == 0xffffffffu) return -EINVAL;
-        if (v[0] + v[2] <= v[0]) return -EINVAL;   /* count 0, or the range wraps */
-        if (v[1] + v[2] <= v[1]) return -EINVAL;
-        u32 ulast = v[0] + v[2] - 1, llast = v[1] + v[2] - 1;
-        for (int k = 0; k < n; k++) {             /* mappings_overlap */
-            u32 pu = out[k].first, pl = out[k].lower_first;
-            u32 pulast = pu + out[k].count - 1, pllast = pl + out[k].count - 1;
-            if (pu <= ulast && pulast >= v[0]) return -EINVAL;
-            if (pl <= llast && pllast >= v[1]) return -EINVAL;
-        }
-        if (n + 1 == IDMAP_EXTENTS && more) return -EINVAL;
-        out[n].first = v[0]; out[n].lower_first = v[1]; out[n].count = v[2];
-        n++;
-        if (!more) break;
-        i = eol + 1;
-    }
-    return n;
-}
-
-/* write(2) landing on one of the three files. Enforces the kernel's one-shot
- * rules; returns 1 with *ret set (byte count or -errno) when it consumed the
- * write, 0 to let an ordinary fd take it. `off` is the explicit pwrite-family
- * offset or -1 for the fd's own position: the kernel only accepts a map write
- * at offset 0, and a write that landed in the backing memfd instead would be a
- * silent lie (unformatted on read-back, and the one-shot rule unapplied). */
 static int pf_find_locked(struct Machine *m, int fd);
-
-int procfs_pre_write(CPU *c, int fd, const u8 *head, size_t have, size_t len,
-                     s64 off, s64 *ret) {
-    struct Machine *m = c->m;
-    if (!m->pf_fds_count) return 0;   /* unlocked fast path; benign race */
-    EMU_LOCK(&pf_lock, EMU_LK_PF);
-    int i = pf_find_locked(m, fd);
-    if (i < 0) { EMU_UNLOCK(&pf_lock, EMU_LK_PF); return 0; }
-    int kind = m->pf_fds[i].kind, acc = m->pf_fds[i].acc;
-    s32 tpid = m->pf_fds[i].pid ? m->pf_fds[i].pid : (s32)getpid();
-    EMU_UNLOCK(&pf_lock, EMU_LK_PF);
-    /* The descriptor's mode, which the kernel checks before anything about
-     * the file (FMODE_WRITE in vfs_write): a view opened read-only takes no
-     * write. The memfd behind it would have -- a guest could rewrite its own
-     * /proc/self/maps, or set an id map through a descriptor it opened
-     * O_RDONLY, where a kernel answers EBADF. */
-    if (acc == O_RDONLY) { *ret = -EBADF; return 1; }
-    if (kind != PF_UIDMAP && kind != PF_GIDMAP && kind != PF_SETGROUPS) return 0;
-    if (off < 0) off = lseek(fd, 0, SEEK_CUR);
-    if (off != 0) { *ret = -EINVAL; return 1; }
-    /* Whose namespace this is decides where the state lives: the registry holds
-     * a faked one (that is what lets a parent write its child's maps), Machine
-     * only ever answers for us. The two are consulted together, for the reason
-     * put_idmap explains. A target the registry has forgotten, and that is not
-     * us, is a process that is gone. */
-    int self = tpid == (s32)getpid(), err = 0;
-    int reg = proctab_userns(tpid);
-    if (!reg && !self) { *ret = -ESRCH; return 1; }
-
-    if (kind == PF_SETGROUPS) {
-        /* proc_setgroups_write: fewer than 8 bytes, "allow" or "deny" and
-         * then nothing but whitespace (a NUL ends the buffer as it does the
-         * kernel's copy). "deny" holds only until gid_map is written -- the
-         * decision has been used by then -- and is never taken back: "allow"
-         * over it is EPERM, and is otherwise a no-op that succeeds, after
-         * gid_map too. A prefix ("denyx") used to pass, and "allow" after
-         * gid_map used to be refused. */
-        if (len >= 8) { *ret = -EINVAL; return 1; }
-        if (have < len) { *ret = -EFAULT; return 1; }   /* copy_from_user */
-        char kbuf[8];
-        memcpy(kbuf, head, len);
-        kbuf[len] = 0;
-        int deny;
-        size_t p;
-        if (!strncmp(kbuf, "deny", 4))       { deny = 1; p = 4; }
-        else if (!strncmp(kbuf, "allow", 5)) { deny = 0; p = 5; }
-        else { *ret = -EINVAL; return 1; }
-        while (kbuf[p] && ksp(kbuf[p])) p++;
-        if (kbuf[p]) { *ret = -EINVAL; return 1; }
-        if (self && (deny ? m->gid_map_set : m->setgroups_deny)) {
-            *ret = -EPERM;
-            return 1;
-        }
-        if (reg && proctab_setgroups_write(tpid, deny, &err)) {
-            /* Mirror our own writes into Machine so the fallback never
-             * contradicts the registry if the slot later goes away. */
-            if (!err && self && deny) m->setgroups_deny = 1;
-            *ret = err ? err : (s64)len;
-            return 1;
-        }
-        if (!self) { *ret = -ESRCH; return 1; }
-        if (deny) m->setgroups_deny = 1;
-        *ret = (s64)len;
-        return 1;
-    }
-    /* map_write's order: a write of a page or more is EINVAL before anything
-     * else is looked at; then one shot per map, tested before anything is
-     * parsed, so a second write is EPERM whatever it holds rather than
-     * EINVAL. The registry's own claim is what actually enforces the one
-     * shot; this only gets the errno right for the ordinary sequential case. */
-    if (len >= 4096) { *ret = -EINVAL; return 1; }
-    if (have < len) { *ret = -EFAULT; return 1; }       /* memdup_user_nul */
-    int written = self && (kind == PF_UIDMAP ? m->uid_map_set : m->gid_map_set);
-    if (reg && !written) {
-        IdExtent cur[IDMAP_EXTENTS];
-        u32 curn = 0;
-        proctab_idmap_read(tpid, pt_idmap_kind(kind), cur, &curn);
-        written = curn != 0;
-    }
-    if (written) { *ret = -EPERM; return 1; }
-    IdExtent ext[IDMAP_EXTENTS];
-    int n = idmap_parse(head, len, ext);
-    if (n < 0) { *ret = n; return 1; }
-    IdExtent *mine = kind == PF_UIDMAP ? m->uid_map : m->gid_map;
-    u16 *mine_n    = kind == PF_UIDMAP ? &m->uid_map_n : &m->gid_map_n;
-    u8  *mine_set  = kind == PF_UIDMAP ? &m->uid_map_set : &m->gid_map_set;
-    if (reg && proctab_idmap_write(tpid, pt_idmap_kind(kind), ext, (u32)n, &err)) {
-        if (!err && self) {
-            memcpy(mine, ext, (size_t)n * sizeof *ext); *mine_n = (u16)n; *mine_set = 1;
-        }
-        *ret = err ? err : (s64)len;
-        return 1;
-    }
-    if (!self) { *ret = -ESRCH; return 1; }
-    memcpy(mine, ext, (size_t)n * sizeof *ext); *mine_n = (u16)n; *mine_set = 1;
-    *ret = (s64)len;
-    return 1;
-}
 
 /* Track an open fd of a time-varying file for refresh-on-rewind. The memfd
  * inode is recorded so a stale entry (fd number reused after a close this
  * table missed: execve's CLOEXEC sweep) is detected and dropped instead of
  * clobbering an innocent file. Returns 0, or -ENOMEM when the table could not
- * grow -- the caller then withholds the descriptor, since an untracked
- * written-through file is a silent lie (its writes land in the memfd). */
-static int pf_track(struct Machine *m, int fd, int kind, s32 pid, int self, int acc) {
+ * grow -- the caller then withholds the descriptor, since an untracked view
+ * would take the guest's writes. */
+static int pf_track(struct Machine *m, int fd, int kind, s32 pid, int self) {
     struct stat st;
     if (fstat(fd, &st) != 0) return -errno;
     int r = 0;
@@ -1052,7 +793,6 @@ static int pf_track(struct Machine *m, int fd, int kind, s32 pid, int self, int 
         t[m->pf_fds_count].fd = fd;
         t[m->pf_fds_count].kind = (u8)kind;
         t[m->pf_fds_count].self = (u8)self;
-        t[m->pf_fds_count].acc = (u8)(acc & O_ACCMODE);
         t[m->pf_fds_count].pid = pid;
         t[m->pf_fds_count].dev = (u64)st.st_dev;
         t[m->pf_fds_count].ino = (u64)st.st_ino;
@@ -1068,12 +808,10 @@ static int pf_track(struct Machine *m, int fd, int kind, s32 pid, int self, int 
 static __thread int *pf_probe;
 
 /* Hand a built view to the guest: rewound, CLOEXEC as asked, and tracked --
- * every one of them, since the tracking is what enforces the access mode the
- * guest opened it in (the memfd is O_RDWR). A view the table cannot take is
- * withheld with ENOMEM rather than handed out unenforced: a read-only file
- * that takes writes, or a written-through one whose writes land in the memfd,
- * would be a silent lie either way. Sets *ret and returns 1, as procfs_open's
- * callers expect. (Under pf_probe, *ret is 0 and the view is dropped.) */
+ * every one of them, since the tracking is what keeps it read-only (the memfd
+ * is O_RDWR). A view the table cannot take is withheld with ENOMEM rather than
+ * handed out as a read-only file that takes writes. Sets *ret and returns 1, as
+ * procfs_open's callers expect. (Under pf_probe, *ret is 0 and the view is dropped.) */
 static int pf_hand(struct Machine *m, int fd, int kind, s32 pid, int self,
                    int gflags, s64 *ret) {
     if (pf_probe) {   /* procfs_stat_fallback: classified, nothing handed over */
@@ -1084,7 +822,7 @@ static int pf_hand(struct Machine *m, int fd, int kind, s32 pid, int self,
     }
     lseek(fd, 0, SEEK_SET);
     if (!(gflags & O_CLOEXEC)) fcntl(fd, F_SETFD, 0);   /* guest didn't ask */
-    if (pf_track(m, fd, kind, pid, self, gflags) < 0) {
+    if (pf_track(m, fd, kind, pid, self) < 0) {
         fdheld_close(fd);
         *ret = -ENOMEM;
         return 1;
@@ -1094,11 +832,10 @@ static int pf_hand(struct Machine *m, int fd, int kind, s32 pid, int self,
 }
 
 /* The kinds regenerated on a rewind (procfs_pre_read). The rest are
- * open-time snapshots, tracked for their access mode alone. */
+ * open-time snapshots, tracked only to be kept read-only. */
 static int pf_refreshes(int kind) {
     switch (kind) {
     case PF_LOADAVG: case PF_UPTIME: case PF_STAT: case PF_LIMITS: case PF_LOCKS:
-    case PF_UIDMAP: case PF_GIDMAP: case PF_SETGROUPS:
     case PF_STATUS: case PF_STATM: case PF_PIDSTAT: case PF_PERS: case PF_SYSCALL:
         return 1;
     default:
@@ -1123,11 +860,10 @@ static int pf_find_locked(struct Machine *m, int fd) {
     return i;
 }
 
-int procfs_fd_synth(struct Machine *m, int fd, int *acc) {
+int procfs_fd_synth(struct Machine *m, int fd) {
     if (!m->pf_fds_count) return 0;   /* unlocked fast path; benign race */
     EMU_LOCK(&pf_lock, EMU_LK_PF);
     int i = pf_find_locked(m, fd);
-    if (i >= 0 && acc) *acc = m->pf_fds[i].acc;
     EMU_UNLOCK(&pf_lock, EMU_LK_PF);
     return i >= 0;
 }
@@ -1138,8 +874,7 @@ int procfs_mmap_denied(struct Machine *m, int fd, int shared, int prot_write) {
     EMU_LOCK(&pf_lock, EMU_LK_PF);
     int i = pf_find_locked(m, fd);
     if (i >= 0) {
-        int acc = m->pf_fds[i].acc;
-        if ((shared && prot_write && acc == O_RDONLY) || acc == O_WRONLY)
+        if (shared && prot_write)
             e = EACCES;   /* the mode, before the file is asked anything */
         else switch (m->pf_fds[i].kind) {
         case PF_LOADAVG: case PF_UPTIME: case PF_VERSION: case PF_CPUINFO:
@@ -1169,9 +904,7 @@ void procfs_unmark_fd(struct Machine *m, int fd) {
 /* A second name for a tracked file (dup, F_DUPFD, dup3). The entry is copied
  * whole: the two names share one open file description, so its identity, its
  * kind and whose file it is are the same -- and so is its offset, which is
- * what makes a rewind through either name refresh for both. A write of an id
- * map through the copy then reaches the namespace state exactly as one
- * through the original does, rather than the backing memfd. */
+ * what makes a rewind through either name refresh for both. */
 int procfs_track_dup(struct Machine *m, int oldfd, int newfd) {
     if (!m->pf_fds_count || oldfd == newfd) return 0;   /* unlocked fast path */
     int r = 0;
@@ -1324,7 +1057,6 @@ static int pers_host_readable(const char *canon) {
 
 int procfs_pre_read(CPU *c, int fd, s64 off, s64 *ret) {
     struct Machine *m = c->m;
-    int refused = 0;
     s64 gone = 0;
     if (!m->pf_fds_count) return 0;   /* unlocked fast path; benign race */
     EMU_LOCK(&pf_lock, EMU_LK_PF);
@@ -1334,9 +1066,6 @@ int procfs_pre_read(CPU *c, int fd, s64 off, s64 *ret) {
      * whatever the guest opened next. */
     int i = pf_find_locked(m, fd);
     if (i < 0) goto out;
-    /* A view opened write-only (an id map about to be written) is not for
-     * reading: EBADF, as vfs_read answers for the kernel's own file. */
-    if (m->pf_fds[i].acc == O_WRONLY) { refused = 1; goto out; }
     if (!pf_refreshes(m->pf_fds[i].kind)) goto out;   /* an open-time snapshot */
     if (off < 0) off = lseek(fd, 0, SEEK_CUR);
     if (off != 0) goto out;   /* mid-file: keep the current snapshot */
@@ -1352,11 +1081,6 @@ int procfs_pre_read(CPU *c, int fd, s64 off, s64 *ret) {
         break;
     }
     case PF_LOCKS:   put_locks(fd);     break;   /* locks come and go */
-    /* Re-read after a write must show what was written -- by us or, for a
-     * child's namespace, by whoever set it up. */
-    case PF_UIDMAP: case PF_GIDMAP: case PF_SETGROUPS:
-        put_idmap(fd, m, m->pf_fds[i].kind, m->pf_fds[i].pid);
-        break;
     /* The rewritten lines (TracerPid, Seccomp, the signal masks) change over a
      * process's life, so a re-read must go back to the host file. The tid the
      * open resolved names it directly -- /proc/<tid> works for a non-leader
@@ -1407,7 +1131,6 @@ int procfs_pre_read(CPU *c, int fd, s64 off, s64 *ret) {
     lseek(fd, 0, SEEK_SET);
 out:
     EMU_UNLOCK(&pf_lock, EMU_LK_PF);
-    if (refused) { *ret = -EBADF; return 1; }
     if (gone) { *ret = gone; return 1; }
     return 0;
 }
@@ -2258,31 +1981,6 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret) {
         return 1;
     }
 
-    /* /proc/<pid>/{uid_map,gid_map,setgroups} of ANOTHER guest process. This is
-     * how a user namespace is normally set up: the child unshares and waits,
-     * the PARENT writes its maps -- a process that just unshared has no
-     * privilege to map ids into the namespace it came from. Left to the host
-     * these writes are refused (they name the initial namespace, whose map is
-     * fixed), which is exactly the failure the self spelling was synthesized to
-     * avoid. Answered for a process whose faked namespace the registry knows
-     * about; for anything else the host file, describing the real initial
-     * namespace, remains the truthful answer. */
-    s32 upid;
-    const char *utail = proc_other_tail(canon, &upid);
-    if (utail && upid != (s32)getpid() && proctab_userns(upid)) {
-        int k = !strcmp(utail, "uid_map")   ? PF_UIDMAP :
-                !strcmp(utail, "gid_map")   ? PF_GIDMAP :
-                !strcmp(utail, "setgroups") ? PF_SETGROUPS : -1;
-        if (k >= 0) {
-            if (gflags & G_O_DIRECTORY) { *ret = -ENOTDIR; return 1; }
-            int fd = synth_memfd();
-            if (fd < 0) { *ret = -ENOENT; return 1; }   /* deny, never the host file */
-            put_idmap(fd, m, k, upid);
-            /* Written through, and re-read after (pf_hand tracks it). */
-            return pf_hand(m, fd, k, upid, 0, gflags, ret);
-        }
-    }
-
     /* /proc/<pid>/personality, every spelling (see put_pers). Not for writing:
      * the file is 0400 and has no write method, and the host's answer to a
      * write open is the one to give. */
@@ -2410,11 +2108,6 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret) {
         /* This process's; another guest's is answered above, from what it
          * published in the registry. */
         else if (!strcmp(tail, "limits"))     kind = PF_LIMITS;
-        /* Writable, and only while the guest believes it has a user namespace
-         * of its own -- otherwise the host files are the truthful answer. */
-        else if (m->fake_userns && !strcmp(tail, "uid_map"))   kind = PF_UIDMAP;
-        else if (m->fake_userns && !strcmp(tail, "gid_map"))   kind = PF_GIDMAP;
-        else if (m->fake_userns && !strcmp(tail, "setgroups")) kind = PF_SETGROUPS;
         /* The address-space files of THIS process. The deny above covered only
          * another guest's, and everything under /proc that is not synthesized
          * passes through -- so open("/proc/self/mem") handed the guest a
@@ -2450,9 +2143,8 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret) {
     } else {
         return 0;
     }
-    int writable = kind == PF_UIDMAP || kind == PF_GIDMAP || kind == PF_SETGROUPS;
-    if (!writable && (gflags & O_ACCMODE) != O_RDONLY) { *ret = -EACCES; return 1; }
-    if (gflags & G_O_DIRECTORY)                        { *ret = -ENOTDIR; return 1; }
+    if ((gflags & O_ACCMODE) != O_RDONLY) { *ret = -EACCES; return 1; }
+    if (gflags & G_O_DIRECTORY)           { *ret = -ENOTDIR; return 1; }
 
     int fd = synth_memfd();
     if (fd < 0) {
@@ -2503,12 +2195,10 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret) {
         put_limits(fd, tab);
         break;
     }
-    case PF_UIDMAP: case PF_GIDMAP: case PF_SETGROUPS:
-                        put_idmap(fd, m, kind, 0); break;
     }
     (void)wr;   /* memfd write: no short/failed writes short of ENOMEM */
-    /* Time-varying (refreshed on a rewind), written through, or a snapshot:
-     * tracked alike, for the access mode. */
+    /* Time-varying (refreshed on a rewind) or a snapshot: tracked alike, to be
+     * kept read-only. */
     return pf_hand(m, fd, kind, 0, 1, gflags, ret);
 }
 
@@ -2534,7 +2224,7 @@ static mode_t synth_mode(int kind) {
     switch (kind) {
     case PF_ENVIRON: case PF_AUXV: case PF_PERS: case PF_MOUNTSTATS: case PF_SYSCALL:
         return 0400;
-    case PF_UIDMAP: case PF_GIDMAP: case PF_SETGROUPS: case PF_OVERFLOWID:
+    case PF_OVERFLOWID:
         return 0644;
     default:
         return 0444;

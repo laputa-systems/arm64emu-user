@@ -88,26 +88,11 @@ struct ProcEnt {
     char exe[PROCTAB_PATH];      /* canonical guest exe path */
     char cwd[PROCTAB_PATH];      /* canonical guest cwd */
 
-    /* Faked user namespace: which process asked for one, and the id maps of
-     * "its" namespace (sys_procfs.c). Unlike everything above these are written
-     * by OTHER processes too -- the standard setup has the parent write the
-     * child's maps while the child waits -- so they sit outside the owner-only
-     * seqlock and carry their own publication order: text first, length last
-     * (release), and a CAS on *_claim for the kernel's write-once rule. Nothing
-     * here is ever rewritten once published, so a reader needs no retry. */
-    u8  userns;                  /* the owner faked CLONE_NEWUSER */
-    u8  sg_deny;                 /* setgroups: "deny" latched */
-    u8  uid_claim, gid_claim;    /* the single allowed write, CAS-claimed */
-    u32 uid_n, gid_n;            /* extents held, published AFTER them */
-    IdExtent uid_map[IDMAP_EXTENTS];   /* as validated, 0 extents until written */
-    IdExtent gid_map[IDMAP_EXTENTS];
-
     /* seccomp mode + installed filter count of the owner, for another process
-     * reading its /proc/<pid>/status (sys_procfs.c). Outside the seqlock like
-     * the maps above, but written only by the owner -- and unlike them it is
-     * not one-shot: a filter can be installed at any point in a process's life.
-     * One word, stored and loaded atomically, so a reader always sees a mode
-     * and a count that were true together. */
+     * reading its /proc/<pid>/status (sys_procfs.c). Outside the seqlock:
+     * a filter can be installed at any point in a process's life. One word,
+     * stored and loaded atomically, so a reader always sees a mode and a count
+     * that were true together. */
     u32 seccomp;                 /* mode << 16 | filter count */
 
     /* The owner's guest signal dispositions, for another process reading its
@@ -366,7 +351,7 @@ static u64 starttime_read(const char *path) {
  * often enough to matter, while every other process reading that same pid gets
  * the kernel's. A guest process therefore registered a value no reader could
  * reproduce: proctab_get called the entry stale, /proc/<pid>/{exe,cwd} answered
- * ENOENT for a running process, and re-registration cleared id maps it should
+ * ENOENT for a running process, and re-registration cleared what it should
  * have kept. Reproduced ~10% of runs on an armhf emulator under qemu-arm.
  *
  * The task/ spelling is not intercepted, and on a real kernel it is the very
@@ -425,8 +410,8 @@ static int proctab_open_shared(const char *rootfs_key, size_t size) {
      * owner's slot, kept until it is reaped; v13 the owner's real uid, and
      * the reaped ones past the slots; v14 its SIGCHLD disposition; v15
      * the real parent's view of its job control, and the slots ever used;
-     * v16 the signal of its host stop.) */
-    snprintf(path, sizeof path, "%s/arm64chroot-proctab.v16.%u.%08x",
+     * v16 the signal of its host stop; v17 without v4's id maps.) */
+    snprintf(path, sizeof path, "%s/arm64chroot-proctab.v17.%u.%08x",
              dir, (unsigned)getuid(), fnv1a32(rootfs_key));
     /* The name is fixed by design -- every invocation of this rootfs has to
      * find the same file -- and shared_dir's candidates (/dev/shm, /tmp) are
@@ -487,9 +472,9 @@ static socklen_t broker_addr(struct sockaddr_un *a, u32 key_hash, u64 session) {
     a->sun_family = AF_UNIX;
     /* a->sun_path[0] stays NUL (abstract); the name follows from index 1. */
     int n = session
-        ? snprintf(a->sun_path + 1, sizeof a->sun_path - 1, "a64ipc.v16.%u.s%016llx",
+        ? snprintf(a->sun_path + 1, sizeof a->sun_path - 1, "a64ipc.v17.%u.s%016llx",
                    (unsigned)getuid(), (unsigned long long)session)
-        : snprintf(a->sun_path + 1, sizeof a->sun_path - 1, "a64ipc.v16.%u.%08x",
+        : snprintf(a->sun_path + 1, sizeof a->sun_path - 1, "a64ipc.v17.%u.%08x",
                    (unsigned)getuid(), key_hash);
     return (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + n);
 }
@@ -2718,9 +2703,8 @@ static struct ProcEnt *g_mem_ent;
  * before the fork, where nothing else can be looking at it. The point is that
  * the CHILD then knows its slot the instant it starts: its entry is published
  * by its parent, which runs concurrently with it, and a child that needs the
- * entry first (unshare(CLONE_NEWUSER), whose namespace has to be recorded
- * somewhere its parent can write to) would otherwise have to guess how long to
- * wait, or race the parent for a free slot and end up with two. Returns a slot
+ * entry first would otherwise have to guess how long to wait, or race the
+ * parent for a free slot and end up with two. Returns a slot
  * index, or -1 when the table is full (callers fall back to searching). */
 int proctab_reserve(void) {
     if (!g_tab) return -1;
@@ -2754,10 +2738,6 @@ int proctab_reserve(void) {
          * which would invert its parity for the whole life of the new entry. */
         __atomic_store_n(&e->seq, 0, __ATOMIC_RELAXED);
         e->start = 0;
-        __atomic_store_n(&e->userns, 0, __ATOMIC_RELAXED);
-        e->sg_deny = e->uid_claim = e->gid_claim = 0;
-        __atomic_store_n(&e->uid_n, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->gid_n, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&e->seccomp, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&e->nforeign, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&e->pers_main, 0, __ATOMIC_RELAXED);
@@ -2816,7 +2796,7 @@ void proctab_register_at(int rsv, s32 pid, const char *cmd, u32 len,
     int slot = -1, claimed = 0, reserved = 0;
     /* The slot reserved for this pid before it was forked, if there is one:
      * already cleared, already exclusively ours, and possibly already carrying
-     * a namespace the child recorded in it -- so nothing below may clear it. */
+     * what the child recorded in it -- so nothing below may clear it. */
     if (rsv >= 0 && rsv < g_tab_n &&
         __atomic_load_n(&g_tab[rsv].pid, __ATOMIC_ACQUIRE) == PT_RESERVED) {
         slot = rsv; reserved = 1;
@@ -2837,7 +2817,7 @@ void proctab_register_at(int rsv, s32 pid, const char *cmd, u32 len,
      * (they all want a positive pid, and the free-slot CAS wants 0), so the
      * entry stays invisible until it is built. Published straight away, it
      * would be visible for the few instructions up to the clear below -- long
-     * enough for the process it is FOR to find it, record a namespace in it,
+     * enough for the process it is FOR to find it, record something in it,
      * and have that clear wipe it out again. */
     if (slot < 0)
         for (int i = 0; i < g_tab_n; i++) {
@@ -2873,14 +2853,12 @@ void proctab_register_at(int rsv, s32 pid, const char *cmd, u32 len,
      * every reader either spins out on a permanently odd counter or takes a
      * half-written payload for a stable one. */
     if (claimed) __atomic_store_n(&e->seq, 0, __ATOMIC_RELAXED);
-    /* Likewise the id-map sub-record, which lives outside the seqlock: a new
-     * process must not inherit the previous owner's namespace. The slot is the
-     * same process only when its starttime still matches -- an execve
-     * re-registering, which keeps the user namespace, and which is also how a
-     * parent's already-seeded maps for a child survive the child's own exec. A
-     * slot left by a dead process (a missed unregister, then PID reuse) is as
-     * fresh as one just claimed. So is the siginfo inbox, which an execve
-     * keeps, as the kernel keeps what is pending across one. */
+    /* Likewise the siginfo inbox and the job control state, below, which live
+     * outside the seqlock: a new process must not inherit the previous owner's.
+     * The slot is the same process only when its starttime still matches -- an
+     * execve re-registering, which keeps them, as the kernel keeps what is
+     * pending across one. A slot left by a dead process (a missed unregister,
+     * then PID reuse) is as fresh as one just claimed. */
     /* Whose signals it sends: ours, registering ourselves; registering a
      * child, the ids it forked with -- which a reservation already holds,
      * and which the child may have changed since it began to run. */
@@ -2892,10 +2870,6 @@ void proctab_register_at(int rsv, s32 pid, const char *cmd, u32 len,
     if (claimed || (!reserved && e->start != start)) {
         carry_clear(e);
         jc_clear(e);
-        __atomic_store_n(&e->userns, 0, __ATOMIC_RELAXED);
-        e->sg_deny = e->uid_claim = e->gid_claim = 0;
-        __atomic_store_n(&e->uid_n, 0, __ATOMIC_RELAXED);
-        __atomic_store_n(&e->gid_n, 0, __ATOMIC_RELAXED);
     }
     /* fetch_add, not load+store: two threads of one guest process can reach a
      * writer at once (a concurrent chdir via proctab_set_cwd), and a lost
@@ -3313,19 +3287,6 @@ int proctab_cmdline(s32 pid, char *out, u32 *len) {
     return 1;
 }
 
-/* ---- id maps of a faked user namespace ----------------------------------
- *
- * These live here rather than in struct Machine because the standard way to set
- * a user namespace up is for the PARENT to write the child's maps -- a process
- * that unshared CLONE_NEWUSER usually cannot map anything itself -- and one
- * emulator process cannot reach another's Machine. sys_procfs.c serves the
- * three files out of whichever answers: this record when the namespace was
- * recorded here, the caller's own Machine otherwise (no slot, or a table that
- * degraded off entirely -- and then only for the caller itself).
- *
- * Concurrency: see the sub-record's declaration. The writes are one-shot and
- * the entry's owner never touches these fields, so no seqlock is involved. */
-
 static struct ProcEnt *entry_of(s32 pid) {
     if (!g_tab || pid <= 0) return NULL;
     for (int i = 0, n = slots_used(); i < n; i++)
@@ -3336,8 +3297,7 @@ static struct ProcEnt *entry_of(s32 pid) {
 /* Our own entry, which may still be the reservation our parent made rather than
  * a published slot -- it publishes that concurrently with us running, so a
  * search by pid can miss it. Reaching it anyway is the point of the
- * reservation: a process that unshares the moment it starts can still record
- * the namespace where its parent will look to write its maps. */
+ * reservation. */
 /* sig_tls_prewarm's share (signal.c): the capture handler charges a reap of
  * its own (helper_charge), whose publication looks our slot up. */
 void proctab_tls_prewarm(void) { (void)*(volatile int *)&g_own_slot; }
@@ -3569,114 +3529,6 @@ static struct ProcEnt *resolve_entry(s32 pid) {
     return pid == (s32)getpid() ? own_entry() : entry_of(pid);
 }
 
-/* Record that we have a brand-new (empty) faked user namespace: unshare(2). */
-void proctab_userns_fresh(s32 pid) {
-    struct ProcEnt *e = resolve_entry(pid);
-    if (!e) return;   /* table full: Machine answers, for us alone */
-    e->sg_deny = e->uid_claim = e->gid_claim = 0;
-    __atomic_store_n(&e->uid_n, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&e->gid_n, 0, __ATOMIC_RELAXED);
-    __atomic_store_n(&e->userns, 1, __ATOMIC_RELEASE);   /* last: gates readers */
-}
-
-/* Seed the user namespace of a process about to be forked into the slot
- * reserved for it: `fresh` if it asked for CLONE_NEWUSER, otherwise a copy of
- * ours, maps and all, exactly as it will inherit the Machine copy.
- *
- * Before the fork on purpose. Afterwards the child is the only writer of its
- * own record -- its own unshare -- and parent and child have no ordering
- * between them, so a seed running late would hand a child that has just
- * unshared the namespace it left. Here the slot is reserved and the child does
- * not exist, so nothing can be looking: plain stores, no publication order. */
-void proctab_userns_seed(int slot, int fresh) {
-    if (!g_tab || slot < 0 || slot >= g_tab_n) return;
-    struct ProcEnt *e = &g_tab[slot];   /* cleared by proctab_reserve */
-    if (fresh) { e->userns = 1; return; }
-    struct ProcEnt *p = own_entry();
-    if (!p || !__atomic_load_n(&p->userns, __ATOMIC_ACQUIRE)) return;
-    u32 un = __atomic_load_n(&p->uid_n, __ATOMIC_ACQUIRE);
-    u32 gn = __atomic_load_n(&p->gid_n, __ATOMIC_ACQUIRE);
-    if (un > IDMAP_EXTENTS) un = IDMAP_EXTENTS;
-    if (gn > IDMAP_EXTENTS) gn = IDMAP_EXTENTS;
-    if (un) memcpy(e->uid_map, p->uid_map, un * sizeof *e->uid_map);
-    if (gn) memcpy(e->gid_map, p->gid_map, gn * sizeof *e->gid_map);
-    e->sg_deny = __atomic_load_n(&p->sg_deny, __ATOMIC_ACQUIRE);
-    e->uid_claim = un ? 1 : 0;   /* an inherited map is already written */
-    e->gid_claim = gn ? 1 : 0;
-    e->uid_n = un;
-    e->gid_n = gn;
-    e->userns = 1;
-}
-
-/* Does `pid` have a faked user namespace recorded here? */
-int proctab_userns(s32 pid) {
-    struct ProcEnt *e = resolve_entry(pid);
-    return e && __atomic_load_n(&e->userns, __ATOMIC_ACQUIRE);
-}
-
-/* Read one of the two maps of `pid` into `out` (IDMAP_EXTENTS of room).
- * Returns 1 when this record answered (`*n` set, possibly 0 for a map nobody
- * has written), 0 to leave the caller with its own Machine state. */
-int proctab_idmap_read(s32 pid, int kind, IdExtent *out, u32 *n) {
-    *n = 0;
-    struct ProcEnt *e = resolve_entry(pid);
-    if (!e || !__atomic_load_n(&e->userns, __ATOMIC_ACQUIRE)) return 0;
-    int uid = kind == PT_IDMAP_UID;
-    u32 k = __atomic_load_n(uid ? &e->uid_n : &e->gid_n, __ATOMIC_ACQUIRE);
-    if (k > IDMAP_EXTENTS) k = IDMAP_EXTENTS;   /* a foreign build's value: clamp */
-    if (k) memcpy(out, uid ? e->uid_map : e->gid_map, k * sizeof *out);
-    *n = k;
-    return 1;
-}
-
-/* Write one map of `pid`: `ext` are the extents the caller already validated.
- * Returns 1 when this record took the write, with *err 0 or the errno the
- * kernel's ordering rules call for; 0 to leave the caller with its own
- * Machine state. */
-int proctab_idmap_write(s32 pid, int kind, const IdExtent *ext, u32 n, int *err) {
-    struct ProcEnt *e = resolve_entry(pid);
-    if (!e || !__atomic_load_n(&e->userns, __ATOMIC_ACQUIRE)) return 0;
-    *err = 0;
-    int uid = kind == PT_IDMAP_UID;
-    u8 expect = 0;
-    if (!__atomic_compare_exchange_n(uid ? &e->uid_claim : &e->gid_claim,
-                                     &expect, 1, false,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        *err = -EPERM;   /* the kernel's one successful write per map */
-        return 1;
-    }
-    if (n > IDMAP_EXTENTS) n = IDMAP_EXTENTS;
-    if (n) memcpy(uid ? e->uid_map : e->gid_map, ext, n * sizeof *ext);
-    /* Count last, so a reader that sees it takes extents already in place. */
-    __atomic_store_n(uid ? &e->uid_n : &e->gid_n, n, __ATOMIC_RELEASE);
-    return 1;
-}
-
-/* The setgroups latch of `pid`: never empty, the kernel always reports one
- * word or the other. */
-int proctab_setgroups_read(s32 pid, int *deny) {
-    struct ProcEnt *e = resolve_entry(pid);
-    if (!e || !__atomic_load_n(&e->userns, __ATOMIC_ACQUIRE)) return 0;
-    *deny = __atomic_load_n(&e->sg_deny, __ATOMIC_ACQUIRE) != 0;
-    return 1;
-}
-
-/* "deny" is settable only until gid_map is written (the decision has been
- * used by then); "allow" is refused once "deny" stands, and is otherwise a
- * no-op that succeeds -- after gid_map too, which used to be refused here. */
-int proctab_setgroups_write(s32 pid, int deny, int *err) {
-    struct ProcEnt *e = resolve_entry(pid);
-    if (!e || !__atomic_load_n(&e->userns, __ATOMIC_ACQUIRE)) return 0;
-    *err = 0;
-    if (deny) {
-        if (__atomic_load_n(&e->gid_n, __ATOMIC_ACQUIRE)) *err = -EPERM;
-        else __atomic_store_n(&e->sg_deny, 1, __ATOMIC_RELEASE);
-    } else if (__atomic_load_n(&e->sg_deny, __ATOMIC_ACQUIRE)) {
-        *err = -EPERM;
-    }
-    return 1;
-}
-
 /* ---- seccomp state (see the sub-record's declaration) -------------------- */
 
 /* Publish our own mode + filter count. Called on every install, and once by a
@@ -3784,9 +3636,9 @@ void proctab_seccomp_set(u8 mode, u32 nfilters) {
 }
 
 /* Seed a reservation with the seccomp state the child is about to inherit --
- * the same pre-fork write, and for the same reason, as proctab_userns_seed.
- * The child republishes this itself once it runs, but "once it runs" is too
- * late: fork(2) hands the parent a pid whose /proc/<pid>/status the kernel
+ * written before the fork, while nothing can be looking at the slot. The child
+ * republishes this itself once it runs, but "once it runs" is too late: fork(2)
+ * hands the parent a pid whose /proc/<pid>/status the kernel
  * can answer IMMEDIATELY, seccomp lines included, and a reader that got
  * there first (the parent itself, or ps) saw the zeroed reservation and
  * reported an unfiltered child. Writing it here closes the window, because

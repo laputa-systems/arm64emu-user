@@ -812,7 +812,7 @@ its pages land in `RssFile` where a kernel would say `RssShmem` — `VmRSS` and
 
 Another guest process's sizes live in its own emulator's region list, which
 this one cannot see, so each process **publishes** its own into the shared PID
-registry (`ProcMem`, `proctab.c`) — the same place its cmdline, id maps and
+registry (`ProcMem`, `proctab.c`) — the same place its cmdline and
 seccomp state already go. `as_publish` does it from the four `mem.c` entry
 points that can change the region list, so no mapping path can forget to, and
 the fork path seeds the child's slot before the child exists (a parent can read

@@ -16,8 +16,8 @@ bool nl_host_blocks(void);
 /* Fake-netlink fd table. nl_mark_fd registers the stand-in socket() just
  * made: 0, or -ENOMEM when it could not be tracked -- and then the caller must
  * not hand the fd out, since an untracked stand-in is a bare AF_UNIX socket
- * to the guest. nl_track_dup adds a second name for a tracked socket (a real
- * NETLINK_ROUTE one included, for the ack rewrite below), same contract. */
+ * to the guest. nl_track_dup adds a second name for a tracked socket, same
+ * contract. */
 bool nl_is_fd(struct Machine *m, int fd);
 int  nl_mark_fd(struct Machine *m, int fd);
 int  nl_track_dup(struct Machine *m, int oldfd, int newfd);
@@ -26,30 +26,6 @@ void nl_unmark_fd(struct Machine *m, int fd);   /* drops a name; the socket's
 /* Fork child: keeps the sockets, drops the replies pending on them (they belong
  * to whoever sent the request). Child side of fork, single-threaded, unlocked. */
 void nl_fork_child(struct Machine *m);
-
-/* Real-NETLINK_ROUTE fd table + faked-net-namespace ack emulation. A guest
- * whose CLONE_NEWNET was faked (m->fake_netns) still talks to the host's
- * network namespace over a real netlink socket, where it has no CAP_NET_ADMIN,
- * so rtnetlink refuses every reconfiguring request with NLMSG_ERROR(-EPERM).
- * The request reaches the kernel untouched; only that refusal is rewritten
- * into the kernel's own ack (right seq and port id, error zeroed).
- *   nlr_mark_fd  -- socket() handed out a real NETLINK_ROUTE fd.
- *   nlr_note_request -- a sendto/sendmsg on such an fd may need the rewrite.
- *   nlr_fix_reply -- rewrite the noted refusal in a just-received buffer.
- * nl_unmark_fd drops an fd from both tables (close). */
-int  nlr_mark_fd(struct Machine *m, int fd);     /* 0 or -ENOMEM */
-void nlr_note_request(struct Machine *m, int fd, const void *msg, size_t len);
-/* `buf` holds `len` received bytes from `fd`; rewrites in place. `peek` (a
- * MSG_PEEK receive) keeps the note pending for the read that consumes the
- * reply. Returns 1 if a refusal was turned into an ack. */
-int  nlr_fix_reply(struct Machine *m, int fd, void *buf, size_t len, int peek);
-/* The same two, for a message that is in guest memory rather than staged: a
- * large one goes to the host straight from (and into) the guest's own pages
- * (sys.h, GuestXfer). `seg` is the guest vector, `len` the bytes received.
- * Both cost nothing unless a faked namespace's request is in play. */
-void nlr_note_gvec(CPU *c, int fd, const GIovec *seg, int nseg);
-void nlr_fix_gvec(CPU *c, int fd, const GIovec *seg, int nseg, size_t len,
-                  int peek);
 
 /* Sends on a fake fd: the request is parsed and the reply it draws recorded for
  * the receive that follows. Each returns the guest x0 value (a non-negative

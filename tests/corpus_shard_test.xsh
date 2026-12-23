@@ -131,6 +131,24 @@ test test_merge_validates_and_combines_shards { |ctx|
   assert "suite/a.xsh::t3 ... skipped: reason 2ms" in lines
 }
 
+test test_merge_accepts_a_shard_with_skips_and_no_failure { |ctx|
+  let scene = make_scene(ctx)?
+  let log = fp"{scene}/shards/chroot-xsh-0/xsh.log"
+  log.write(log.read_text()?.replace("test result: ok.", with: "test result: INCOMPLETE."))?
+  let out = fp"{scene}/out"
+  let result = merge_scene(scene, out)?
+  assert result.code == 0, result.text
+  let lines = fp"{out}/xsh.log".read_lines()?
+  assert lines[lines.len() - 1] == "test result: FAILED. 2 passed; 1 failed; 1 skipped"
+}
+
+test test_merge_refuses_an_incomplete_shard_without_skips { |ctx|
+  let scene = make_scene(ctx)?
+  let log = fp"{scene}/shards/chroot-xsh-0/xsh.log"
+  log.write("running 2 tests\nsuite/a.xsh::t1 ... ok 1ms\nsuite/a.xsh::t3 ... ok 2ms\ntest result: INCOMPLETE. 2 passed; 0 failed; 0 skipped\n")?
+  expect_refusal(scene, fp"{scene}/out", "summary status INCOMPLETE disagrees with 0 failed and 0 skipped")?
+}
+
 test test_merge_refuses_missing_shard { |ctx|
   let scene = make_scene(ctx)?
   let shard = fp"{scene}/shards/chroot-xsh-1"

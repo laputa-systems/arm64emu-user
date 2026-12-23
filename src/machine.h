@@ -44,8 +44,8 @@ typedef struct {
  * could otherwise inherit held by a thread absent in the child. The shared
  * high-water count is a monotonic bound for the reader loops. Slot ~2*PATH_MAX;
  * 64 slots is ~0.5 MB of demand-zero shared memory for the whole session.
- * A process that fakes a mount namespace of its own (CLONE_NEWNS) moves to a
- * private copy of the table (bindtab_unshare), which its fork children keep
+ * A process given a mount namespace of its own (CLONE_NEWNS) moves to a
+ * private copy of the table (bindtab_copy), which its fork children keep
  * sharing -- that is the one exception to session-wide visibility. */
 #define BIND_MAX 64
 /* The kernel's MNT_LOCKED and MNT_LOCK_READONLY: a mount inherited from a more
@@ -88,13 +88,6 @@ struct Bind {
                              * reset, so a whole free-and-refill cycle is
                              * always visible to a reader that straddles it. */
 };
-
-/* One extent of a faked user namespace's id map, as the kernel keeps it
- * (struct uid_gid_extent), and the kernel's ceiling on how many one map holds
- * (UID_GID_MAP_MAX_EXTENTS). Held in this form rather than as the read-back
- * text so the whole ceiling fits: the text is 34 bytes an extent. */
-typedef struct { u32 first, lower_first, count; } IdExtent;
-#define IDMAP_EXTENTS 340
 
 struct Machine {
     CPU cpu;
@@ -206,8 +199,8 @@ struct Machine {
      * does NOT live in this per-process struct: it is a process-shared mmap
      * owned by path.c (struct Bind, bindtab_init), so a mount performed by one
      * guest process — e.g. the child that `mount --bind` execs — is visible to
-     * the whole session, as a single shared mount namespace would be; a faked
-     * CLONE_NEWNS gives that process a private copy instead. See struct Bind
+     * the whole session, as a single shared mount namespace would be;
+     * CLONE_NEWNS gives a process a private copy instead (bindtab_copy). See struct Bind
      * and the bind_* API below. */
 
     /* Exec-time guest argv, NUL-joined — the /proc/self/cmdline content
@@ -322,25 +315,6 @@ struct Machine {
     struct NlFd { int fd; struct NlSock *sock; } *nl_fds;
     int nl_fds_count, nl_fds_cap;
 
-    /* Faked network namespace. A guest that asked for one (clone/unshare with
-     * CLONE_NEWNET) keeps talking to the host's namespace, where it has no
-     * CAP_NET_ADMIN: when the host does hand out a *real* NETLINK_ROUTE
-     * socket, rtnetlink answers every reconfiguring request with
-     * NLMSG_ERROR(-EPERM) and bubblewrap dies on the RTM_NEWADDR it sends for
-     * the loopback of the namespace it believes it got. Substituting the
-     * socket wholesale would cost the guest the real answers to its queries,
-     * so only those refusals are rewritten into plain acks: the real
-     * NETLINK_ROUTE fds are tracked, a reconfiguring request is noted, and the
-     * error field of the matching reply is zeroed as it is received
-     * (sys_netlink.c). Inherited by fork children like the fds themselves. */
-    u8 fake_netns;            /* this process asked for a net namespace */
-    int *nlr_fds;             /* real NETLINK_ROUTE fds held by this process
-                               * (dup names included), malloc'd and grown */
-    int nlr_fds_count, nlr_fds_cap;
-    u8 nl_ack_pending;        /* a noted request awaits its reply */
-    int nl_ack_fd;            /* the socket it was sent on */
-    u32 nl_ack_seq;           /* its nlmsg_seq, matched in the reply */
-
     /* prctl(PR_SET_NO_NEW_PRIVS) as the guest asked for it, which is not
      * necessarily the host task flag: an Android app process already carries
      * it from zygote, and answering PR_GET from the host would tell a guest it
@@ -355,19 +329,6 @@ struct Machine {
      * is what lets every other thread's be published only when it differs
      * (proctab.c, REQ_PERS). */
     u32 pers_base;
-
-    /* Faked user namespace: a guest that asked for one (clone/unshare with
-     * CLONE_NEWUSER) got a plain process, but it now expects to write its id
-     * maps once and read back what it wrote -- bubblewrap dies on the spot if
-     * the write is refused, which is what the host says about the initial
-     * namespace's fixed map. The maps are recorded and reported (sys_procfs.c)
-     * but change no id the guest sees; --fake-id is how a guest becomes root
-     * here. Inherited by fork, like the namespace fiction itself. */
-    u8 fake_userns;
-    u8 uid_map_set, gid_map_set;   /* written once already (kernel's rule) */
-    u8 setgroups_deny;             /* "deny" written: a one-way latch */
-    u16 uid_map_n, gid_map_n;      /* extents held below, 0 until written */
-    IdExtent uid_map[IDMAP_EXTENTS], gid_map[IDMAP_EXTENTS];
 
     /* seccomp-BPF (sys_seccomp.c). A guest filter is evaluated by the syscall
      * dispatcher, not installed on the host: a host filter would see the
@@ -402,21 +363,15 @@ struct Machine {
     /* Open fds of time-varying synthesized /proc files (loadavg, uptime,
      * stat — sys_procfs.c): a read starting at offset 0 regenerates the
      * backing memfd, because procps opens these once and lseek(0)+rereads
-     * every refresh cycle. The written-through id-map files are tracked here
-     * too, so a re-read shows what was written, and so is per-process status,
-     * whose rewritten lines (TracerPid, Seccomp, the signal masks) change over
+     * every refresh cycle. So is per-process status, whose rewritten lines (TracerPid, Seccomp, the signal masks) change over
      * a process's life. Shared across guest threads, copied on fork — like the
      * host fds. One entry per *fd*: dup(2) adds a second name for the same
-     * memfd, and a write through it must reach the namespace state exactly as
-     * one through the original does. Malloc'd and grown as needed, so no name
+     * memfd, which has to stay read-only under either. Malloc'd and grown as needed, so no name
      * is left untracked for want of a slot. */
     struct PfFd {
         int fd;
         u8 kind;              /* PF_* kind (sys_procfs.c) */
         u8 self;              /* PF_STATUS: the file describes this Machine */
-        u8 acc;               /* the guest's O_ACCMODE at open: the backing
-                               * memfd is O_RDWR whatever the guest asked,
-                               * so read/write enforce the mode from here */
         s32 pid;              /* whose file: another guest PID or TID, or 0
                                * for ours (PF_STATUS always names a TID) */
         u64 dev, ino;         /* memfd identity: the stale-entry check on fd
@@ -1381,10 +1336,13 @@ int bind_of_host(const struct Machine *m, const char *hostpath, char *guest_out)
  * mounts then stay process-local, but nothing crashes). */
 void bindtab_init(void);
 
-/* Move this process onto a private copy of the table (a faked CLONE_NEWNS):
+/* CLONE_NEWNS for a fake-root guest: a private copy of the table (NULL when
+ * the mapping cannot be made), which bindtab_adopt moves this process onto --
  * its own fork children keep sharing the copy, the rest of the session keeps
- * the original. Degrades to staying shared if the mapping cannot be made. */
-void bindtab_unshare(void);
+ * the original -- and bindtab_drop discards. */
+void *bindtab_copy(void);
+void bindtab_adopt(void *copy);
+void bindtab_drop(void *copy);
 
 /* tmpfs emulation (path.c): a mount(2) of type tmpfs is backed by a fresh
  * empty host directory bound at the mountpoint. tmpfs_dir_new creates one
@@ -1581,25 +1539,7 @@ s32  proctab_pid_at(int slot);
 s32  proctab_pid_view(s32 pid, int held);
 int  proctab_pgrp_visible(s32 pgid);
 
-/* Id maps of a faked user namespace, kept in the registry rather than in the
- * owner's Machine because the standard setup has the PARENT write the child's
- * maps -- and one emulator process cannot reach another's Machine. sys_procfs.c
- * serves /proc/<pid>/{uid_map,gid_map,setgroups} from here when the namespace
- * was recorded (proctab_userns), and from its own Machine otherwise. */
-#define PT_IDMAP_UID 0
-#define PT_IDMAP_GID 1
-void proctab_userns_fresh(s32 pid);            /* unshare(CLONE_NEWUSER) */
-void proctab_userns_seed(int slot, int fresh); /* pre-fork, into a reservation */
-int  proctab_userns(s32 pid);                  /* has one recorded here? */
-/* All four return 1 when the registry answered, 0 to fall back to Machine
- * state. A map is its extents (IDMAP_EXTENTS of room at `out`), already
- * validated by the caller; setgroups is the "deny" latch. */
-int  proctab_idmap_read(s32 pid, int kind, IdExtent *out, u32 *n);
-int  proctab_idmap_write(s32 pid, int kind, const IdExtent *ext, u32 n, int *err);
-int  proctab_setgroups_read(s32 pid, int *deny);
-int  proctab_setgroups_write(s32 pid, int deny, int *err);
-
-/* Guest seccomp state, in the registry for the same reason: /proc/<pid>/status
+/* Guest seccomp state, in the registry because /proc/<pid>/status
  * Seccomp:/Seccomp_filters: is readable for any process, and a guest filter
  * lives in its own Machine (sys_seccomp.c evaluates it, the host never sees
  * it). Only the owner writes. _get returns 1 if the registry knows the pid --

@@ -390,7 +390,7 @@ int proc_zone_path(const char *host) {
  *
  * The kernel offers every one of these names for the same files, and everything
  * served through here -- exe, cwd, root, cmdline, environ, auxv, maps, the mount
- * tables, the id maps -- is per-process, so a thread's own task directory is
+ * tables -- is per-process, so a thread's own task directory is
  * answered from the same Machine. Missing the alternative spellings meant they
  * fell through to the host files, which describe the *emulator*: readlink
  * /proc/thread-self/exe handed the guest our binary's host path and
@@ -841,21 +841,18 @@ void bindtab_init(void) {
     g_bindseq = &t->nextseq;
 }
 
-/* A guest that asked for a mount namespace of its own (clone/unshare with
- * CLONE_NEWNS) gets a private copy of the table, in a fresh shared region: its
- * own fork children keep sharing it -- a fork does not leave the namespace --
- * while its mounts, and the re-rooting bubblewrap does with them, stay
- * invisible to the rest of the session. Session-wide sharing is otherwise the
- * right default (the `mount` command runs as a child of the shell that must
- * see the result), so this is the one place it is broken.
- *
- * The previous region is deliberately left mapped: sibling threads may be
- * reading it through g_binds right now, and it is demand-zero pages of a
- * process that unshares at most a handful of times. */
-void bindtab_unshare(void) {
+/* A fake-root guest that asks for a mount namespace of its own (clone/unshare
+ * with CLONE_NEWNS) moves onto a private copy of the table, in a fresh shared
+ * region: its own fork children keep sharing it -- a fork does not leave the
+ * namespace -- while its mounts stay invisible to the rest of the session.
+ * Session-wide sharing is otherwise the right default (the `mount` command
+ * runs as a child of the shell that must see the result), so this is the one
+ * place it is broken. Copying and moving are two steps because the copy can
+ * fail, and clone has to say so before there is a child. */
+void *bindtab_copy(void) {
     void *p = mmap(NULL, sizeof(struct BindTab), PROT_READ | PROT_WRITE,
                    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) return;   /* keep sharing rather than fail the guest */
+    if (p == MAP_FAILED) return NULL;
     struct BindTab *t = p;
     int n = __atomic_load_n(g_nbinds, __ATOMIC_SEQ_CST);
     if (n > BIND_MAX) n = BIND_MAX;
@@ -871,6 +868,16 @@ void bindtab_unshare(void) {
     }
     t->n = n;
     t->nextseq = __atomic_load_n(g_bindseq, __ATOMIC_SEQ_CST);
+    return t;
+}
+
+void bindtab_drop(void *copy) { munmap(copy, sizeof(struct BindTab)); }
+
+/* The previous region is deliberately left mapped: sibling threads may be
+ * reading it through g_binds right now, and it is demand-zero pages of a
+ * process that unshares at most a handful of times. */
+void bindtab_adopt(void *copy) {
+    struct BindTab *t = copy;
     g_binds = t->e;
     g_nbinds = &t->n;
     g_bindseq = &t->nextseq;
