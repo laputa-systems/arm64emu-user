@@ -571,8 +571,8 @@ needed no change.
 showed no difference from the interpreter in registers, flags, memory, PC or
 fault position at any of five optimization levels (249,300 runs a level, 141,700
 of them ending in a fault). The 300 hottest, as traces and as single blocks, also
-ran 2,000 states each with none (1.2 million runs). The existing emitter, checked the same way on
-single blocks, showed none either.
+ran 2,000 states each with none (1.2 million runs). The existing emitter,
+checked the same way on single blocks, showed none either.
 
 *Coverage, measured.* All but about 0.4% of the guest instructions executed in
 the XSH and Crabc profiles are in the lowered subset. The rest (atomics, helper
@@ -618,8 +618,8 @@ sides had the same pass, fail and skip counts.
 | 299 ids in 8 chunks, the ids that were profiled | -21.1% (chunks -15.9% to -23.7%) | -36.1% |
 | 74 ids that were not profiled | -22.4% | -37.5% |
 
-*Other settings net of compile time, estimated* from compile time per instruction and profile
-counts at 4.5 GHz, not run:
+*Other settings net of compile time, estimated* from compile time per
+instruction and profile counts at 4.5 GHz, not run:
 
 - Regions compiled in every process: about -8%, or -9% with the fast mode. This
   fails the rule.
@@ -647,8 +647,13 @@ Forge the emulator would also need:
 Forge supplies all four, tested by its own suite, for 83 us or more per trace
 and a Rust dependency. It has no pinned registers or custom calling convention,
 so each region entry pays moves and callee-saved pushes, and each exit one more
-jump. A smaller allocator for traces might compile faster; that was not built or
-measured.
+jump. A small register allocator across blocks in the current emitter might give
+most of the gain without Forge. That is an untested idea and is not scheduled.
+
+*Tooling, on the branch `research/forge-dbt` only.* The block profile is the
+`A64_TIERPROF` code in `src/jit/jit.c`, read by
+`research/forge-dbt/src/profile.rs`. The differential check is `src/check.rs`
+there, with `src/emu.rs` and `shim.c` around the emulator.
 
 *Not measured:* the counters a real first tier needs to find hot blocks, which
 would come out of a margin of 1 to 3 points, Forge's fast mode with the cache on,
