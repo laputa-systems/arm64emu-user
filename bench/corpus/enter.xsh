@@ -24,7 +24,7 @@ proc mount_guest(rootfs: Path, corpus: Path) {
   run mount --rbind /sys f"{rootfs}/sys"
   run mount -t proc proc f"{rootfs}/proc"
   run pivot_root $rootfs f"{rootfs}/mnt"
-  run /bin/umount -l /mnt
+  linux.umount(p"/mnt", lazy: true)
 }
 
 cli main(mode: Str, rootfs: Path, corpus: Path, cwd: Path, seconds: Int, uid: Int, gid: Int, emulator: Path, strict: Bool, ...command: List[Str]) {
