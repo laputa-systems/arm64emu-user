@@ -551,11 +551,13 @@ path depend on their success.
 
 #### Forge as a second tier, 2026-12-23
 
-**No verdict yet.** The rule set before the experiment was to continue only if
-a second tier cuts total user cycles by at least 15% on one real workload,
-compile cost included. The deciding run has not been made: the second tier on
-top of `A64_PCACHE`, which is the only setting in which processes could share
-compiled regions. Forge must also be needed for the gain.
+**Verdict: stop with Forge as the backend; keep the trace tier as an idea.** The
+rule had two parts, both on top of `A64_PCACHE`, the only setting in which
+processes could share compiled regions. A second tier must cut total user cycles
+by at least 15% on one real workload, compile cost included: it does, narrowly
+(-17.6%, or -16.2% after correcting for the control). Forge itself must be needed
+for that: this is not shown. Most of the gain is there without its optimizer, and
+the alternative, a small allocator for traces, was not built.
 
 The prototype is `research/forge-dbt` with two compile-time defines,
 `A64_TIERPROF` and `A64_TIER2`; the shipped emulator is unchanged. It joins hot
@@ -590,8 +592,24 @@ instructions than the emitter's. Paying for a block's compile takes about 30,000
 entries with the fast mode and 146,000 with the pass list; cycles in that run
 were noisy.
 
-*XSH test files, measured.* User mode, 49,152 regions compiled beforehand, so
-**compile time is not in these figures**. Baseline and candidate ran at the same
+*XSH test files with `A64_PCACHE` on both sides, measured; the deciding run.* The
+299 ids in 8 chunks, baseline and candidate at the same time, 48,962 regions
+compiled beforehand and one cache directory per side (bounded at 8 GiB):
+
+| | Cycles | With compile cost |
+| --- | --- | --- |
+| Caches warm | -20.2% (chunks -17.1% to -21.5%), 3,758 to 2,999 G | **-17.6%** |
+| Caches being filled | -16.6% (chunks +10.4% to -22.8%) | -14.1% |
+
+Compile cost is 96.4 G user cycles, measured in a separate run that formed and
+compiled every region, and charged once to one run of the 299 ids. Three warm
+control pairs of identical builds put the candidate's side 1.8% lower (0.7% to
+2.9%), a bias in its favour: correcting for it leaves -16.2%, or -15.2% at the
+worst pair. Pass, fail and skip counts were the same on both sides in all 16
+pairs.
+
+*XSH test files without the cache, measured.* User mode, the same regions,
+**compile time not in these figures**. Baseline and candidate ran at the same
 time; pairs of identical builds differed by a median 0.3% (-1.8% to +1.0%). Both
 sides had the same pass, fail and skip counts.
 
@@ -600,11 +618,9 @@ sides had the same pass, fail and skip counts.
 | 299 ids in 8 chunks, the ids that were profiled | -21.1% (chunks -15.9% to -23.7%) | -36.1% |
 | 74 ids that were not profiled | -22.4% | -37.5% |
 
-*Net of compile time, estimated* from compile time per instruction and profile
+*Other settings net of compile time, estimated* from compile time per instruction and profile
 counts at 4.5 GHz, not run:
 
-- Regions shared between processes: compiling them once costs 2 to 3% of one run
-  of the 299 ids, so -18 to -19% if a single run pays for it.
 - Regions compiled in every process: about -8%, or -9% with the fast mode. This
   fails the rule.
 - Crabc: generated code is 20.4% of its user cycles, so 15% is practically out
@@ -634,8 +650,8 @@ so each region entry pays moves and callee-saved pushes, and each exit one more
 jump. A smaller allocator for traces might compile faster; that was not built or
 measured.
 
-*Not measured:* compile time charged in a run, the second tier with
-`A64_PCACHE` on, the counters a real first tier needs to find hot blocks,
+*Not measured:* the counters a real first tier needs to find hot blocks, which
+would come out of a margin of 1 to 3 points, Forge's fast mode with the cache on,
 invalidation of a region through any page but its first block's, signals and
 self-modifying code inside a region, bus-fault fixups, floating point and arm64
 hosts.
@@ -645,6 +661,8 @@ To reproduce: run an emulator built with `-DA64_TIERPROF` and
 `forge-dbt cost DIR 2500 traces`, `forge-dbt plan DIR` and
 `forge-dbt build DIR 49152 traces trace FILE`; then run one built with
 `-DA64_TIER2` and `A64_TIER2=FILE`, and without the variable for the baseline.
+For the deciding run set `A64_PCACHE` to a separate directory per side, outside
+every writable bind; inside one the emulator turns the cache off.
 
 ### P2 / phase 4 — optimize and dogfood
 
