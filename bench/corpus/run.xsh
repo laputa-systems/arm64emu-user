@@ -1,7 +1,8 @@
 ##! Run one corpus suite in the corpus environment, natively or under arm64chroot.
 ##! Results go to OUT: environment.json, xsh.log with xsh-ids.json, or crabc/.
 
-type Target = {mode: Str, corpus: Path, rootfs: Path, emulator: Path, scripts: Path}
+# Without an emulator the suite runs natively.
+type Target = {corpus: Path, rootfs: Path, emulator: Path?, scripts: Path}
 
 # These sync whole filesystems: their time is the host's dirty-page backlog.
 const EXCLUDED = rx"test-uu-sync\.xsh::test_uu_sync_sync_(default|fs)|gnu_misc_sync"
@@ -12,16 +13,18 @@ proc guest(target: Target, cwd: Path, log: Path, errors: Path, command: List[Str
   let host = fp"{target.corpus}/xsh-bin/{system.uname()?.machine}/xsh"
   let enter = fp"{target.scripts}/enter.xsh"
   let identity = unix.id()?
+  let options: List[Str] = collect {
+    if let emulator = target.emulator { yield f"--emulator={emulator}" }
+    yield "--strict" when strict
+  }
   let settings = [
-    target.mode,
+    @options,
     f"{target.rootfs}",
     f"{target.corpus}",
     f"{cwd}",
     f"{seconds}",
     f"{identity.uid}",
     f"{identity.gid}",
-    f"{target.emulator}",
-    f"{strict}",
     "--",
   ]
   log.write("")
@@ -32,7 +35,7 @@ proc guest(target: Target, cwd: Path, log: Path, errors: Path, command: List[Str
 
 proc environment_suite(target: Target, out: Path) {
   let probe = fp"{target.corpus}/environment.xsh"
-  fp"{target.scripts}/environment.xsh".copy(to: probe)
+  fp"{target.scripts}/environment.xsh".copy(to: probe, overwrite: true)
   let report = fp"{out}/environment.json"
   let errors = fp"{out}/environment.err"
   let code = guest(target, target.corpus, report, errors, [f"{target.corpus}/xsh-bin/aarch64/xsh", f"{probe}", "--", "probe", f"{target.corpus}"])?
@@ -50,7 +53,7 @@ proc xsh_suite(target: Target, out: Path, stride: Int) {
   guard ! selected.is_empty() else { fail "xsh: no test ids selected" }
   let ids = fp"{target.corpus}/xsh-ids.json"
   ids.write(json.encode(selected)? + "\n")
-  ids.copy(to: fp"{out}/xsh-ids.json")
+  ids.copy(to: fp"{out}/xsh-ids.json", overwrite: true)
   let jobs = run.text nproc
   let log = fp"{out}/xsh.log"
   let command = [f"{target.corpus}/xsh-bin/aarch64/xsht", "test", "--jobs", jobs.trim(), "--timeout", XSH_TEST_TIMEOUT, "--exact-ids-file", f"{ids}"]
@@ -77,21 +80,22 @@ proc crabc_suite(target: Target, out: Path) {
   print f"crabc: {binaries.len()} binaries, {[line for line in exits if ! line.ends_with("\t0\n")].len()} nonzero"
 }
 
-proc plan(mode: Str, corpus: Path, rootfs: Path, emulator: Path) -> Result[Target, Error] {
-  Ok(Target(mode:, corpus:, rootfs:, emulator:, scripts: process.script_path()?.resolve()?.parent()))
+proc plan(corpus: Path, rootfs: Path, emulator: Str) -> Result[Target, Error] {
+  let translator: Path? = if emulator == "" { null } else { fp"{emulator}" }
+  Ok(Target(corpus:, rootfs:, emulator: translator, scripts: process.script_path()?.resolve()?.parent()))
 }
 
-cli main environment(mode: Str, corpus: Path, out: Path, rootfs: Path, emulator = p"none") {
+cli main environment(corpus: Path, out: Path, rootfs: Path, emulator = "") {
   out.mkdir()
-  environment_suite(plan(mode, corpus, rootfs, emulator)?, out)
+  environment_suite(plan(corpus, rootfs, emulator)?, out)
 }
 
-cli main xsh(mode: Str, corpus: Path, out: Path, rootfs: Path, emulator = p"none", stride = 10) {
+cli main xsh(corpus: Path, out: Path, rootfs: Path, emulator = "", stride = 10) {
   out.mkdir()
-  xsh_suite(plan(mode, corpus, rootfs, emulator)?, out, stride)
+  xsh_suite(plan(corpus, rootfs, emulator)?, out, stride)
 }
 
-cli main crabc(mode: Str, corpus: Path, out: Path, rootfs: Path, emulator = p"none") {
+cli main crabc(corpus: Path, out: Path, rootfs: Path, emulator = "") {
   out.mkdir()
-  crabc_suite(plan(mode, corpus, rootfs, emulator)?, out)
+  crabc_suite(plan(corpus, rootfs, emulator)?, out)
 }

@@ -29,7 +29,17 @@ proc mount_guest(rootfs: Path, corpus: Path) {
   linux.umount(p"/mnt", lazy: true)
 }
 
-cli main(mode: Str, rootfs: Path, corpus: Path, cwd: Path, seconds: Int, uid: Int, gid: Int, emulator: Path, strict: Bool, ...command: List[Str]) {
+cli main(
+  rootfs: Path,
+  corpus: Path,
+  cwd: Path,
+  seconds: Int,
+  uid: Int,
+  gid: Int,
+  emulator = "",
+  strict = false,
+  ...command: List[Str],
+) {
   run hostname $HOSTNAME
   process.set_signal_action("PIPE", "default")
   let variables: Map[Str] = {
@@ -41,17 +51,16 @@ cli main(mode: Str, rootfs: Path, corpus: Path, cwd: Path, seconds: Int, uid: In
   }
   let limited = ["prlimit", @LIMITS, "setpriv", f"--reuid={uid}", f"--regid={gid}", f"--groups={gid},{SUPPLEMENTARY}", "--inh-caps=-all"]
   let bounded = if seconds == 0 { limited } else { [@limited, "timeout", "-k", "10", f"{seconds}"] }
-  if mode == "native" {
+  if emulator == "" {
     mount_guest(rootfs, corpus)
     unix.exec_env(process.command_argv("prlimit", [@bounded, @command], cwd:), variables)
-  } else if mode == "chroot" {
+  } else {
     fp"{rootfs}{corpus}".mkdir()
     let host: Map[Str] = {PATH: GUEST_PATH}
     let settings = collect { for {key, value} in variables { yield @["-E", f"{key}={value}"] } }
     let report = if strict { ["--strict"] } else { [] }
-    let translated = [f"{emulator}", "-j", @report, "-b", f"{corpus}:{corpus}", "-b", "/sys:/sys", "-w", f"{cwd}", @settings, f"{rootfs}"]
+    let binds = ["-b", f"{corpus}:{corpus}", "-b", "/sys:/sys"]
+    let translated = [emulator, "-j", @report, @binds, "-w", f"{cwd}", @settings, f"{rootfs}"]
     unix.exec_env(process.command_argv("prlimit", [@bounded, @translated, @command]), host)
-  } else {
-    fail f"unknown mode: {mode}"
   }
 }

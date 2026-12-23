@@ -13,7 +13,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 base=${3:-${CORPUS_BASELINE:-$here/baseline.txt}}
 
 crabc() { # dir -> "binary::test<TAB>result" lines
-    find "$1/crabc" -name '*.txt' -exec awk -f "$here/crabc-results.awk" {} + | sort
+    find "$1/crabc" -name '*.txt' -exec awk -f "$here/crabc-results.awk" {} +
 }
 xsh() { # dir -> "test<TAB>result" lines
     [ -f "$1/xsh.log" ] || return 0

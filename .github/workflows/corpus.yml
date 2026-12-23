@@ -34,27 +34,24 @@ jobs:
       - name: Build crabc-rs tests (Alpine aarch64, static musl)
         run: sh bench/corpus/crabc-docker.sh "$CORPUS"
       - name: Build the corpus rootfs
-        run: |
-          mkdir -p "$INPUTS"
-          sh bench/corpus/rootfs.sh build "$INPUTS/rootfs.tar"
-          tar -cf "$INPUTS/crabc-bin.tar" -C "$CORPUS" crabc-bin
+        run: sh bench/corpus/rootfs.sh build "$CORPUS" "$INPUTS"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: corpus-inputs
           path: /home/runner/work/_temp/inputs
       - name: Unpack the corpus rootfs
-        run: sh bench/corpus/rootfs.sh unpack "$INPUTS/rootfs.tar" "$ROOTFS"
+        run: sh bench/corpus/rootfs.sh unpack "$INPUTS" "$CORPUS" "$ROOTFS"
       # Ubuntu's AppArmor policy refuses these to every unprivileged process, so
       # the native side would skip the namespace tests that arm64chroot runs.
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Environment (native)
-        run: '"$CORPUS/xsh-bin/aarch64/xsh" bench/corpus/run.xsh -- environment native "$CORPUS" out/native "$ROOTFS"'
+        run: '"$CORPUS/xsh-bin/aarch64/xsh" bench/corpus/run.xsh -- environment "$CORPUS" out/native "$ROOTFS"'
       - name: XSH (native)
-        run: '"$CORPUS/xsh-bin/aarch64/xsh" bench/corpus/run.xsh -- xsh native "$CORPUS" out/native "$ROOTFS" --stride "$XSH_STRIDE"'
+        run: '"$CORPUS/xsh-bin/aarch64/xsh" bench/corpus/run.xsh -- xsh "$CORPUS" out/native "$ROOTFS" --stride "$XSH_STRIDE"'
       - name: crabc-rs (native)
         if: always()
-        run: '"$CORPUS/xsh-bin/aarch64/xsh" bench/corpus/run.xsh -- crabc native "$CORPUS" out/native "$ROOTFS"'
+        run: '"$CORPUS/xsh-bin/aarch64/xsh" bench/corpus/run.xsh -- crabc "$CORPUS" out/native "$ROOTFS"'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
@@ -71,29 +68,27 @@ jobs:
         run: make -j4
       - name: Fetch pinned corpus
         run: sh bench/corpus/fetch.sh "$CORPUS"
-      - name: Check comparison logic
-        run: |
-          sh tests/run_corpus_compare.sh
-          PATH="$CORPUS/xsh-bin/x86_64:$PATH" xsht test tests/corpus_environment_test.xsh
+      - name: Check result comparison
+        run: sh tests/run_corpus_compare.sh
+      - name: Check environment comparison
+        run: PATH="$CORPUS/xsh-bin/x86_64:$PATH" xsht test tests/corpus_environment_test.xsh
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: corpus-inputs
           path: /home/runner/work/_temp/inputs
       - name: Unpack the native job's test binaries and rootfs
-        run: |
-          tar -xpf "$INPUTS/crabc-bin.tar" -C "$CORPUS"
-          sh bench/corpus/rootfs.sh unpack "$INPUTS/rootfs.tar" "$ROOTFS"
+        run: sh bench/corpus/rootfs.sh unpack "$INPUTS" "$CORPUS" "$ROOTFS"
       # Ubuntu's AppArmor policy refuses these to every unprivileged process, so
       # the native side would skip the namespace tests that arm64chroot runs.
       - name: Allow unprivileged user namespaces
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Environment (arm64chroot -j)
-        run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- environment chroot "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot"'
+        run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- environment "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot"'
       - name: XSH (arm64chroot -j)
-        run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- xsh chroot "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot" --stride "$XSH_STRIDE"'
+        run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- xsh "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot" --stride "$XSH_STRIDE"'
       - name: crabc-rs (arm64chroot -j --strict)
         if: always()
-        run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- crabc chroot "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot"'
+        run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- crabc "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot"'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: always()
         with:
@@ -101,9 +96,7 @@ jobs:
           path: out/native
       - name: Compare environments
         if: always()
-        run: |
-          "$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/environment.xsh -- compare out/native/environment.json \
-            out/chroot/environment.json bench/corpus/environment-differences.tsv >> "$GITHUB_STEP_SUMMARY"
+        run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/environment.xsh -- compare out/native/environment.json out/chroot/environment.json bench/corpus/environment-differences.tsv >> "$GITHUB_STEP_SUMMARY"'
       - name: Compare results
         if: always()
         run: sh bench/corpus/compare.sh out/native out/chroot >> "$GITHUB_STEP_SUMMARY"

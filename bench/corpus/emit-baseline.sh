@@ -12,7 +12,7 @@ source=${4:-}
 
 here=$(cd "$(dirname "$0")" && pwd)
 crabc() { # dir -> "binary::test<TAB>result" lines
-    find "$1/crabc" -name '*.txt' -exec awk -f "$here/crabc-results.awk" {} + | sort
+    find "$1/crabc" -name '*.txt' -exec awk -f "$here/crabc-results.awk" {} +
 }
 xsh() { # dir -> "test<TAB>result" lines
     [ -f "$1/xsh.log" ] || return 0
@@ -46,8 +46,10 @@ for s in xsh crabc; do
         xsh "$nat" | dedupe > "$tmp/xsh.nat"
         xsh "$emu" | dedupe > "$tmp/xsh.emu"
     else
-        crabc "$nat" | dedupe > "$tmp/crabc.nat"
-        crabc "$emu" | dedupe > "$tmp/crabc.emu"
+        crabc "$nat" > "$tmp/crabc.nat.raw"
+        crabc "$emu" > "$tmp/crabc.emu.raw"
+        dedupe < "$tmp/crabc.nat.raw" > "$tmp/crabc.nat"
+        dedupe < "$tmp/crabc.emu.raw" > "$tmp/crabc.emu"
     fi
 done
 
