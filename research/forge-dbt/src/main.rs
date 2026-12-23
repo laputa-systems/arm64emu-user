@@ -125,6 +125,8 @@ fn build(emu: &mut Emu, p: &Program, n: usize, shape_name: &str, tier_name: &str
     let mut c = Compiler::new();
     let mut done = Vec::new();
     let mut refused = 0;
+    let counters = measure::Counters::new();
+    let before = counters.read();
     for i in 0..n.min(p.blocks.len()) {
         let Some(mut r) = p.region(emu, i, shape(shape_name)?) else { continue };
         let Ok((image, _)) = c.compile(&r, &emu.at, tier(tier_name)?) else {
@@ -136,11 +138,12 @@ fn build(emu: &mut Emu, p: &Program, n: usize, shape_name: &str, tier_name: &str
         }
         done.push((r, image));
     }
+    let compile = counters.read()[1] - before[1];
     tier2::write(out, &done)?;
     let sum = |f: &dyn Fn(&(Region, image::Image)) -> usize| done.iter().map(f).sum::<usize>();
     println!(
-        "{out}: {} regions, {refused} refused, {} parts, {} insns, {} bytes from Forge, {} in all",
-        done.len(), sum(&|d| d.0.parts.len()), sum(&|d| d.0.insns()), sum(&|d| d.1.forge_bytes as usize), sum(&|d| d.1.code.len())
+        "{out}: {} regions, {refused} refused, {} parts, {} insns, {} bytes from Forge, {} in all; {:.1} G user cycles to form and compile them",
+        done.len(), sum(&|d| d.0.parts.len()), sum(&|d| d.0.insns()), sum(&|d| d.1.forge_bytes as usize), sum(&|d| d.1.code.len()), compile as f64 / 1e9
     );
     Ok(())
 }

@@ -14,9 +14,9 @@ unsafe extern "C" {
 const PERF_EVENT_OPEN: c_long = 298;
 
 /// User-mode counts of this thread: instructions and cycles, read together.
-struct Counters(i32);
+pub struct Counters(i32);
 impl Counters {
-    fn new() -> Self {
+    pub fn new() -> Self {
         let mut leader = -1;
         for config in [1u64, 0] {
             // struct perf_event_attr up to PERF_ATTR_SIZE_VER0: read_format
@@ -31,7 +31,7 @@ impl Counters {
         }
         Counters(leader)
     }
-    fn read(&self) -> [u64; 2] {
+    pub fn read(&self) -> [u64; 2] {
         let mut v = [0; 3];
         // SAFETY: `v` holds the 24 bytes of a group of two.
         assert_eq!(unsafe { read(self.0, v.as_mut_ptr().cast(), 24) }, 24);
