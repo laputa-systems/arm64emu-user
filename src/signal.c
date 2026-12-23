@@ -4191,7 +4191,7 @@ static void deliver_to_handler(CPU *c, int sig, const PendSig *info) {
     /* The tag of a fault's address is the handler's only if it asked for it
      * (the kernel's hide_si_addr_tag_bits), and never the sigcontext's. */
     PendSig shown = *info;
-    u64 fault_addr = is_sync_sig(sig) ? info->addr & a64_untag(info->addr) : 0;
+    u64 fault_addr = is_sync_sig(sig) ? a64_untag_user(info->addr) : 0;
     if (info->code > 0 && is_sync_sig(sig) && !(act->flags & G_SA_EXPOSE_TAGBITS))
         shown.addr = fault_addr;
 

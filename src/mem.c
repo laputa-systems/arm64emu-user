@@ -3199,7 +3199,7 @@ bool mem_ifetch_slow(CPU *c, u64 va, u32 *insn_out) {
     /* A branch strips the tag from its target. No fast path matches a tagged
      * PC -- not the fetch cache, nor the JIT's block lookups -- so it is found
      * here, and the run loop strips it (emu_loop) before anything reads it. */
-    if (UNLIKELY(va != a64_untag(va))) return false;
+    if (UNLIKELY(va != a64_untag_user(va))) return false;
     if (va & 3) {
         cpu_raise_sync(c, esr_make(EC_PC_ALIGN, 0), va);
         return false;

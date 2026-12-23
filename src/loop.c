@@ -146,7 +146,7 @@ int emu_loop(CPU *c) {
 
         /* A handler's address, a frame's pc or a tracer's may be tagged; the
          * exception return strips it (AArch64.BranchAddr). */
-        c->pc = a64_untag(c->pc);
+        c->pc = a64_untag_user(c->pc);
 
         /* volatile: assigned inside the sigsetjmp bracket below, so a recovery
          * unwind must not leave it indeterminate. It stays 0 on that path,
@@ -199,7 +199,7 @@ int emu_loop(CPU *c) {
         as_bus_disarm();
 
         /* ...and so does a branch, before a signal's frame can show the PC. */
-        c->pc = a64_untag(c->pc);
+        c->pc = a64_untag_user(c->pc);
 
         /* WFE/WFI at EL0: treat as yield. */
         if (UNLIKELY(c->halted)) c->halted = false;

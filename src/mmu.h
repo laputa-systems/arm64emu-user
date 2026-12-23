@@ -161,11 +161,15 @@ void as_bus_disarm(void);
 /* The kernel's untagged_addr: the top byte gone, bit 55 carried up -- what an
  * address-space syscall (munmap, mprotect, madvise, ...) takes a tagged
  * address for, whatever the tagged-address ABI says; one with bit 55 set is
- * no user address then, and fails the call's range check as it should. It is
- * also what a branch makes of its target (AArch64.BranchAddr under TBI0): the
- * run loop applies it to the PC, and mem_ifetch_slow sends one it finds
- * tagged back there. */
+ * no user address then, and fails the call's range check as it should. */
 static inline u64 a64_untag(u64 va) { return (u64)((s64)(va << 8) >> 8); }
+
+/* A user address without its tag; one with bit 55 set is the kernel's half,
+ * where Linux leaves the top byte significant (TBI1), and stays as it is. It
+ * is what a branch makes of its target (AArch64.BranchAddr): the run loop
+ * applies it to the PC, and mem_ifetch_slow sends one it finds tagged back
+ * there. */
+static inline u64 a64_untag_user(u64 va) { return va & a64_untag(va); }
 
 /* Guest page protection (software-enforced; PTE low bits). */
 #define PTE_R 1u

@@ -46,6 +46,7 @@ long t_br(uint64_t f);
 long t_ret(uint64_t f);
 long t_here(void);
 __asm__(".text\n"
+        ".globl t_ldr, t_str, t_ldxr, t_blr, t_br, t_ret, t_here\n"
         "t_ldr:  ldr x0, [x0]\n ret\n"
         "t_str:  str xzr, [x0]\n ret\n"
         "t_ldxr: ldxr x1, [x0]\n clrex\n ret\n"
@@ -93,7 +94,8 @@ int main(void) {
         printf("expose=%d\n", e);
         t_ldr(hole | TAG);             row("unmapped", hole);
         t_str(ro | TAG);               row("readonly", ro);
-        t_ldxr((rw + 1) | TAG);        row("misaligned", rw + 1);
+        /* across a 16-byte granule, which FEAT_LSE2 does not allow either */
+        t_ldxr((rw + 12) | TAG);       row("misaligned", rw + 12);
         t_ldr(hole | BIT55 | TAG);     row("bit55", hole | BIT55);
         t_blr(hole | TAG);             pc_row("branch", hole);
         t_blr((uint64_t)&t_here + 2 + TAG); pc_row("branch+2", (uint64_t)&t_here + 2);
