@@ -293,10 +293,13 @@ runtime. The Alpine tree needs a one-time network fetch.
 
 The suite ends with a differential instruction fuzzer
 (`tests/fixtures/insnfuzz.c`), which runs guest code against a varying
-register/vector state and compares a digest of the result. It has three modes
+register/vector state and compares a digest of the result. It has four modes
 because the useful comparisons have different oracles. `conform` replays a
 table of real, allocated encodings one instruction at a time and requires an
-exact match against the oracle. `chaos` feeds fully random instruction
+exact match against the oracle. `wide` replays the same table with the operands
+`conform` keeps out — register 31, NaN and Inf, FPCR's rounding modes and
+flush-to-zero, and accesses that fault, whose signal frame is compared — against
+the oracle and across the engines. `chaos` feeds fully random instruction
 words — where qemu is *not* an oracle, since the emulator still executes some
 unallocated encodings and implements no MTE/SM3/SM4/I8MM — and instead
 requires the decode cache, the plain decoder and the JIT to agree with each

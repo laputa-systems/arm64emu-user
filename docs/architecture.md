@@ -146,7 +146,9 @@ still execute and implements extensions we do not — but the three engines
 refereeing each other needs no oracle at all, and a guard that reaches
 `decode.c` alone shows up there immediately. Its sibling `conform` mode covers
 the other half: a table of real allocated encodings, replayed against varying
-input state, where qemu *is* the oracle and the match must be exact.
+input state, where qemu *is* the oracle and the match must be exact. `wide`
+replays that table with register 31, NaN, non-default FPCR modes and faulting
+accesses, and is refereed both ways.
 
 A third mode, `seq`, runs 2..24 allocated instructions as a single basic
 block under the same three-engine rule. Single-instruction stubs can only

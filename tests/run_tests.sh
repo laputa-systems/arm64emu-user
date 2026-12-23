@@ -4091,7 +4091,7 @@ else
 fi
 
 # ---- differential instruction fuzzer (tests/fixtures/insnfuzz.c) ----
-# Two comparisons, because they have different oracles.
+# Three comparisons, because they have different oracles.
 #
 # conform: a table of real, allocated encodings run against a varying random
 # register/vector state. qemu is the oracle and the match must be exact. The
@@ -4106,6 +4106,10 @@ fi
 # decoder, so a guard missing from it changes architectural behaviour in two
 # engines while --no-predecode keeps the old one. --jit degrades to the
 # interpreter where no backend exists, which still leaves the check valid.
+#
+# wide: conform's table with the operands conform keeps out -- register 31 as
+# XZR and SP, 64-bit vectors, NaN and Inf, FPCR's rounding modes and FZ, and
+# accesses that fault, whose signal frame is compared. Both oracles apply.
 if [ -n "$AGCC" ]; then
     ifb=tests/fixtures/insnfuzz.bin
     if "$AGCC" -static -O1 -o "$ifb" tests/fixtures/insnfuzz.c 2>/dev/null; then
@@ -4115,7 +4119,18 @@ if [ -n "$AGCC" ]; then
         if ! skip_unsupported "insnfuzz: conform" tests/fixtures/insnfuzz.c; then
             for seed in 1 7 12345; do
                 run_diff "insnfuzz: conform (seed $seed)" "$ifb" conform "$seed" 15200
+                run_diff "insnfuzz: wide (seed $seed)" "$ifb" wide "$seed" 15200
             done
+        fi
+        w_pd=$(timeout -k 5 120 "$EMU" / "$ifb" wide 5 15200 2>/dev/null)
+        w_np=$(timeout -k 5 120 "$EMU" --no-predecode / "$ifb" wide 5 15200 2>/dev/null)
+        w_jit=$(timeout -k 5 120 "$EMU" --jit / "$ifb" wide 5 15200 2>/dev/null)
+        if [ -n "$w_pd" ] && [ "$w_pd" = "$w_np" ] && [ "$w_pd" = "$w_jit" ]; then
+            pass=$((pass+1)); echo "PASS insnfuzz: wide (engines agree)"
+        else
+            fail=$((fail+1)); echo "FAIL insnfuzz: wide (engines disagree)"
+            diff <(echo "$w_pd") <(echo "$w_np") | head -4 | sed 's/^/     pd-vs-decoder /'
+            diff <(echo "$w_pd") <(echo "$w_jit") | head -4 | sed 's/^/     pd-vs-jit     /'
         fi
         c_pd=$(timeout -k 5 120 "$EMU" / "$ifb" chaos 1 15000 2>/dev/null)
         c_np=$(timeout -k 5 120 "$EMU" --no-predecode / "$ifb" chaos 1 15000 2>/dev/null)
