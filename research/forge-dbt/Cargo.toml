@@ -1,0 +1,20 @@
+[package]
+name = "forge-dbt"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+description = "Measures Forge's AMD64 code generator as a second tier for the arm64chroot JIT"
+
+[workspace]
+
+[dependencies]
+forge-ir = { git = "https://github.com/laputa-systems/forge", rev = "ed91e31fd59095a0ff396d2d218cb12b1ff85ae3" }
+forge-opt = { git = "https://github.com/laputa-systems/forge", rev = "ed91e31fd59095a0ff396d2d218cb12b1ff85ae3" }
+forge-codegen = { git = "https://github.com/laputa-systems/forge", rev = "ed91e31fd59095a0ff396d2d218cb12b1ff85ae3" }
+forge-x86_64 = { git = "https://github.com/laputa-systems/forge", rev = "ed91e31fd59095a0ff396d2d218cb12b1ff85ae3" }
+
+[profile.release]
+debug = "line-tables-only"
+codegen-units = 4
+lto = "thin"

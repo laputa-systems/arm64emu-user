@@ -526,6 +526,16 @@ static void icount_add(BE *be, u32 n) {
     e32(e, n);
 }
 
+#ifdef A64_TIERPROF
+/* counter += 1 through rax; host flags must be dead */
+static void tier_count(BE *be, int ctr) {
+    Emit *e = be->e;
+    ld64(e, RAX, R15, (s32)offsetof(JitEnv, tprof));
+    op_rm(e, 1, 0x81, 0, RAX, (s32)(((be->b - be->env->arena) * TIER_CTRS + ctr) * 8));
+    e32(e, 1);
+}
+#endif
+
 /* Exit stub: [recompose flags][icount][patch site: store pc, return eid].
  * stub_kind: FL_* to recompose from the rax pushfq snapshot, FL_MEM = none. */
 static void exit_stub(BE *be, int slot, u64 target_pc, int stub_kind,
@@ -534,6 +544,9 @@ static void exit_stub(BE *be, int slot, u64 target_pc, int stub_kind,
     JBlock *b = be->b;
     if (stub_kind != FL_MEM) recompose_from_rax(be, stub_kind);
     icount_add(be, icnt);
+#ifdef A64_TIERPROF
+    tier_count(be, TIER_EXIT0 + slot);
+#endif
     b->exit_pc[slot] = target_pc;
     b->exit_off[slot] = (u32)(emit_rx(e) - b->code);
     /* movabs rax, pc ; mov [r14+pc], rax  (first 5 bytes are the patch) */
@@ -3512,6 +3525,9 @@ int be_emit_block(Emit *e, JitEnv *env, JBlock *b, const struct IRBlock *ir) {
     op_rm(e, 0, 0x83, 7, R15, (s32)offsetof(JitEnv, interrupt));
     e8(e, 0x00);                                  /* the imm8 of 83 /7 */
     u8 *cold = jcc_fwd(e, CC_NE);
+#ifdef A64_TIERPROF
+    tier_count(&be, TIER_EXEC);
+#endif
 
     for (int i = 0; i < ir->n && !e->overflow; )
         i += emit_op(&be, ir, i);

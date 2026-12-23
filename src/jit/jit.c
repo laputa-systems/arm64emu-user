@@ -458,7 +458,73 @@ static const u8 *rx_of(JitEnv *env, const u8 *rw) {
     return env->cache_rx + (rw - env->cache_rw);
 }
 
+#ifdef A64_TIERPROF
+/* One file per process, appended a thread cache at a time:
+ *   u64 magic, nblocks, guest insns retired in blocks
+ *   u64 hist[40][3]: per log2(entries) bucket: blocks, entries, guest insns
+ *   then per block entered TIER_KEEP times or more: u64 pc, exec, exit0,
+ *   exit1, exit_pc0, exit_pc1; u32 host bytes, fpmode, n, words[n];
+ *   and a u64 0 terminator. */
+#define TIER_KEEP 64
+static const char *g_tier_dir;
+static void tier_dump(JitEnv *env) {
+    u32 **words = env->tier_words;
+    if (!env->tprof || !env->nblocks) return;
+    u64 h[3 + 120] = { 0x31524549543436ull, env->nblocks, 0 };
+    for (u32 i = 0; i < env->nblocks; i++) {
+        u64 x = env->tprof[i * TIER_CTRS + TIER_EXEC];
+        if (!x) continue;
+        u32 k = 63 - (u32)__builtin_clzll(x);
+        if (k > 39) k = 39;
+        h[3 + 3 * k]++;
+        h[4 + 3 * k] += x;
+        h[5 + 3 * k] += x * env->arena[i].ninsns;
+        h[2] += x * env->arena[i].ninsns;
+    }
+    char name[256], *buf = NULL;
+    size_t len = 0;
+    snprintf(name, sizeof name, "%s/%d", g_tier_dir, (int)getpid());
+    FILE *f = open_memstream(&buf, &len);
+    if (!f) return;
+    fwrite(h, sizeof h, 1, f);
+    for (u32 i = 0; i < env->nblocks; i++) {
+        JBlock *b = &env->arena[i];
+        u64 *t = &env->tprof[i * TIER_CTRS];
+        if (t[TIER_EXEC] < TIER_KEEP || !words[i]) continue;
+        u64 r[6] = { b->pc, t[TIER_EXEC], t[TIER_EXIT0], t[TIER_EXIT1], b->exit_pc[0], b->exit_pc[1] };
+        u32 m[3] = { (u32)t[TIER_BYTES], env->fpmode_seen, b->ninsns };
+        fwrite(r, sizeof r, 1, f);
+        fwrite(m, sizeof m, 1, f);
+        fwrite(words[i], 4, b->ninsns, f);
+    }
+    u64 end = 0;
+    fwrite(&end, 8, 1, f);
+    fclose(f);
+    int fd = open(name, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+    if (fd >= 0) { (void)!write(fd, buf, len); close(fd); }
+    free(buf);
+}
+static void tier_reset(JitEnv *env) {
+    if (!env->tprof) return;
+    tier_dump(env);
+    memset(env->tprof, 0, env->nblocks * TIER_CTRS * sizeof(u64));
+    for (u32 i = 0; i < env->nblocks; i++) { free(env->tier_words[i]); env->tier_words[i] = NULL; }
+}
+static void tier_init(JitEnv *env) {
+    g_tier_dir = getenv("A64_TIERPROF");
+    size_t sz = JIT_MAX_BLOCKS * TIER_CTRS * sizeof(u64);
+    env->tprof = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (env->tprof == MAP_FAILED) abort();
+    madvise(env->tprof, sz, MADV_DONTFORK);
+    env->tier_words = calloc(JIT_MAX_BLOCKS, sizeof *env->tier_words);
+    if (!env->tier_words || !g_tier_dir) abort();
+}
+#endif
+
 static void jit_flush_all(JitEnv *env, int why) {
+#ifdef A64_TIERPROF
+    tier_reset(env);
+#endif
     if (UNLIKELY(__atomic_load_n(&g_jit_stats, __ATOMIC_RELAXED) > 0))
         __atomic_add_fetch(&g_jstat_flush[why], 1, __ATOMIC_RELAXED);
     if (madvise(env->hash, sizeof env->tables->hash, MADV_DONTNEED) != 0)
@@ -485,6 +551,9 @@ static int jit_env_init(JitEnv *env, CPU *c) {
     if (!be_available()) return -1;
     memset(env, 0, sizeof *env);
     env->c = c;
+#ifdef A64_TIERPROF
+    tier_init(env);
+#endif
     env->helper_exec1 = (void *)jit_exec1;
     env->helper_exec1_ic = (void *)jit_exec1_ic;
     env->helper_ld = (void *)jit_ld;
@@ -646,6 +715,12 @@ static void jit_drop_range(JitEnv *env, u64 first, u64 npages) {
  * this so an enabled stats report still gets written. */
 void jit_stats_flush(void) {
     pcache_flush();
+#ifdef A64_TIERPROF
+    as_lock();                  /* the process ends here: live threads only lose a few counts */
+    for (int i = 0; i < JIT_ENVS_MAX; i++)
+        if (g_jit_envs[i]) tier_dump(g_jit_envs[i]);
+    as_unlock();
+#endif
     if (__atomic_load_n(&g_jit_stats, __ATOMIC_RELAXED) > 0) jstat_dump();
 }
 
@@ -794,6 +869,92 @@ static void jit_verify_skew(JitEnv *env, u64 pc) {
     }
 }
 
+#ifdef A64_TIER2
+#include <sys/stat.h>
+/* Research build only: regions compiled ahead by research/forge-dbt, installed
+ * in place of the translation of their first block when the guest words match.
+ * image.rs writes the file; the layout is described there. */
+typedef struct { u32 nranges, nwords, code_len, entry, nepi, nchain; } Tier2Rec;
+static const u8 *g_tier2;
+static u32 g_tier2_seen;
+
+static const u8 *tier2_file(void) {
+    if (!g_tier2_seen) {
+        g_tier2_seen = 1;
+        const char *name = getenv("A64_TIER2");
+        int fd = name ? open(name, O_RDONLY | O_CLOEXEC) : -1;
+        struct stat st;
+        if (fd >= 0 && fstat(fd, &st) == 0) {
+            void *p = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_SHARED, fd, 0);
+            if (p != MAP_FAILED) g_tier2 = p;
+        }
+        if (fd >= 0) close(fd);
+    }
+    return g_tier2;
+}
+
+/* An exit is a slot of a JBlock, which has two: a region takes as many blocks
+ * as it needs, and only the first is looked up. chain = { pc, site | id << 32 }. */
+static JBlock *tier2_install(JitEnv *env, u64 pc, u32 ninsns, const u8 *code, u32 len, u32 entry,
+                             const u32 *epi, u32 nepi, const u64 (*chain)[2], u32 nchain) {
+    u32 nb = nchain > 2 ? (nchain + 1) / 2 : 1;
+    if (env->nblocks + nb > JIT_MAX_BLOCKS || (size_t)(env->end - env->ptr) < len) return NULL;
+    JBlock *b = &env->arena[env->nblocks];
+    u8 *rw = env->ptr;
+    const u8 *rx = rx_of(env, rw);
+    memcpy(rw, code, len);
+    for (u32 i = 0; i < nepi; i++) {
+        s32 rel = (s32)(env->epilogue_rx - (rx + epi[i] + 4));
+        memcpy(rw + epi[i], &rel, 4);
+    }
+    for (u32 k = 0; k < nb; k++) {
+        b[k] = (JBlock){ .pc = pc, .ninsns = ninsns, .code = rx + entry, .in_head = ~0u, .exit_pc = { ~0ull, ~0ull } };
+        for (u32 s = 0; s < 2 && 2 * k + s < nchain; s++) {
+            const u64 *x = chain[2 * k + s];
+            u32 eid = ((env->nblocks + k) << 1) | s;
+            b[k].exit_pc[s] = x[0];
+            b[k].exit_off[s] = (u32)x[1] - entry;
+            memcpy(rw + (x[1] >> 32), &eid, 4);
+        }
+    }
+    env->nblocks += nb;
+    b->hash_next = env->hash[hash_pc(pc)];
+    env->hash[hash_pc(pc)] = b;
+    JBlock **ph = &env->pages[(u32)(pc >> 12) & (JIT_PAGE_TBL - 1)];
+    b->page_next = *ph;
+    *ph = b;
+    codemap_mark(pc);
+    be_flush_icache(rx, rw, len);
+    env->ptr = env->cache_rw + (((rw + len - env->cache_rw) + 15) & ~15L);
+    return b;
+}
+
+static JBlock *tier2_lookup(JitEnv *env, CPU *c, u64 pc) {
+    const u8 *f = tier2_file();
+    if (!f) return NULL;
+    const u64 *h = (const u64 *)f;
+    u64 mask = h[1] - 1;
+    for (u64 i = (pc >> 2) * 0x9e3779b97f4a7c15ull >> 32 & mask; h[2 + 2 * i]; i = (i + 1) & mask) {
+        if (h[2 + 2 * i] != pc) continue;
+        const Tier2Rec *r = (const Tier2Rec *)(f + h[3 + 2 * i]);
+        const u64 *range = (const u64 *)(r + 1);
+        const u32 *w = (const u32 *)(range + 2 * r->nranges), *epi = w + r->nwords;
+        int ok = 1;
+        for (u32 k = 0; ok && k < r->nranges; k++)
+            for (u64 at = range[2 * k], end = at + 4 * range[2 * k + 1]; ok && at < end; at += 4) {
+                u32 insn;
+                ok = mem_ifetch(c, at, &insn) && insn == *w++;
+            }
+        g_tls.pend_exc.valid = false;
+        if (!ok) continue;
+        const u64 (*chain)[2] = (const void *)(((uintptr_t)(epi + r->nepi) + 7) & ~7ul);
+        return tier2_install(env, pc, (u32)range[1], (const u8 *)(chain + r->nchain), r->code_len, r->entry,
+                             epi, r->nepi, chain, r->nchain);
+    }
+    return NULL;
+}
+#endif
+
 static JBlock *jit_translate(JitEnv *env, CPU *c, u64 pc) {
     if (!t_ir) {
         t_ir = malloc(sizeof *t_ir);
@@ -811,6 +972,10 @@ retry:
     if (env->nblocks >= JIT_MAX_BLOCKS) jit_flush_all(env, FL_BLOCKS);
     else if (env->nedges + 2 > 2 * JIT_MAX_BLOCKS) jit_flush_all(env, FL_EDGES);
     else if ((size_t)(env->end - env->ptr) < JIT_BLOCK_MAX_BYTES) jit_flush_all(env, FL_BYTES);
+#ifdef A64_TIER2
+    JBlock *t2 = tier2_lookup(env, c, pc);
+    if (t2) return t2;
+#endif
     if (pc_on && !pc_tried) {
         pc_tried = 1;
         pc_hit = pcache_lookup(c, pc, env->fpmode_seen, pc_ent);
@@ -862,6 +1027,12 @@ retry:
 
     if (UNLIKELY(__atomic_load_n(&g_jit_stats, __ATOMIC_RELAXED) > 0))
         __atomic_add_fetch(&g_jstat_ntrans, 1, __ATOMIC_RELAXED);
+#ifdef A64_TIERPROF
+    env->tprof[(b - env->arena) * TIER_CTRS + TIER_BYTES] = (u64)(e.rw - env->ptr);
+    u32 *words = env->tier_words[b - env->arena] = malloc(4 * n);
+    if (!words) abort();
+    memcpy(words, t_ir->src, 4 * n);
+#endif
     env->nblocks++;
     b->hash_next = env->hash[hash_pc(pc)];
     env->hash[hash_pc(pc)] = b;
@@ -981,6 +1152,11 @@ void jit_thread_exit(void) {
     if (!env->active) return;
     if (__atomic_load_n(&g_jit_stats, __ATOMIC_RELAXED) > 0) jstat_merge(env->c->icount);
     registry_del(env);
+#ifdef A64_TIERPROF
+    tier_reset(env);
+    munmap(env->tprof, JIT_MAX_BLOCKS * TIER_CTRS * sizeof(u64));
+    free(env->tier_words);
+#endif
     jit_env_destroy(env);
 }
 
@@ -997,6 +1173,16 @@ static void jit_service_interrupt(JitEnv *env) {
         env->inval_gen_seen = g;
         jit_flush_all(env, FL_INVAL);   /* another thread invalidated code: start over */
     }
+}
+
+/* prev was not invalidated since it left: it is still in the hash. */
+static int still_linked(JitEnv *env, const JBlock *prev) {
+    const JBlock *head = jit_lookup(env, prev->pc);
+#ifdef A64_TIER2
+    return head && head->code == prev->code;
+#else
+    return head == prev;
+#endif
 }
 
 void jit_run(CPU *c) {
@@ -1084,7 +1270,7 @@ void jit_run(CPU *c) {
          * block was invalidated in between (no longer in the hash). */
         if (prev && prev->exit_pc[prev_slot] == b->pc &&
             !prev->patched[prev_slot] &&
-            jit_lookup(env, prev->pc) == prev &&
+            still_linked(env, prev) &&
             env->nedges < 2 * JIT_MAX_BLOCKS) {
             be_patch_chain(env, prev, prev_slot, b->code);
             be_flush_icache(prev->code + prev->exit_off[prev_slot],

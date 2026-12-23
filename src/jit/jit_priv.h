@@ -48,6 +48,13 @@
  * because blocks are bump-allocated, so a lookup is a binary search. */
 typedef struct { u32 fast, slow; } JFixup;
 
+#ifdef A64_TIERPROF
+/* Research build (-DA64_TIERPROF, docs/roadmap.md "Forge as a second tier"):
+ * per-block counters of entries and of the two chainable exits, written to
+ * A64_TIERPROF=<dir> when the translations are dropped. */
+enum { TIER_EXEC, TIER_EXIT0, TIER_EXIT1, TIER_BYTES, TIER_CTRS };
+#endif
+
 /* Exit identifiers returned by a block run: (block index << 1) | slot for a
  * chainable exit that just went back to the dispatcher, EXIT_NONE otherwise.
  * jit_run patches the exit site to jump straight to the successor block. */
@@ -122,6 +129,10 @@ typedef struct JitEnv {
                                  * code stores a translate-time constant here
                                  * and movdqu-loads it (x86 pshufb LUTs and
                                  * byte-shift masks; no RIP-relative pools) */
+#ifdef A64_TIERPROF
+    u64 *tprof;                 /* research build only: TIER_CTRS counters per block */
+    u32 **tier_words;           /* the guest words of each block */
+#endif
     u32 slowmem;                /* A64_JIT_SLOWMEM: every mem op takes the
                                  * helper path (fast-path codegen bisection) */
     /* Sticky union of the FP modes (FPMODE_*) this thread's guest has asked
