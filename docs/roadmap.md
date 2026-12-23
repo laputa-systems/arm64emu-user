@@ -568,7 +568,8 @@ needed no change.
 *Correctness, measured.* 2,493 regions from Crabc, 100 random states each,
 showed no difference from the interpreter in registers, flags, memory, PC or
 fault position at any of five optimization levels (249,300 runs a level, 141,700
-of them ending in a fault). The existing emitter, checked the same way on
+of them ending in a fault). The 300 hottest, as traces and as single blocks, also
+ran 2,000 states each with none (1.2 million runs). The existing emitter, checked the same way on
 single blocks, showed none either.
 
 *Coverage, measured.* All but about 0.4% of the guest instructions executed in
