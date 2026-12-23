@@ -795,7 +795,9 @@ static u32 f64_to_f32_round_odd(double x) {
     if (mag >= 0x7ff0000000000000ULL) {                /* Inf / NaN */
         if (mag > 0x7ff0000000000000ULL && !(mag & 0x8000000000000ULL))
             g_fpexc |= FPSR_IOC;                       /* signaling NaN */
-        return sign | (mag > 0x7ff0000000000000ULL ? 0x7fc00000u : 0x7f800000u);
+        if (mag > 0x7ff0000000000000ULL)               /* FPConvertNaN keeps the top payload bits */
+            return sign | 0x7fc00000u | (u32)((mag >> 29) & 0x3fffffu);
+        return sign | 0x7f800000u;
     }
     if (mag == 0) return sign;                         /* +/- zero */
     if (g_fz && mag < 0x3810000000000000ULL) {         /* FPCR.FZ: |x| < 2^-126 */
@@ -2120,12 +2122,18 @@ static double fop_d_raw(unsigned op, double n, double m, double d) {
             if (n == m) return __builtin_signbit(n) ? n : m;
             return n < m ? n : m;
         case FOP_MAXNM:
-            if (is_snan_d(n) || is_snan_d(m)) g_fpexc |= FPSR_IOC;
+            if (is_snan_d(n) || is_snan_d(m)) {        /* only a quiet NaN yields to a number */
+                g_fpexc |= FPSR_IOC;
+                return is_snan_d(n) ? n : m;
+            }
             if (__builtin_isnan(n)) return m;
             if (__builtin_isnan(m)) return n;
             return fop_d_raw(FOP_MAX, n, m, d);
         case FOP_MINNM:
-            if (is_snan_d(n) || is_snan_d(m)) g_fpexc |= FPSR_IOC;
+            if (is_snan_d(n) || is_snan_d(m)) {        /* only a quiet NaN yields to a number */
+                g_fpexc |= FPSR_IOC;
+                return is_snan_d(n) ? n : m;
+            }
             if (__builtin_isnan(n)) return m;
             if (__builtin_isnan(m)) return n;
             return fop_d_raw(FOP_MIN, n, m, d);
@@ -2176,12 +2184,18 @@ static float fop_s_raw(unsigned op, float n, float m, float d) {
             if (n == m) return __builtin_signbit(n) ? n : m;
             return n < m ? n : m;
         case FOP_MAXNM:
-            if (is_snan_s(n) || is_snan_s(m)) g_fpexc |= FPSR_IOC;
+            if (is_snan_s(n) || is_snan_s(m)) {        /* only a quiet NaN yields to a number */
+                g_fpexc |= FPSR_IOC;
+                return is_snan_s(n) ? n : m;
+            }
             if (__builtin_isnan(n)) return m;
             if (__builtin_isnan(m)) return n;
             return fop_s_raw(FOP_MAX, n, m, d);
         case FOP_MINNM:
-            if (is_snan_s(n) || is_snan_s(m)) g_fpexc |= FPSR_IOC;
+            if (is_snan_s(n) || is_snan_s(m)) {        /* only a quiet NaN yields to a number */
+                g_fpexc |= FPSR_IOC;
+                return is_snan_s(n) ? n : m;
+            }
             if (__builtin_isnan(n)) return m;
             if (__builtin_isnan(m)) return n;
             return fop_s_raw(FOP_MIN, n, m, d);
@@ -2793,8 +2807,9 @@ static void simd_across(CPU *c, u32 insn) {
     if (U == 1 && (opc == 0x0c || opc == 0x0f)) {
         unsigned a = BIT(23);
         unsigned fop = (opc == 0x0f) ? (a ? FOP_MIN : FOP_MAX) : (a ? FOP_MINNM : FOP_MAXNM);
-        float acc = vget_s(&c->v[Rn], 0);
-        for (unsigned i = 1; i < 4; i++) acc = fop_s(fop, acc, vget_s(&c->v[Rn], i), 0);
+        /* Reduce() halves the vector, which decides among several NaNs. */
+        float acc = fop_s(fop, fop_s(fop, vget_s(&c->v[Rn], 0), vget_s(&c->v[Rn], 1), 0),
+                               fop_s(fop, vget_s(&c->v[Rn], 2), vget_s(&c->v[Rn], 3), 0), 0);
         V128 r; r.d[0] = r.d[1] = 0; vset_s(&r, 0, acc); c->v[Rd] = r;
         return;
     }
@@ -2803,10 +2818,11 @@ static void simd_across(CPU *c, u32 insn) {
         unsigned a = BIT(23);
         unsigned fop = (opc == 0x0f) ? (a ? FOP_MIN : FOP_MAX) : (a ? FOP_MINNM : FOP_MAXNM);
         unsigned n = Q ? 8 : 4;
-        double acc = f16_to_f64(c->v[Rn].h[0]);
-        for (unsigned i = 1; i < n; i++)
-            acc = fop_d(fop, acc, f16_to_f64(c->v[Rn].h[i]), 0);
-        V128 r; r.d[0] = r.d[1] = 0; r.h[0] = f64_to_f16(acc); c->v[Rd] = r;
+        double t[8];
+        for (unsigned i = 0; i < n; i++) t[i] = f16_to_f64(c->v[Rn].h[i]);
+        for (; n > 1; n /= 2)
+            for (unsigned i = 0; i < n / 2; i++) t[i] = fop_d(fop, t[2 * i], t[2 * i + 1], 0);
+        V128 r; r.d[0] = r.d[1] = 0; r.h[0] = f64_to_f16(t[0]); c->v[Rd] = r;
         return;
     }
 
