@@ -1,0 +1,50 @@
+name: isa-diff probe (temporary)
+
+on:
+  push:
+    branches: [test/isa-diff]
+    paths: [.github/workflows/isa-diff-probe.yml]
+
+permissions:
+  contents: read
+
+jobs:
+  hardware:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Fetch pinned tool and specification
+        env:
+          GIT_LFS_SKIP_SMUDGE: "1"
+        run: |
+          mkdir spec src results
+          git clone -q https://trylle.com/xlab/tinyarm src
+          git -C src checkout -q 65d5bdf6e3b454ce7402bc3f89c7acfa4cca6544
+          curl -sSfL -o spec/a.tar.gz https://developer.arm.com/-/media/developer/products/architecture/armv9-a-architecture/2023-03/ISA_A64_xml_A_profile-2023-03.tar.gz
+          echo "4be65585693d1bf1f1765bcc1a2493ce5df99718cc33d6e98fc3e83f76019bfd  spec/a.tar.gz" | sha256sum -c
+          tar -xzf spec/a.tar.gz -C spec ISA_A64_xml_A_profile-2023-03
+      - name: Generate cases
+        run: |
+          T=src/tools/isa-diff
+          python3 -I $T/spec.py spec/ISA_A64_xml_A_profile-2023-03 spec/encodings.json
+          python3 -I $T/gen.py spec/encodings.json spec/s1.bin --words $T/privileged.txt --budget 120 --feature-budget 30 --random 200000 --seed 5
+          python3 -I $T/streams.py spec/encodings.json spec/t1.bin --streams 200000 --seed 59
+          sha256sum -c <<'EOF'
+          da5f1c37e074adcc4f75ace36f5e1c878a83e38a0115423b3a4b9d1f7b7b96e5  spec/s1.bin
+          8b7f34cfb78ceb205cb70095c1a074e9bc14d66b38ab8100c522fecdb88b9cfc  spec/t1.bin
+          EOF
+      - name: Run on the CPU
+        run: |
+          gcc -static -O2 -fno-stack-protector -Wall -o results/hwrun src/tools/isa-diff/hwrun.c
+          (uname -a; lscpu; grep -m1 Features /proc/cpuinfo) | tee results/cpu.txt
+          for f in s1 t1; do
+            results/hwrun spec/$f.bin spec/$f.hw "$(nproc)" --twice
+            zstd -q -6 -T0 spec/$f.hw -o results/$f.hw.zst
+          done
+          ls -l results
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: isa-diff-hardware
+          path: results
+          retention-days: 3
+          compression-level: 0
