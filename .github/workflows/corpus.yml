@@ -165,6 +165,7 @@ jobs:
           SHARD: ${{ matrix.shard }}
         run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- xsh "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot" --stride "$XSH_STRIDE" --shards "$XSH_SHARDS" --shard "$SHARD"'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
         with:
           name: chroot-xsh-${{ matrix.shard }}
           path: out/chroot
@@ -176,7 +177,7 @@ jobs:
       - native-arm64
       - chroot-x86_64
       - chroot-x86_64-xsh
-    if: needs.changes.outputs.code == 'true'
+    if: ${{ !cancelled() && needs.native-arm64.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read

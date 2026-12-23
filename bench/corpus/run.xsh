@@ -3,6 +3,7 @@
 
 # Without an emulator the suite runs natively.
 type Target = {corpus: Path, rootfs: Path, emulator: Path?, scripts: Path}
+enum TestStatus: Str { Passed = "ok", Failed = "FAILED", TimedOut = "TIMEOUT", Skipped = "skipped" }
 type ShardManifest = {shard: Int, shards: Int, stride: Int, tests: Int}
 type ShardLog = {body: List[Str], passed: Int, failed: Int, skipped: Int}
 
@@ -150,10 +151,7 @@ proc parse_shard_log(shard: Int, expected: List[Str], lines: List[Str]) -> Resul
     let result_match = rx"^([^ ]*::[^ ]*) \.\.\. ([A-Za-z]*).*$".captures(line)
     continue when result_match.is_empty()
     let id = result_match[1]
-    let status = result_match[2]
-    guard status in ["ok", "FAILED", "TIMEOUT", "skipped"] else {
-      fail f"xsh shard {shard}: unrecognized result status '{status}' for {id}"
-    }
+    let status = result_match[2].require(TestStatus).context(f"xsh shard {shard}: unrecognized result status '{result_match[2]}' for {id}")?
     guard id in expected_set else {
       fail f"xsh shard {shard}: result for {id} is not in the shard selection"
     }
@@ -161,7 +159,12 @@ proc parse_shard_log(shard: Int, expected: List[Str], lines: List[Str]) -> Resul
       fail f"xsh shard {shard}: duplicate result for {id}"
     }
     seen[id] = true
-    if status == "ok" { ok_count += 1 } else if status == "FAILED" or status == "TIMEOUT" { failed_count += 1 } else { skipped_count += 1 }
+    match status {
+      Passed => ok_count += 1
+      Failed => failed_count += 1
+      TimedOut => failed_count += 1
+      Skipped => skipped_count += 1
+    }
   }
   for id in expected {
     guard id in seen else {
