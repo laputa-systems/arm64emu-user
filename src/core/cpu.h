@@ -131,6 +131,17 @@ static inline void set_xsp(CPU *c, unsigned n, u64 v) {
     if (n == 31) *cpu_cur_sp(c) = v; else c->x[n] = v;
 }
 
+/* The base of a load or store: Xn, or SP, which must be 16-byte aligned to be
+ * one (SCTLR_EL1.SA0, set by Linux). False with the SP alignment fault raised.
+ * A prefetch does not check; the instructions that do, do it before anything
+ * else about the access. */
+bool sp_align_fault(CPU *c);
+static inline bool ls_base(CPU *c, unsigned n, u64 *base) {
+    if (n != 31) { *base = c->x[n]; return true; }
+    *base = *cpu_cur_sp(c);
+    return !(*base & 15) || sp_align_fault(c);
+}
+
 /* 32/64-bit width helpers: result truncation when sf==0. */
 static inline u64 reg_x_sz(CPU *c, unsigned n, bool is64) {
     u64 v = reg_x(c, n);

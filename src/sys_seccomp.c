@@ -347,15 +347,17 @@ int seccomp_gate(CPU *c, u64 nr, const u64 *args, s64 *ret, u16 *trap_data, int 
         return 1;
     }
     case G_SECCOMP_RET_TRAP:
-        /* SIGSYS to the guest, syscall skipped, -ENOSYS left behind as the
-         * result like the kernel. A handler that inspects si_syscall/si_arch
-         * sees them; that is how a libseccomp-style trap handler identifies
-         * the call. The filter's low 16 bits ride along in si_errno, which is
-         * how one filter distinguishes several traps it installed. Delivery is
-         * deferred to the dispatcher (return 2): the signal frame has to
-         * capture the *result* in x0, and the handler's own arguments go into
-         * x0..x2 after that -- doing it here would have both overwritten. */
-        *ret = -ENOSYS;
+        /* SIGSYS to the guest, syscall skipped, the registers as the call had
+         * them: x0 is the first argument again (the kernel's syscall_rollback),
+         * in the frame the handler reads and after it returns, unless the
+         * handler writes a result there. A handler that inspects
+         * si_syscall/si_arch sees them; that is how a libseccomp-style trap
+         * handler identifies the call. The filter's low 16 bits ride along in
+         * si_errno, which is how one filter distinguishes several traps it
+         * installed. Delivery is deferred to the dispatcher (return 2): the
+         * frame captures x0, and the handler's own arguments go into x0..x2
+         * after that. */
+        *ret = (s64)args[0];
         *trap_data = (u16)(action & G_SECCOMP_RET_DATA);
         return 2;
     case G_SECCOMP_RET_TRACE: {

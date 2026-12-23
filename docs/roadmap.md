@@ -41,12 +41,12 @@ same Alpine rootfs with the tools the tests need, the same test ids, identity,
 limits, signals and variables. A probe checks that on every run, and the six
 facts that may differ are declared with a reason
 ([corpus comparison](corpus.md)). The comparison fails on a difference in
-either direction. Run 51304162700 (`df249c6`):
+either direction. Run 51331739067 (`81613ce`):
 
 | Suite | native arm64 | arm64chroot `-j` | Differ | Differ before equalization |
 |---|---|---|---|---|
-| Crabc | 777 ok, 3 failed, 5 ignored, 1 missing | 773 ok, 5 failed, 5 ignored, 3 missing | 6 | 7 |
-| XSH, every tenth test | 1,753 ok, 9 failed, 32 skipped | 1,742 ok, 15 failed, 36 skipped, 1 timeout | 11 | 51 |
+| Crabc | 778 ok, 3 failed, 5 ignored | 778 ok, 3 failed, 5 ignored | 0 | 7 |
+| XSH, every tenth test | 1,753 ok, 9 failed, 32 skipped | 1,742 ok, 16 failed, 36 skipped | 11 | 51 |
 
 The last column is run 51280569248 on `main`, counted by the same comparison.
 The old gate read only native passes, so it reported neither the 14 XSH
@@ -59,12 +59,10 @@ The remaining differences:
 
 | Cause | Tests |
 |---|---|
-| namespaces that are requested but not created (known limitations) | 6 XSH |
-| `SIOCSIFADDR` and `SIOCSIFNETMASK` unsupported | 1 XSH |
+| namespaces that are requested but not created (known limitations) | 7 XSH |
 | Landlock unsupported by design | 1 XSH |
-| signalfd and guest RT signals 63/64: two fail, and a hang hides three | 5 Crabc |
-| time limits on the 4-vCPU runner, listed as flaky: `gnu-od`, `uu-ln`, `seq` | 3 XSH |
-| native only: `signal_process` hung (known limitations) | 1 Crabc |
+| time limits on the 4-vCPU runner, listed as flaky: `uu-ln`, `seq` | 2 XSH |
+| `uu-sleep` signals the applet before it is ready, listed as flaky | 1 XSH |
 
 The nine XSH and three Crabc tests that fail on both sides are workload
 failures: the pinned XSH release has no `xsh-test-helper` and no
@@ -122,9 +120,6 @@ arm64chroot runs and one between the two qemu runs.
 These stay open in the reference. Each is evaluated against the kernel-backed
 personality rather than repaired in the legacy one.
 
-- **signalfd and guest RT signals 63/64** (Crabc: 2 tests and a hang). Guest
-  signals 63 and 64 are remapped on the host, and only a process-shared
-  pending queue for the remapped signals would let signalfd read them.
 - **Landlock.** `landlock_create_ruleset` is in the designed-ENOSYS set, so
   `--strict` stops `xsht` itself when `tests/xsh/stdlib/linux_confined.xsh`
   probes for Landlock. Natively those tests pass; under the emulator they skip.
@@ -136,8 +131,10 @@ personality rather than repaired in the legacy one.
   `/proc/self/ns/user` keeps its inode (`lsns`), and changing the
   propagation of `/` answers EPERM (`unshare`). Real namespaces belong to the
   kernel-backed personality.
-- **`SIOCSIFADDR` and `SIOCSIFNETMASK`** are unsupported, and the
-  `ifconfig` tests that set addresses fail.
+- **`SIOCSIFADDR` and `SIOCSIFNETMASK`** are unsupported. Translating them is
+  not enough for the `ifconfig` test that sets addresses, which first creates a
+  dummy link in a namespace of its own; and while namespaces are only requested,
+  the translated call would change the host's interface.
 - **Mount table.** Every bind reports the rootfs's file system type, so a bound
   `/sys` reads as `ext4`. No corpus test depends on it.
 - **A native Crabc test can hang.** `signal_process` hung on arm64 in run
@@ -214,7 +211,7 @@ Open arm64chroot classes, each with its root cause and next step:
 |---|---|---|---|
 | openat2 | 4 | Not implemented. | Fixed (#7). |
 | `/proc/<pid>/task/<tid>/syscall` | 3 | The file reads EACCES, so a test cannot see a sibling blocked in a syscall. | Fixed (#13). |
-| signalfd and guest RT signals 63/64 | 2, plus a hang | Guest signals 63 and 64 are remapped on the host. sigtimedwait finds them, but signalfd reads EAGAIN. | Open; see the known limitations. |
+| signalfd and guest RT signals 63/64 | 2, plus a hang | Host 62–64 were the emulator's own, so the guest's were held where signalfd and the pending set do not look. | Fixed: the emulator uses host 32 and 33 instead (`tests/fixtures/sigtop.c`). |
 | prlimit on a child | 1 | RLIMIT_NOFILE is virtualized per process, so another process's limit is unreachable and the call returns EPERM. | Fixed (#14). |
 | sync, syncfs | 2 | Host: a native `sync -f` took 107 s on the loaded host. | None in the emulator; run on an idle host. |
 
@@ -363,10 +360,12 @@ the suite missed.
 - **Rejected:** vendoring the Python tools, and a scheduled job that fetches
   the specification. Arm's notice limits its reproduction, so neither it nor
   anything derived from it is in this repository.
-- **Open, outside the CPU core or larger:** SP alignment checks are missing;
-  `si_addr` drops the tag byte, which the kernel reports, and a branch to a
-  tagged address keeps the tag, which the CPU strips;
-  `SECCOMP_RET_TRAP` puts the wrong x0 in the frame; many unallocated words
+- **Fixed later, from the same list:** SP alignment checks
+  (`tests/fixtures/spalign.c`), address tags in `si_addr` and in branch targets
+  (`tagaddr.c`), and x0 after `SECCOMP_RET_TRAP` (`seccomp_x0.c`). The kernel
+  reports the tag only to a handler with `SA_EXPOSE_TAGBITS`; the emulator
+  reported it to every one.
+- **Open, outside the CPU core or larger:** many unallocated words
   still execute; FPCR.DN and FPCR.AHP are not modelled; SSE misses Underflow in
   a sliver below the smallest normal. FEAT_MOPS was not checked, because the
   runner lacks it.

@@ -48,6 +48,7 @@
 #define G_SA_NOCLDSTOP 0x00000001
 #define G_SA_NOCLDWAIT 0x00000002
 #define G_SA_SIGINFO   0x00000004
+#define G_SA_EXPOSE_TAGBITS 0x00000800
 #define G_SA_ONSTACK   0x08000000
 #define G_SA_RESTART   0x10000000
 #define G_SA_NODEFER   0x40000000
@@ -210,14 +211,15 @@ static int sigq_limit(void) {
 static int sigq_next(int t) { return t + 1 == sigq_cap ? 0 : t + 1; }
 
 /* The queue's critical sections, where the capture handler must not land:
- * every host signal blocked but the host libc's own (32 up to its SIGRTMIN --
- * glibc's setxid broadcast and musl's __synccall wait for every thread to
- * answer theirs, and a thread that exits with one blocked never does), and
- * the mask before, to put back. By the raw syscall with the kernel's 64-bit
- * set: a sigfillset'd sigset_t is four bytes on 32-bit Bionic and blocked
- * nothing above 32 there -- none of the RT signals a flood is made of. */
+ * every host signal blocked, and the mask before, to put back. Where the host
+ * libc keeps its own numbers (sig_libc_numbers_ours) they stay open: glibc's
+ * setxid broadcast and musl's __synccall wait for every thread to answer
+ * theirs. By the raw syscall with the kernel's 64-bit set: a libc's sigfillset
+ * leaves its own numbers out, and those carry guest signals here. */
+static int sig_libc_numbers_ours(void);
 u64 sig_helper_mask(void) {
     u64 all = ~0ULL;
+    if (sig_libc_numbers_ours()) return all;
     for (int s = 32; s < SIGRTMIN && s <= 64; s++) all &= ~(1ULL << (s - 1));
     return all;
 }
@@ -279,12 +281,11 @@ static int sig_gateable(int hostsig) {
     }
 }
 
-/* Shut the gate: block every signal that may be blocked, in the mask this
- * handler returns to, so the queue takes nothing more until a consumer has
- * made room. Async-signal-safe -- it is a few stores into the frame the
- * kernel built for us. */
-static void sigq_gate(void *uctx) {
-    if (!uctx) return;
+/* Block `set` in the mask this handler returns to, and answer which of it was
+ * not blocked before. Async-signal-safe -- it is a few stores into the frame
+ * the kernel built for us. */
+static u64 frame_block(void *uctx, u64 set) {
+    if (!uctx) return 0;
     ucontext_t *uc = uctx;
     /* The kernel's own sigset -- 64 bits on every Linux architecture -- sits
      * at the front of this field whatever width the libc declares for it, and
@@ -302,14 +303,34 @@ static void sigq_gate(void *uctx) {
         w = sizeof m;
     if (w > sizeof m) w = sizeof m;
     memcpy(&m, &uc->uc_sigmask, w);
-    u64 gate = 0;
-    for (int i = 1; i <= 64 && i <= (int)(w * 8); i++)
-        if (sig_gateable(i)) gate |= 1ULL << (i - 1);
-    gate &= ~m;                     /* what was already blocked is not ours */
-    if (!gate) return;
-    m |= gate;
+    if (w < sizeof m) set &= (1ULL << (w * 8)) - 1;
+    set &= ~m;
+    if (!set) return 0;
+    m |= set;
     memcpy(&uc->uc_sigmask, &m, w);
-    __atomic_fetch_or(&sigq_gated, gate, __ATOMIC_RELAXED);
+    return set;
+}
+
+/* Shut the gate: block every signal that may be blocked, so the queue takes
+ * nothing more until a consumer has made room. What was already blocked is
+ * not the gate's to open. */
+static void sigq_gate(void *uctx) {
+    u64 gate = 0;
+    for (int i = 1; i <= 64; i++)
+        if (sig_gateable(i)) gate |= 1ULL << (i - 1);
+    gate = frame_block(uctx, gate);
+    if (gate) __atomic_fetch_or(&sigq_gated, gate, __ATOMIC_RELAXED);
+}
+
+/* A signal that reached a thread with no guest in it: one of the emulator's
+ * own (or a guest's, in the instant before it is one). They start with
+ * everything blocked, but musl opens 33 and 34 in every thread it starts. The
+ * process gets it back, for a guest thread to take. */
+static int sig_pass_on(int sig, siginfo_t *si, void *uctx) {
+    if (g_tls.tid) return 0;
+    frame_block(uctx, 1ULL << (sig - 1));
+    syscall(SYS_rt_sigqueueinfo, (pid_t)getpid(), sig, si);
+    return 1;
 }
 
 /* Unblock a set given as the kernel's own 64-bit mask. A libc's sigset_t may
@@ -591,17 +612,77 @@ static int sigq_pick(u64 allowed) {
  * (syscall_restart_internal). Cleared per dispatch. */
 __thread volatile sig_atomic_t g_sig_selfintr;
 
-/* Guest rt-signal remap: guest signals 32/33 are the *guest* libc's internal
- * numbers (its SIGTIMER/SIGCANCEL) but collide with the *host* libc's own
- * internal handlers, so they can never be raised as host signals. A POSIX
- * timer the guest arms with signo 32/33 (glibc/musl SIGEV_THREAD helpers do
- * exactly this) is instead created with a reserved high host RT signal and
- * translated back to the guest number at capture time. Armed on first use so
- * a guest that never touches 32/33 keeps the host numbers for itself. */
+/* Which host numbers stand for guest signals 32 and 33, the guest libc's
+ * SIGTIMER/SIGCANCEL/SIGSETXID. Normally themselves (sig_probe_reserved):
+ * every guest number is then its own host number, and the kernel's masks,
+ * pending sets and signalfds hold the guest's signals as they are. Only guest
+ * 33 shares its number, with the control-channel kick.
+ *
+ * A host that will not deliver its libc's internal numbers to us gets the
+ * older tier: high RT carriers, armed on first use and translated back at
+ * capture. There the three guest numbers the emulator took are caught
+ * unblocked and held in the ring. */
 static int g_sig_remap_host[2];           /* host carriers for guest 32, 33 */
 #define SIG_REMAP32_HOST g_sig_remap_host[0]
 #define SIG_REMAP33_HOST g_sig_remap_host[1]
 static int g_sig_remap_armed[2];          /* [0]: 32, [1]: 33 (atomic flags) */
+static int sig_libc_numbers_ours(void) { return SIG_REMAP32_HOST == 32; }
+
+/* Everything, the numbers a libc's sigfillset leaves out included. */
+static void host_fillset(sigset_t *s) { memset(s, 0xff, sizeof *s); }
+
+/* sigaction(2) for the numbers both libcs refuse as their own: 32 up to
+ * SIGRTMIN. The kernel's struct, which x86-64 will not take without a
+ * restorer. */
+struct KSigaction { void *handler; unsigned long flags; void *restorer; u64 mask; };
+#if defined(__x86_64__)
+#define KSA_RESTORER 0x04000000ul
+void a64_host_sigreturn(void);
+__asm__(".pushsection .text\n"
+        ".globl a64_host_sigreturn\n"
+        ".type a64_host_sigreturn,@function\n"
+        "a64_host_sigreturn:\n"
+        "    mov $15, %eax\n"
+        "    syscall\n"
+        ".size a64_host_sigreturn, .-a64_host_sigreturn\n"
+        ".popsection\n");
+#endif
+
+static int host_sigaction(int sig, const struct sigaction *sa, struct sigaction *old) {
+    if (sig < 32 || sig >= SIGRTMIN) return sigaction(sig, sa, old);
+#if defined(__x86_64__) || defined(__aarch64__)
+    struct KSigaction k, o;
+    if (sa) {
+        k.handler = (sa->sa_flags & SA_SIGINFO) ? (void *)sa->sa_sigaction
+                                                : (void *)sa->sa_handler;
+        k.flags = (unsigned long)(unsigned)sa->sa_flags;
+        k.restorer = NULL;
+#ifdef KSA_RESTORER
+        k.flags |= KSA_RESTORER;
+        k.restorer = (void *)a64_host_sigreturn;
+#endif
+        memcpy(&k.mask, &sa->sa_mask, sizeof k.mask);
+    }
+    if (syscall(SYS_rt_sigaction, sig, sa ? &k : NULL, old ? &o : NULL, (size_t)8) != 0)
+        return -1;
+    if (old) {
+        memset(old, 0, sizeof *old);
+        old->sa_flags = (int)(o.flags & 0xfffffffful);
+#ifdef KSA_RESTORER
+        old->sa_flags &= ~(int)KSA_RESTORER;
+#endif
+        if (old->sa_flags & SA_SIGINFO)
+            old->sa_sigaction = (void (*)(int, siginfo_t *, void *))o.handler;
+        else
+            old->sa_handler = (void (*)(int))o.handler;
+        memcpy(&old->sa_mask, &o.mask, sizeof o.mask);
+    }
+    return 0;
+#else
+    errno = EINVAL;
+    return -1;
+#endif
+}
 
 /* The third reserved number: the ptrace attach / de_thread call-out kick
  * (PTRACE_KICKSIG, ptrace.h). It lives here because all three are picked
@@ -729,13 +810,20 @@ static int sig_remap_to_guest(int sig) {
  * the host (fcntl F_GETSIG). */
 int sig_guest_nr(int sig) { return sig_remap_to_guest(sig); }
 
-/* ---- picking the three reserved host signals ----
+/* ---- picking the reserved host signals ----
  *
- * The emulator needs three host signal numbers of its own: the control-channel
- * kick and the two carriers above. The top of the RT range is the natural
- * choice -- nothing in practice sends SIGRTMAX, and the host libcs reserve from
- * the *bottom* (32/33) -- but choosing them at compile time assumed something
- * that is not always true: that the host can deliver the number we picked.
+ * A guest has all 64 numbers and the emulator needs one more, for its
+ * control-channel kick. A number taken from the guest's is lost to the
+ * kernel's masks, pending sets and signalfds, so the kick shares guest 33's:
+ * both guest libcs keep that one for a handler of their own (musl's SIGCANCEL,
+ * glibc's SIGSETXID), which is all a shared number can serve. The rest are
+ * themselves, which also keeps the order the kernel dequeues them in. That
+ * takes the host libc's internal numbers for ours. No emulator code may then
+ * call what makes a libc use them -- pthread_cancel, SIGEV_THREAD timers, the
+ * setuid family (sys_proc.c uses the raw calls).
+ *
+ * Where the host does not deliver those, three numbers come from the top of
+ * the RT range instead: the kick and a carrier each for guest 32 and 33.
  *
  * Under a user-mode emulator it may not. qemu-user reserves host RT signals for
  * itself and shifts the guest's range up, so the top three *target* RT signals
@@ -770,12 +858,10 @@ static int sig_deliverable(int sig) {
     sa.sa_sigaction = sig_probe_catcher;
     sa.sa_flags = SA_SIGINFO;
     sigemptyset(&sa.sa_mask);
-    if (sigaction(sig, &sa, &old) != 0) return 0;
+    if (host_sigaction(sig, &sa, &old) != 0) return 0;
 
-    sigset_t one, prev;
-    sigemptyset(&one);
-    sigaddset(&one, sig);
-    sigprocmask(SIG_UNBLOCK, &one, &prev);   /* an inherited block would hide it */
+    u64 one = 1ULL << (sig - 1), prev = 0;   /* an inherited block would hide it */
+    syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &one, &prev, (size_t)8);
 
     siginfo_t si;
     memset(&si, 0, sizeof si);
@@ -788,12 +874,43 @@ static int sig_deliverable(int sig) {
     int ok = syscall(SYS_rt_sigqueueinfo, (pid_t)getpid(), sig, &si) == 0 &&
              sig_probe_hit;
 
-    sigprocmask(SIG_SETMASK, &prev, NULL);
-    sigaction(sig, &old, NULL);
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &prev, NULL, (size_t)8);
+    host_sigaction(sig, &old, NULL);
     return ok;
 }
 
 static void sig_probe_host(void);
+
+/* A process's first pthread_create under glibc installs its setxid handler on
+ * 33 and unblocks 32 and 33. It is made here, for this process and all it
+ * forks, before a kick can meet that handler. */
+#ifdef __GLIBC__
+static void *settle_thread(void *arg) { return arg; }
+#endif
+static int sig_libc_settle(void) {
+#ifdef __GLIBC__
+    u64 mask = 0;
+    pthread_t t;
+    syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, &mask, (size_t)8);
+    if (pthread_create(&t, NULL, settle_thread, NULL) != 0) return 0;
+    pthread_join(t, NULL);
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &mask, NULL, (size_t)8);
+#endif
+    return 1;
+}
+
+/* The host libc's internal numbers, free to be used as the guest's? Bionic
+ * keeps more of them than the kernel's three and hands them to handlers of its
+ * own, so it is not asked. */
+static int sig_libc_numbers_free(void) {
+#ifdef __BIONIC__
+    return 0;
+#else
+    for (int s = 32; s < SIGRTMIN; s++)
+        if (!sig_deliverable(s)) return 0;
+    return sig_deliverable(33) && sig_deliverable(SIGRTMAX) && sig_libc_settle();
+#endif
+}
 
 void sig_probe_reserved(void) {
     int *slot[3] = { &g_sig_kicksig, &g_sig_remap_host[0], &g_sig_remap_host[1] };
@@ -802,6 +919,12 @@ void sig_probe_reserved(void) {
     g_sig_remap_host[1] = SIGRTMAX - 2;
 
     const char *cap = getenv("A64_SIGRT_MAX");
+    if (!(cap && *cap) && sig_libc_numbers_free()) {
+        g_sig_kicksig = g_sig_remap_host[1] = 33;
+        g_sig_remap_host[0] = 32;
+        sig_probe_host();
+        return;
+    }
     int top = SIGRTMAX;
     if (cap && *cap) {
         int n = atoi(cap);
@@ -1344,11 +1467,9 @@ static int sig_probe_sicode(void) {
     struct sigaction ign, old;
     memset(&ign, 0, sizeof ign);
     ign.sa_handler = SIG_IGN;   /* nothing left over can ever act */
-    if (sigaction(sig, &ign, &old) != 0) return 1;
-    sigset_t one, prev;
-    sigemptyset(&one);
-    sigaddset(&one, sig);
-    sigprocmask(SIG_BLOCK, &one, &prev);   /* blocked: queued, ignored or not */
+    if (host_sigaction(sig, &ign, &old) != 0) return 1;
+    u64 one = 1ULL << (sig - 1), prev = 0;   /* blocked: queued, ignored or not */
+    syscall(SYS_rt_sigprocmask, SIG_BLOCK, &one, &prev, (size_t)8);
 
     siginfo_t si, got;
     memset(&si, 0, sizeof si);
@@ -1371,8 +1492,8 @@ static int sig_probe_sicode(void) {
                  got.si_errno == si.si_errno &&
                  got.si_value.sival_int == si.si_value.sival_int;
     }
-    sigprocmask(SIG_SETMASK, &prev, NULL);   /* anything left is discarded */
-    sigaction(sig, &old, NULL);
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &prev, NULL, (size_t)8);   /* anything left is discarded */
+    host_sigaction(sig, &old, NULL);
     return ok;
 }
 
@@ -1425,15 +1546,12 @@ static int sig_probe_procpnd(void) {
     memset(&ign, 0, sizeof ign);
     ign.sa_handler = SIG_IGN;   /* nothing left over can ever act */
     if (sigaction(nr[0], &ign, &old[0]) != 0) return 0;
-    if (sigaction(nr[1], &ign, &old[1]) != 0) {
+    if (host_sigaction(nr[1], &ign, &old[1]) != 0) {
         sigaction(nr[0], &old[0], NULL);
         return 0;
     }
-    sigset_t both, prev;
-    sigemptyset(&both);
-    sigaddset(&both, nr[0]);
-    sigaddset(&both, nr[1]);
-    sigprocmask(SIG_BLOCK, &both, &prev);   /* blocked: queued, ignored or not */
+    u64 both = 1ULL << (nr[0] - 1) | 1ULL << (nr[1] - 1), prev = 0;
+    syscall(SYS_rt_sigprocmask, SIG_BLOCK, &both, &prev, (size_t)8);   /* queued, ignored or not */
     int queued = 0;
     for (int i = 0; i < 2; i++) {
         siginfo_t si;
@@ -1452,8 +1570,8 @@ static int sig_probe_procpnd(void) {
     struct timespec zero = { 0, 0 };
     siginfo_t got;
     while (syscall(SYS_rt_sigtimedwait, &both, &got, &zero, (size_t)8) > 0) ;
-    sigprocmask(SIG_SETMASK, &prev, NULL);
-    sigaction(nr[1], &old[1], NULL);
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &prev, NULL, (size_t)8);
+    host_sigaction(nr[1], &old[1], NULL);
     sigaction(nr[0], &old[0], NULL);
     return trust;
 }
@@ -2019,6 +2137,7 @@ notice:
 }
 
 static void host_catcher(int sig, siginfo_t *si, void *uctx) {
+    if (sig_pass_on(sig, si, uctx)) return;
     /* The host SIGCONT a tracer's attach woke a host-stopped tracee with
      * (ptrace_wake_stopped): the host's continue was the whole point, and a
      * kernel's attach sends no SIGCONT. */
@@ -2077,18 +2196,16 @@ static void sig_capture_push(PendSig *p, void *uctx) {
 /* A guest signal set as the host numbers that stand for it: what the kernel
  * can be asked to wait for or hold, which is the set sig_host_blockmask
  * mirrors. The numbers the emulator's own nets own are left out (a sent
- * instance of those reaches the ring instead), and the three reserved host
- * numbers stand for nothing of the guest's here: the kick is never blocked,
- * and each carrier's bit follows guest 32/33 -- ARMED OR NOT. Arming is lazy
+ * instance of those reaches the ring instead), the kick's among them, which
+ * is never blocked. On the carrier tier the carriers' numbers stand for
+ * nothing of the guest's here, and each one's bit follows guest 32/33 -- ARMED OR NOT. Arming is lazy
  * and per-process while a mask is per-thread: a thread whose mask was
  * mirrored before a sibling armed a carrier would otherwise be holding that
  * carrier because it blocks the guest number the carrier's host number
  * spells (a sigfillset does), with guest 32 itself unblocked -- and the
  * pthread_cancel aimed at it, or the timer signal its sigwait was entered
- * for, would wait in the kernel until its next mask change. A guest 62/63/64
- * of its own (the numbers the host uses for those three, when nothing is
- * armed) is caught unblocked and held in the ring instead, as every signal
- * used to be. */
+ * for, would wait in the kernel until its next mask change. The guest's own
+ * signals of those numbers are caught unblocked and held in the ring. */
 static u64 sig_set_to_host(u64 gset) {
     u64 hs = gset & ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)) |
                       (1ULL << (SIGSEGV - 1)) | (1ULL << (SIGBUS - 1)) |
@@ -2098,7 +2215,8 @@ static u64 sig_set_to_host(u64 gset) {
     hs &= ~((1ULL << (g_sig_kicksig - 1)) | (1ULL << (SIG_REMAP32_HOST - 1)) |
             (1ULL << (SIG_REMAP33_HOST - 1)));
     if (gset & (1ULL << 31)) hs |= 1ULL << (SIG_REMAP32_HOST - 1);
-    if (gset & (1ULL << 32)) hs |= 1ULL << (SIG_REMAP33_HOST - 1);
+    if ((gset & (1ULL << 32)) && SIG_REMAP33_HOST != g_sig_kicksig)
+        hs |= 1ULL << (SIG_REMAP33_HOST - 1);
     return hs;
 }
 u64 sig_guest_set_to_host(u64 gset) { return sig_set_to_host(gset); }
@@ -2116,12 +2234,13 @@ u64 sig_host_wait_mask(u64 gset) {
 int sig_arm_rt_remap(int guest_sig) {
     int idx = (guest_sig == 33);
     int host = idx ? SIG_REMAP33_HOST : SIG_REMAP32_HOST;
+    if (host == guest_sig) return host;   /* itself: its disposition is mirrored */
     if (!__atomic_exchange_n(&g_sig_remap_armed[idx], 1, __ATOMIC_ACQ_REL)) {
         struct sigaction sa;
         memset(&sa, 0, sizeof sa);
         sa.sa_sigaction = host_catcher;
         sa.sa_flags = SA_SIGINFO;             /* deliberately no SA_RESTART */
-        sigfillset(&sa.sa_mask);
+        host_fillset(&sa.sa_mask);
         sigaction(host, &sa, NULL);
     }
     return host;
@@ -2144,7 +2263,8 @@ static u64 sig_host_pending(void) {
     u64 m = 0;
     for (int i = 1; i <= 64; i++)
         if (hp & (1ULL << (i - 1))) {
-            if (i == g_sig_kicksig || i == 32 || i == 33) continue;   /* the host's own */
+            if (i == g_sig_kicksig || (!sig_libc_numbers_ours() && (i == 32 || i == 33)))
+                continue;   /* the emulator's or the host libc's own */
             m |= 1ULL << (sig_remap_to_guest(i) - 1);
         }
     return m;
@@ -2159,15 +2279,9 @@ u64 sig_pending_set(void) {
     return m;
 }
 
-/* The host signal number to raise on the guest's behalf. Guest 32/33 are its
- * libc's own SIGCANCEL/SIGSETXID -- pthread_cancel sends one, and glibc's
- * setuid() broadcasts the other to every thread -- but those numbers are the
- * *host* libc's internals and cannot be raised as themselves: a glibc host
- * takes the stray signal in its own setxid handler and dereferences a NULL
- * command block, and a musl host has no handler at all and dies of the default
- * action. Either way the emulator is killed instead of the guest receiving its
- * signal. Route them onto the reserved carrier, which the capture handler maps
- * back to 32/33 (sig_remap_to_guest) before the guest ever sees it. */
+/* The host signal number to raise on the guest's behalf: the guest's own, but
+ * on the carrier tier for guest 32/33. There the host libc still owns those
+ * numbers, and one raised as itself would run its handler, or kill us. */
 int sig_send_host_nr(int guest_sig) {
     return (guest_sig == 32 || guest_sig == 33) ? sig_arm_rt_remap(guest_sig)
                                                 : guest_sig;
@@ -2400,7 +2514,7 @@ void sig_install_sigsys_net(void) {
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = sigsys_net;
     sa.sa_flags = SA_SIGINFO;
-    sigfillset(&sa.sa_mask);
+    host_fillset(&sa.sa_mask);
     sigaction(SIGSYS, &sa, NULL);
 }
 
@@ -2415,6 +2529,9 @@ void sig_install_sigsys_net(void) {
  * capture queue, so the guest keeps full use of the signal. The net owns
  * PTRACE_KICKSIG for the process lifetime (sig_host_update skips it). */
 static void sig_kick_net(int sig, siginfo_t *si, void *uctx) {
+    int attach = si->si_code == SI_QUEUE && si->si_value.sival_int == PT_KICK_MAGIC;
+    /* An attach may be to this very thread, which is about to be a guest's. */
+    if (sig_pass_on(sig, si, uctx) && !attach) return;
     /* Each of the emulator's own uses below exists to get this thread out of
      * a host wait, and each can land where a capture can -- inside the
      * dispatcher, after the run loop's SVC check and before the host syscall
@@ -2423,7 +2540,7 @@ static void sig_kick_net(int sig, siginfo_t *si, void *uctx) {
      * as a tracee blocked in read(2) was rewinding the SVC its SEIZE had cut
      * short, left the tracer waiting for a stop that never came. So each
      * arms the kick timer there, as a capture does ("the capture kick"). */
-    if (si->si_code == SI_QUEUE && si->si_value.sival_int == PT_KICK_MAGIC) {
+    if (attach) {
         g_ptrace_kick = 1;
         sig_selfintr();         /* ours: the guest must not see this EINTR */
         g_sig_npend = 1;            /* make the run loop exit its fast path */
@@ -2551,7 +2668,7 @@ void sig_install_sync_nets(void) {
         memset(&sa, 0, sizeof sa);
         sa.sa_sigaction = sync_net;
         sa.sa_flags = SA_SIGINFO;                 /* deliberately no SA_RESTART */
-        sigfillset(&sa.sa_mask);
+        host_fillset(&sa.sa_mask);
         sigaction(sigs[i], &sa, NULL);
     }
 }
@@ -2561,8 +2678,8 @@ void sig_install_kick_net(void) {
     memset(&sa, 0, sizeof sa);
     sa.sa_sigaction = sig_kick_net;
     sa.sa_flags = SA_SIGINFO;                     /* deliberately no SA_RESTART */
-    sigfillset(&sa.sa_mask);
-    sigaction(PTRACE_KICKSIG, &sa, NULL);
+    host_fillset(&sa.sa_mask);
+    host_sigaction(PTRACE_KICKSIG, &sa, NULL);
 }
 
 /* ---- handing a captured signal back to the process -------------------------
@@ -3496,7 +3613,7 @@ void sig_inherit_host_mask(struct Machine *m) {
 #endif
     k &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)) | (1ULL << 31) | (1ULL << 32));
     k &= ~((1ULL << (g_sig_kicksig - 1)) | (1ULL << (SIG_REMAP32_HOST - 1)) |
-           (1ULL << (SIG_REMAP33_HOST - 1)));   /* the host's numbers, not the guest's */
+           (1ULL << (SIG_REMAP33_HOST - 1)));   /* the emulator's numbers */
     g_tls.sigmask = k;
     sig_sync_host_mask(m);
 }
@@ -3575,7 +3692,7 @@ static void sig_chld_host(struct Machine *m) {
     if (h > GSIG_IGN || clonekids_signalling() || (reap && any) || ptrace_traced()) {
         sa.sa_sigaction = host_catcher;
         sa.sa_flags = SA_SIGINFO;                 /* deliberately no SA_RESTART */
-        sigfillset(&sa.sa_mask);
+        host_fillset(&sa.sa_mask);
     } else {
         sa.sa_handler = h == GSIG_IGN ? SIG_IGN : SIG_DFL;
     }
@@ -3588,7 +3705,8 @@ static void sig_chld_host(struct Machine *m) {
 /* sig_host_update's body, for callers that already hold sigact_lock. */
 static void sig_host_update_locked(struct Machine *m, int sig) {
     if (sig < 1 || sig > 64 || sig == SIGKILL || sig == SIGSTOP) return;
-    if (sig == 32 || sig == 33) return;          /* host-libc internal rt sigs */
+    if ((sig == 32 || sig == 33) && !sig_libc_numbers_ours())
+        return;                                  /* the host libc's own */
     if (sig == SIGSYS) return;                   /* owned by the SIGSYS net; guest
                                                     dispositions are honored via
                                                     the capture queue */
@@ -3645,7 +3763,7 @@ static void sig_host_update_locked(struct Machine *m, int sig) {
         if (sig_default_terminates(sig) || ptrace_traced()) {
             sa.sa_sigaction = host_catcher;
             sa.sa_flags = SA_SIGINFO;
-            sigfillset(&sa.sa_mask);
+            host_fillset(&sa.sa_mask);
         } else {
             sa.sa_handler = SIG_DFL;
         }
@@ -3654,9 +3772,9 @@ static void sig_host_update_locked(struct Machine *m, int sig) {
     } else {
         sa.sa_sigaction = host_catcher;
         sa.sa_flags = SA_SIGINFO;                 /* deliberately no SA_RESTART */
-        sigfillset(&sa.sa_mask);
+        host_fillset(&sa.sa_mask);
     }
-    sigaction(sig, &sa, NULL);
+    host_sigaction(sig, &sa, NULL);
 }
 
 void sig_host_update(struct Machine *m, int sig) {
@@ -3754,7 +3872,7 @@ void sig_inherit_host_dispositions(struct Machine *m) {
             s == SIG_REMAP32_HOST || s == SIG_REMAP33_HOST)
             continue;
         struct sigaction old;
-        if (sigaction(s, NULL, &old) == 0 && old.sa_handler == SIG_IGN)
+        if (host_sigaction(s, NULL, &old) == 0 && old.sa_handler == SIG_IGN)
             m->sigact[s].handler = GSIG_IGN;
     }
     for (int s = 1; s <= 64; s++)
@@ -4065,6 +4183,13 @@ static void deliver_to_handler(CPU *c, int sig, const PendSig *info) {
     sig_action_snapshot(m, sig, &snap);
     const GSigAction *act = &snap;
 
+    /* The tag of a fault's address is the handler's only if it asked for it
+     * (the kernel's hide_si_addr_tag_bits), and never the sigcontext's. */
+    PendSig shown = *info;
+    u64 fault_addr = is_sync_sig(sig) ? a64_untag_user(info->addr) : 0;
+    if (info->code > 0 && is_sync_sig(sig) && !(act->flags & G_SA_EXPOSE_TAGBITS))
+        shown.addr = fault_addr;
+
     int restart = sc_restart_wanted(c, (unsigned)act->flags);
     u64 saved_pc = c->pc, saved_x0 = c->x[0];
     if (restart) { saved_pc = g_tls.sc_svc_pc; saved_x0 = g_tls.sc_orig_x0; }
@@ -4093,7 +4218,7 @@ static void deliver_to_handler(CPU *c, int sig, const PendSig *info) {
     memset(fr, 0, sizeof fr);
 
     /* siginfo (LP64 layout: signo, errno, code, pad, fields at +16) */
-    siginfo_to_guest(fr + SI_OFF, sig, info);
+    siginfo_to_guest(fr + SI_OFF, sig, &shown);
 
     /* ucontext */
     u64 mask_to_save = g_tls.have_saved_sigmask ? g_tls.saved_sigmask
@@ -4106,7 +4231,7 @@ static void deliver_to_handler(CPU *c, int sig, const PendSig *info) {
     wr64(fr, UC_SIGMASK, mask_to_save);
 
     /* sigcontext */
-    wr64(fr, MC_FAULTADDR, is_sync_sig(sig) ? info->addr : 0);
+    wr64(fr, MC_FAULTADDR, fault_addr);
     for (int i = 0; i < 31; i++) wr64(fr, MC_REGS + 8u * (unsigned)i,
                                       (i == 0) ? saved_x0 : c->x[i]);
     wr64(fr, MC_SP, *cpu_cur_sp(c));
@@ -4578,12 +4703,9 @@ void guest_terminate_by_signal(CPU *c, int sig) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = SIG_DFL;
-    sigaction(sig, &sa, NULL);
-    sigset_t ss;
-    sigemptyset(&ss);
-    sigaddset(&ss, sig);
-    sigprocmask(SIG_UNBLOCK, &ss, NULL);
-    raise(sig);
+    host_sigaction(sig, &sa, NULL);
+    host_unblock_mask(1ULL << (sig - 1));
+    syscall(SYS_tgkill, getpid(), (pid_t)syscall(SYS_gettid), sig);
     _exit(128 + sig);
 }
 

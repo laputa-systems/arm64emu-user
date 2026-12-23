@@ -1131,7 +1131,7 @@ if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o tests/fixtures/seccomp_probe.bin \
             tests/fixtures/seccomp_probe.c 2>/dev/null; then
         got=$("$EMU" / tests/fixtures/seccomp_probe.bin 2>/dev/null)
-        expect=$'nonnp=-1 1\nnonnp_null=1\nnonnp_badflag=1\nnonnp_tsync_null=1\nnonnp_empty=1\navail_data=1\navail_errno=0\nnnp=0\nstrict=1 sig=1\nempty=1\nbadinsn=1\nbadflag=1\nlistener=1\nlistener_tsync=1\nlistener_badflag=1\nnotif_sizes=1\ndiv0=1\nmod0=1\nmod3=1\ninstall=0\nchdir=-1 1\ngetpid_ok=1\nmode=2\ninstall2=0\nwrite99=-1 1\nwrite1=0\nchdir2=-1 1\ninstall3=0\nchdir3=-1 1\ninstall4=0\ntrap sig=1 code=1 nr=1 arch=1 ret=-1 errno=1 data=1\nforked=1\nkilled=1 sig=1\nalu_neg=1\nnoswitch=1\ndone'
+        expect=$'nonnp=-1 1\nnonnp_null=1\nnonnp_badflag=1\nnonnp_tsync_null=1\nnonnp_empty=1\navail_data=1\navail_errno=0\nnnp=0\nstrict=1 sig=1\nempty=1\nbadinsn=1\nbadflag=1\nlistener=1\nlistener_tsync=1\nlistener_badflag=1\nnotif_sizes=1\ndiv0=1\nmod0=1\nmod3=1\ninstall=0\nchdir=-1 1\ngetpid_ok=1\nmode=2\ninstall2=0\nwrite99=-1 1\nwrite1=0\nchdir2=-1 1\ninstall3=0\nchdir3=-1 1\ninstall4=0\ntrap sig=1 code=1 nr=1 arch=1 ret=0 errno=0 data=1\nforked=1\nkilled=1 sig=1\nalu_neg=1\nnoswitch=1\ndone'
         if [ "$got" = "$expect" ]; then pass=$((pass+1)); echo "PASS fixture: seccomp_probe"
         else
             fail=$((fail+1)); echo "FAIL fixture: seccomp_probe"
@@ -2561,7 +2561,7 @@ fixture_verdict() {   # fixture_verdict <label> <expected> <got>
     if [ "$got" = "$expect" ]; then pass=$((pass+1)); echo "PASS fixture: $label"
     else
         fail=$((fail+1)); echo "FAIL fixture: $label"
-        diff <(echo "$expect") <(echo "$got") | head -6 | sed 's/^/     /'
+        diff <(echo "$expect") <(echo "$got") | head -24 | sed 's/^/     /'
     fi
 }
 
@@ -2599,6 +2599,12 @@ check_fixture() {   # check_fixture <name> <expected> ["VAR=VAL ..." <tier-label
         sc=(-E "TMPDIR=$A64_SCRATCH")
     got=$("$EMU" "${sc[@]}" / "tests/fixtures/$name.bin" 2>/dev/null)
     fixture_verdict "$name" "$expect" "$got"
+    # A NATIVE-ORACLE marker holds the expected block to a real arm64 kernel
+    # wherever the suite runs on one.
+    if grep -qm1 'NATIVE-ORACLE' "tests/fixtures/$name.c" && a64_host_arm64 && a64_native_exec_works; then
+        got=$("tests/fixtures/$name.bin" 2>/dev/null)
+        fixture_verdict "$name (native)" "$expect" "$got"
+    fi
     # The fallback tiers the same expectations have to survive: what the guest
     # reads must not depend on which tier the host let the emulator use. Each
     # is an environment (unquoted on purpose -- a tier may need more than one
@@ -3487,6 +3493,17 @@ fi
 # not even empty the inheritable set. The expected block is a real kernel's,
 # taken natively as uid 1000 with no capabilities.
 check_fixture capset $'badver=-22 version_is_v3=1\nnull_data=-14\nother_pid_null_data=-1\nnegative_pid=-1\nempty=0\nempty_own_pid=0\nempty_v1=0\nv1_ignores_second_word=0\nraise_inh=-1\nraise_perm=-1\nraise_eff=-1\nraise_cap40=-1\nraise_cap41=0\nraise_cap63=0\nafter rc=0 eff=0,0 perm=0,0 inh=0,0\ndone'
+# Every blocked real-time signal, 62 to 64 included, waits in the kernel's
+# pending set, where sigpending, sigtimedwait and a signalfd find it.
+check_fixture sigtop $'34 pending=1 queued=1 sent=1 empty=1\n35 pending=1 queued=1 sent=1 empty=1\n61 pending=1 queued=1 sent=1 empty=1\n62 pending=1 queued=1 sent=1 empty=1\n63 pending=1 queued=1 sent=1 empty=1\n64 pending=1 queued=1 sent=1 empty=1\n34 idle=0 ready=1 records=2 nr=34,34 code=-6,-1 val=7 pid=1 drained=1\n35 idle=0 ready=1 records=2 nr=35,35 code=-6,-1 val=7 pid=1 drained=1\n61 idle=0 ready=1 records=2 nr=61,61 code=-6,-1 val=7 pid=1 drained=1\n62 idle=0 ready=1 records=2 nr=62,62 code=-6,-1 val=7 pid=1 drained=1\n63 idle=0 ready=1 records=2 nr=63,63 code=-6,-1 val=7 pid=1 drained=1\n64 idle=0 ready=1 records=2 nr=64,64 code=-6,-1 val=7 pid=1 drained=1\norder 34 35 61 62 63 64\n34 wait=1 status=0 from=1\n35 wait=1 status=0 from=1\n61 wait=1 status=0 from=1\n62 wait=1 status=0 from=1\n63 wait=1 status=0 from=1\n64 wait=1 status=0 from=1\n34 tracer=0 pending=1 taken=1\n35 tracer=0 pending=1 taken=1\n61 tracer=0 pending=1 taken=1\n62 tracer=0 pending=1 taken=1\n63 tracer=0 pending=1 taken=1\n64 tracer=0 pending=1 taken=1\n61 thread=1 value=202\n62 thread=1 value=203\n63 thread=1 value=204\n64 thread=1 value=205\n34 dies=34\n35 dies=35\n61 dies=61\n62 dies=62\n63 dies=63\n64 dies=64'
+# x0 after a filtered call: the error of a RET_ERRNO, the first argument again
+# after a RET_TRAP -- in the SIGSYS frame, and after a handler that leaves it.
+check_fixture seccomp_x0 $'trap x0=77 args=1 frames=1 frame x0=77 args=1\ntrap -EINTR x0=-4 args=1 frames=1 frame x0=-4 args=1\ntrap answered x0=4242 args=1 frames=1 frame x0=77 args=1\nerrno x0=-13 args=1 frames=0\nerrno 0 x0=0 args=1 frames=0\nerrno 5000 x0=-4095 args=1 frames=0\ntrace, no tracer x0=-38 args=1 frames=0'
+# The top byte of an address: ignored by an access, shown in si_addr only with
+# SA_EXPOSE_TAGBITS, stripped by a branch, a handler's entry and a sigreturn.
+check_fixture tagaddr $'data 42\nexpose=0\nunmapped sig=11 code=1 addr=00/1 fault=00/1\nreadonly sig=11 code=2 addr=00/1 fault=00/1\nmisaligned sig=7 code=1 addr=00/1 fault=00/1\nbit55 sig=11 code=1 addr=5a/1 fault=5a/1\nbranch sig=11 code=1 addr=00/1 pc=00/1\nbranch+2 sig=7 code=1 addr=00/1 pc=00/1\nbranch55 sig=11 code=1 addr=5a/1 pc=5a/1\nexpose=1\nunmapped sig=11 code=1 addr=5a/1 fault=00/1\nreadonly sig=11 code=2 addr=5a/1 fault=00/1\nmisaligned sig=7 code=1 addr=5a/1 fault=00/1\nbit55 sig=11 code=1 addr=5a/1 fault=5a/1\nbranch sig=11 code=1 addr=00/1 pc=00/1\nbranch+2 sig=7 code=1 addr=00/1 pc=00/1\nbranch55 sig=11 code=1 addr=5a/1 pc=5a/1\nblr 1\nbr 1\nuntagged 1\nall ones 00\nret 00\nhandler 1\nsigreturn 00'
+# A misaligned SP is no base for a load or store, whichever engine runs it.
+check_fixture spalign $'ldr n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nstr n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nldrb n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nldrsw n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nldur n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nstrh n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nldr_pre n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nldr_post n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nstr_pre n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nldr_reg n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nstr_reg n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nldp n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nstp_pre n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nldp_post n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nldpsw n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nldnp n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nldr_q n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nstr_d n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nldp_q n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nstp_d n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nld1 n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nld3 n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nst1_lane n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nld1r n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nldxr n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nstxr n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nldar n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nstlr n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nldadd n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nswp n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\ncas n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\ncasp n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nafter_use n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nafter_post n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nafter_pre n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\nafter_mov n=3 sig=7 code=1 addr=1 at=1 regs=1 nzcv=6\naligned n=0\nrealigned n=0\nback n=0\nprfm n=0\nprfm_reg n=0\nprfum n=0\narith n=0\ncopy n=0'
 # The prctl operations a guest process owns because it is a host process
 # (subreaper, timer slack, THP, MCE, timing, speculation, securebits), the
 # parent-death signal translated both ways (32/33 ride a carrier), the tid
@@ -3963,13 +3980,13 @@ done
 rm -f "$kltout"
 
 # ---- reserved host signals: the low-RT fallback tier ----
-# The emulator keeps three host signal numbers for itself -- the control-channel
-# kick (a tracer's attach, a tracee's wake, execve's de_thread call-out) and the
-# two carriers that stand in for guest signals 32/33 -- and normally takes the
-# top of the RT range. A host that accepts sigaction on those numbers but cannot
-# deliver them (qemu-user reserves host RT signals and shifts the guest's range,
-# so the top three have nowhere to land) turns every one of those wake-ups into a
-# deadlock, so the emulator probes and drops to lower numbers instead.
+# The emulator needs host signal numbers of its own -- the control-channel kick
+# (a tracer's attach, a tracee's wake, execve's de_thread call-out) and the
+# carriers that stand in for guest signals 32/33 -- and normally takes the host
+# libc's 32 and 33. Where those are not delivered it takes the highest RT numbers
+# that are, probing each: a host may accept sigaction on a number it cannot
+# deliver (qemu-user reserves host RT signals and shifts the guest's range), and
+# a wake-up sent on one would be a deadlock.
 # A64_SIGRT_MAX forces that tier on a host with no hole of its own: one ptrace
 # test for the kick, the timer test for the carriers.
 if [ -x tests/ptrace/basic.bin ]; then

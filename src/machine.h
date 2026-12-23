@@ -695,14 +695,12 @@ int sig_pending_deliverable(struct Machine *m);
  * info_va when non-zero. timeout_ns < 0 = forever. Returns the signal number
  * or -EAGAIN (timeout) / -EINTR (another deliverable signal pends). */
 s64 sig_timedwait(CPU *c, u64 set, u64 info_va, s64 timeout_ns);
-/* Arm the host carrier signal for guest signal 32 or 33 (the guest libc's
- * internal SIGTIMER/SIGCANCEL, unraisable as host numbers -- the host libc
- * owns those) and return the host signal to raise instead; the capture
- * handler translates it back to the guest number (sys_time.c timer_create). */
 /* The guest's pending set: the kernel's for this thread plus the ring's. */
 u64  sig_pending_set(void);
+/* The host signal that stands for guest 32 or 33, its carrier armed where it
+ * has one (signal.c, "picking the reserved host signals"). */
 int  sig_arm_rt_remap(int guest_sig);
-/* Host signal number to raise for a guest signal (32/33 -> armed carrier). */
+/* Host signal number to raise for a guest signal. */
 int  sig_send_host_nr(int guest_sig);
 /* Its inverse: the guest number an armed carrier stands for (fcntl F_GETSIG). */
 int  sig_guest_nr(int host_sig);
@@ -939,11 +937,11 @@ void sig_install_sigsys_net(void);
 void sig_install_kick_net(void);
 void sig_install_sync_nets(void);   /* SIGSEGV/ILL/FPE/TRAP: sent ones are the guest's */
 void sig_host_catch(int sig, siginfo_t *si, void *uctx);   /* the capture handler */
-/* Pick the three host signal numbers the emulator reserves for itself (the
- * control-channel kick and the two guest-32/33 carriers) by asking the host
- * which of them it can actually deliver. Run by main() before the nets install
- * and before the first fork; every process of a session reaches the same
- * answer, so the numbers agree across the session without being shared. */
+/* Pick the host signal numbers the emulator uses for its control-channel kick
+ * and for guest 32/33 by asking the host which it can actually deliver. Run by
+ * main() before the nets install and before the first fork; every process of a
+ * session reaches the same answer, so the numbers agree across the session
+ * without being shared. */
 void sig_probe_reserved(void);
 
 /* Fork safety, part one: a mutex a sibling thread holds when the guest forks

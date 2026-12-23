@@ -3468,6 +3468,23 @@ static void emit_atomic(BE *be, const IRBlock *ir, int i) {
     be->fl = FL_MEM;
 }
 
+static void emit_spchk(BE *be, const IROp *o) {
+    Emit *e = be->e;
+    materialize_flags(be);
+    int ha = ra_use(be, o->a);
+    e8(e, (u8)(0x40 | (ha >> 3)));               /* test ha.b, 15 */
+    e8(e, 0xF6); e8(e, (u8)(0xC0 | (ha & 7))); e8(e, 15);
+    u8 *ok = jcc_fwd(e, CC_E);
+    slow_store_dirty(be);
+    mov_rr(e, 1, RDI, R14);                      /* jit_exec1(c, pc, insn) */
+    rex(e, 1, 0, 0, RSI); e8(e, (u8)(0xB8 | RSI)); e64(e, o->imm2pc);
+    mov_ri(e, 0, RDX, (u32)o->imm);
+    ld64(e, RAX, R15, (s32)offsetof(JitEnv, helper_exec1));
+    e8(e, 0xFF); e8(e, 0xD0);
+    exit_plain(be, o->icnt);
+    fwd_here(e, ok);
+}
+
 static int emit_op(BE *be, const IRBlock *ir, int i);
 
 int be_emit_block(Emit *e, JitEnv *env, JBlock *b, const struct IRBlock *ir) {
@@ -4122,6 +4139,9 @@ static int emit_op(BE *be, const IRBlock *ir, int i) {
         }
         case IRO_LDV: case IRO_STV:
             emit_mem(be, ir, i);
+            break;
+        case IRO_SPCHK:
+            emit_spchk(be, o);
             break;
         case IRO_ATOMIC:
             emit_atomic(be, ir, i);

@@ -1208,137 +1208,157 @@ L_RORV64:
 L_RORV32:
     set_x(c, e->rd, (u32)pd_shift_reg(reg_x(c, e->rn), 3, (unsigned)reg_x(c, e->rm), false)); NEXT;
 
+L_SP_FAULT:                       /* ls_base has raised it */
+    NEXT;
+#define LS_BASE u64 base; if (UNLIKELY(!ls_base(c, e->rn, &base))) goto L_SP_FAULT
+
     /* ---- integer load/store, va = base + imm ---- */
 L_LDR64U:
     {
-        u64 va = reg_xsp(c, e->rn) + e->imm, v;
+        LS_BASE;
+        u64 va = base + e->imm, v;
         if (mem_read(c, va, 8, &v)) set_x(c, e->rd, v);
         NEXT;
     }
 L_LDR32U:
     {
-        u64 va = reg_xsp(c, e->rn) + e->imm, v;
+        LS_BASE;
+        u64 va = base + e->imm, v;
         if (mem_read(c, va, 4, &v)) set_x(c, e->rd, (u32)v);
         NEXT;
     }
 L_LDRB:
     {
-        u64 va = reg_xsp(c, e->rn) + e->imm, v;
+        LS_BASE;
+        u64 va = base + e->imm, v;
         if (mem_read(c, va, 1, &v)) set_x(c, e->rd, v);
         NEXT;
     }
 L_LDRH:
     {
-        u64 va = reg_xsp(c, e->rn) + e->imm, v;
+        LS_BASE;
+        u64 va = base + e->imm, v;
         if (mem_read(c, va, 2, &v)) set_x(c, e->rd, v);
         NEXT;
     }
 L_LDRSB64:
     {
-        u64 va = reg_xsp(c, e->rn) + e->imm, v;
+        LS_BASE;
+        u64 va = base + e->imm, v;
         if (mem_read(c, va, 1, &v)) set_x(c, e->rd, sign_extend(v, 8));
         NEXT;
     }
 L_LDRSB32:
     {
-        u64 va = reg_xsp(c, e->rn) + e->imm, v;
+        LS_BASE;
+        u64 va = base + e->imm, v;
         if (mem_read(c, va, 1, &v)) set_x(c, e->rd, (u32)sign_extend(v, 8));
         NEXT;
     }
 L_LDRSH64:
     {
-        u64 va = reg_xsp(c, e->rn) + e->imm, v;
+        LS_BASE;
+        u64 va = base + e->imm, v;
         if (mem_read(c, va, 2, &v)) set_x(c, e->rd, sign_extend(v, 16));
         NEXT;
     }
 L_LDRSH32:
     {
-        u64 va = reg_xsp(c, e->rn) + e->imm, v;
+        LS_BASE;
+        u64 va = base + e->imm, v;
         if (mem_read(c, va, 2, &v)) set_x(c, e->rd, (u32)sign_extend(v, 16));
         NEXT;
     }
 L_LDRSW:
     {
-        u64 va = reg_xsp(c, e->rn) + e->imm, v;
+        LS_BASE;
+        u64 va = base + e->imm, v;
         if (mem_read(c, va, 4, &v)) set_x(c, e->rd, sign_extend(v, 32));
         NEXT;
     }
 L_STR64U:
-    mem_write(c, reg_xsp(c, e->rn) + e->imm, 8, reg_x(c, e->rd)); NEXT;
+    { LS_BASE; mem_write(c, base + e->imm, 8, reg_x(c, e->rd)); } NEXT;
 L_STR32U:
-    mem_write(c, reg_xsp(c, e->rn) + e->imm, 4, reg_x(c, e->rd)); NEXT;
+    { LS_BASE; mem_write(c, base + e->imm, 4, reg_x(c, e->rd)); } NEXT;
 L_STRB:
-    mem_write(c, reg_xsp(c, e->rn) + e->imm, 1, reg_x(c, e->rd)); NEXT;
+    { LS_BASE; mem_write(c, base + e->imm, 1, reg_x(c, e->rd)); } NEXT;
 L_STRH:
-    mem_write(c, reg_xsp(c, e->rn) + e->imm, 2, reg_x(c, e->rd)); NEXT;
+    { LS_BASE; mem_write(c, base + e->imm, 2, reg_x(c, e->rd)); } NEXT;
 
     /* ---- pre/post-indexed (writeback commits only after success) ---- */
 L_LDR64PRE:
     {
-        u64 va = reg_xsp(c, e->rn) + e->imm, v;
+        LS_BASE;
+        u64 va = base + e->imm, v;
         if (!mem_read(c, va, 8, &v)) NEXT;
         set_x(c, e->rd, v); set_xsp(c, e->rn, va);
         NEXT;
     }
 L_LDR64POST:
     {
-        u64 base = reg_xsp(c, e->rn), v;
+        LS_BASE;
+        u64 v;
         if (!mem_read(c, base, 8, &v)) NEXT;
         set_x(c, e->rd, v); set_xsp(c, e->rn, base + e->imm);
         NEXT;
     }
 L_LDR32PRE:
     {
-        u64 va = reg_xsp(c, e->rn) + e->imm, v;
+        LS_BASE;
+        u64 va = base + e->imm, v;
         if (!mem_read(c, va, 4, &v)) NEXT;
         set_x(c, e->rd, (u32)v); set_xsp(c, e->rn, va);
         NEXT;
     }
 L_LDR32POST:
     {
-        u64 base = reg_xsp(c, e->rn), v;
+        LS_BASE;
+        u64 v;
         if (!mem_read(c, base, 4, &v)) NEXT;
         set_x(c, e->rd, (u32)v); set_xsp(c, e->rn, base + e->imm);
         NEXT;
     }
 L_STR64PRE:
     {
-        u64 va = reg_xsp(c, e->rn) + e->imm;
+        LS_BASE;
+        u64 va = base + e->imm;
         if (!mem_write(c, va, 8, reg_x(c, e->rd))) NEXT;
         set_xsp(c, e->rn, va);
         NEXT;
     }
 L_STR64POST:
     {
-        u64 base = reg_xsp(c, e->rn);
+        LS_BASE;
         if (!mem_write(c, base, 8, reg_x(c, e->rd))) NEXT;
         set_xsp(c, e->rn, base + e->imm);
         NEXT;
     }
 L_STR32PRE:
     {
-        u64 va = reg_xsp(c, e->rn) + e->imm;
+        LS_BASE;
+        u64 va = base + e->imm;
         if (!mem_write(c, va, 4, reg_x(c, e->rd))) NEXT;
         set_xsp(c, e->rn, va);
         NEXT;
     }
 L_STR32POST:
     {
-        u64 base = reg_xsp(c, e->rn);
+        LS_BASE;
         if (!mem_write(c, base, 4, reg_x(c, e->rd))) NEXT;
         set_xsp(c, e->rn, base + e->imm);
         NEXT;
     }
 L_LDRBPOST:
     {
-        u64 base = reg_xsp(c, e->rn), v;
+        LS_BASE;
+        u64 v;
         if (!mem_read(c, base, 1, &v)) NEXT;
         set_x(c, e->rd, v); set_xsp(c, e->rn, base + e->imm);
         NEXT;
     }
 L_STRBPOST:
     {
-        u64 base = reg_xsp(c, e->rn);
+        LS_BASE;
         if (!mem_write(c, base, 1, reg_x(c, e->rd))) NEXT;
         set_xsp(c, e->rn, base + e->imm);
         NEXT;
@@ -1347,7 +1367,8 @@ L_STRBPOST:
     /* ---- register offset (imm = option<<3|shift) ---- */
 L_LDR64RO:
     {
-        u64 va = reg_xsp(c, e->rn) +
+        LS_BASE;
+        u64 va = base +
                  pd_extend_reg(reg_x(c, e->rm), (unsigned)(e->imm >> 3) & 7,
                                (unsigned)e->imm & 7);
         u64 v;
@@ -1391,7 +1412,7 @@ L_LDP64:
         bool post = (e->op == PD_LDP64POST || e->op == PD_LDP32POST);
         bool wb = post || e->op == PD_LDP64PRE || e->op == PD_LDP32PRE;
         unsigned esz = is64 ? 8 : 4;
-        u64 base = reg_xsp(c, e->rn);
+        LS_BASE;
         u64 addr = post ? base : base + e->imm;
         u64 a, b;
         if (!mem_read(c, addr, esz, &a)) NEXT;
@@ -1407,7 +1428,7 @@ L_STP64:
         bool post = (e->op == PD_STP64POST || e->op == PD_STP32POST);
         bool wb = post || e->op == PD_STP64PRE || e->op == PD_STP32PRE;
         unsigned esz = is64 ? 8 : 4;
-        u64 base = reg_xsp(c, e->rn);
+        LS_BASE;
         u64 addr = post ? base : base + e->imm;
         if (!mem_write(c, addr, esz, reg_x(c, e->rd))) NEXT;
         if (!mem_write(c, addr + esz, esz, reg_x(c, e->rm))) NEXT;
@@ -1418,26 +1439,29 @@ L_STP64:
     /* ---- FP/SIMD register load/store (rd = Vt) ---- */
 L_LDRQ:
     {
+        LS_BASE;
         V128 v;
-        if (mem_read128(c, reg_xsp(c, e->rn) + e->imm, &v)) c->v[e->rd] = v;
+        if (mem_read128(c, base + e->imm, &v)) c->v[e->rd] = v;
         NEXT;
     }
 L_STRQ:
-    mem_write128(c, reg_xsp(c, e->rn) + e->imm, &c->v[e->rd]); NEXT;
+    { LS_BASE; mem_write128(c, base + e->imm, &c->v[e->rd]); } NEXT;
 L_LDRV:
     {   /* rm = byte count 1/2/4/8; high half cleared */
+        LS_BASE;
         u64 t;
-        if (mem_read(c, reg_xsp(c, e->rn) + e->imm, e->rm, &t)) {
+        if (mem_read(c, base + e->imm, e->rm, &t)) {
             c->v[e->rd].d[0] = t;
             c->v[e->rd].d[1] = 0;
         }
         NEXT;
     }
 L_STRV:
-    mem_write(c, reg_xsp(c, e->rn) + e->imm, e->rm, c->v[e->rd].d[0]); NEXT;
+    { LS_BASE; mem_write(c, base + e->imm, e->rm, c->v[e->rd].d[0]); } NEXT;
 L_LDRQPRE:
     {
-        u64 va = reg_xsp(c, e->rn) + e->imm;
+        LS_BASE;
+        u64 va = base + e->imm;
         V128 v;
         if (!mem_read128(c, va, &v)) NEXT;
         c->v[e->rd] = v; set_xsp(c, e->rn, va);
@@ -1445,7 +1469,7 @@ L_LDRQPRE:
     }
 L_LDRQPOST:
     {
-        u64 base = reg_xsp(c, e->rn);
+        LS_BASE;
         V128 v;
         if (!mem_read128(c, base, &v)) NEXT;
         c->v[e->rd] = v; set_xsp(c, e->rn, base + e->imm);
@@ -1453,14 +1477,15 @@ L_LDRQPOST:
     }
 L_STRQPRE:
     {
-        u64 va = reg_xsp(c, e->rn) + e->imm;
+        LS_BASE;
+        u64 va = base + e->imm;
         if (!mem_write128(c, va, &c->v[e->rd])) NEXT;
         set_xsp(c, e->rn, va);
         NEXT;
     }
 L_STRQPOST:
     {
-        u64 base = reg_xsp(c, e->rn);
+        LS_BASE;
         if (!mem_write128(c, base, &c->v[e->rd])) NEXT;
         set_xsp(c, e->rn, base + e->imm);
         NEXT;
@@ -1472,7 +1497,7 @@ L_LDPQ:
     {
         bool post = (e->op == PD_LDPQPOST);
         bool wb = post || e->op == PD_LDPQPRE;
-        u64 base = reg_xsp(c, e->rn);
+        LS_BASE;
         u64 addr = post ? base : base + e->imm;
         V128 v;
         if (!mem_read128(c, addr, &v)) NEXT;
@@ -1486,7 +1511,7 @@ L_STPQ:
     {
         bool post = (e->op == PD_STPQPOST);
         bool wb = post || e->op == PD_STPQPRE;
-        u64 base = reg_xsp(c, e->rn);
+        LS_BASE;
         u64 addr = post ? base : base + e->imm;
         if (!mem_write128(c, addr, &c->v[e->rd])) NEXT;
         if (!mem_write128(c, addr + 16, &c->v[e->rm])) NEXT;
@@ -1497,7 +1522,7 @@ L_LDPD:
     {
         bool post = (e->op == PD_LDPDPOST);
         bool wb = post || e->op == PD_LDPDPRE;
-        u64 base = reg_xsp(c, e->rn);
+        LS_BASE;
         u64 addr = post ? base : base + e->imm;
         u64 t;
         if (!mem_read(c, addr, 8, &t)) NEXT;
@@ -1511,7 +1536,7 @@ L_STPD:
     {
         bool post = (e->op == PD_STPDPOST);
         bool wb = post || e->op == PD_STPDPRE;
-        u64 base = reg_xsp(c, e->rn);
+        LS_BASE;
         u64 addr = post ? base : base + e->imm;
         if (!mem_write(c, addr, 8, c->v[e->rd].d[0])) NEXT;
         if (!mem_write(c, addr + 8, 8, c->v[e->rm].d[0])) NEXT;
@@ -1519,5 +1544,6 @@ L_STPD:
         NEXT;
     }
 
+#undef LS_BASE
 #undef NEXT
 }

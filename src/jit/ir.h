@@ -92,6 +92,11 @@ enum {
     IRO_LDV,                /* FP/SIMD: aux=desc(rt,vsz), cc=vsz, into c->v[rt] */
     IRO_STV,                /* FP/SIMD: from c->v[rt] */
 
+    IRO_SPCHK,              /* a = SP: it is about to be the base of insn imm at
+                             * imm2pc, the first of the block to use it since
+                             * it was last known to be 16-byte aligned. If it
+                             * is not, jit_exec1 raises the fault */
+
     /* control flow (terminal ops; a block's IR always ends with one or two
      * of these). Chainable exits carry the successor guest pc in imm. */
     IRO_JMP,                /* imm = target pc (chainable exit) */

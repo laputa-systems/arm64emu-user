@@ -4717,9 +4717,12 @@ SYSDEF(umask) { (void)c;(void)a1;(void)a2;(void)a3;(void)a4;(void)a5; return (u6
         return (u64)r; \
     } while (0)
 
+/* On the host's own ids these are the raw calls: a kernel's apply to the
+ * calling thread, where a libc's wrapper signals every thread of the process,
+ * on a number that is the guest's here (signal.c, sig_probe_reserved). */
 SYSDEF(setuid) {
     struct Machine *m = c->m;
-    if (!m->fake_id) return setuid((uid_t)a0) < 0 ? host_err() : 0;
+    if (!m->fake_id) return syscall(SYS_setuid, (uid_t)a0) < 0 ? host_err() : 0;
     u32 u = (u32)a0;
     CRED_UPDATE(m, {
         if (cred_priv(&nc)) nc.ruid = nc.euid = nc.suid = nc.fsuid = u;
@@ -4729,7 +4732,7 @@ SYSDEF(setuid) {
 }
 SYSDEF(setgid) {
     struct Machine *m = c->m;
-    if (!m->fake_id) return setgid((gid_t)a0) < 0 ? host_err() : 0;
+    if (!m->fake_id) return syscall(SYS_setgid, (gid_t)a0) < 0 ? host_err() : 0;
     u32 g = (u32)a0;
     CRED_UPDATE(m, {
         if (cred_priv(&nc)) nc.rgid = nc.egid = nc.sgid = nc.fsgid = g;
@@ -4740,7 +4743,7 @@ SYSDEF(setgid) {
 
 SYSDEF(setreuid) {
     struct Machine *m = c->m;
-    if (!m->fake_id) return setreuid((uid_t)a0, (uid_t)a1) < 0 ? host_err() : 0;
+    if (!m->fake_id) return syscall(SYS_setreuid, (uid_t)a0, (uid_t)a1) < 0 ? host_err() : 0;
     u32 ru = (u32)a0, eu = (u32)a1;
     CRED_UPDATE(m, {
         const Cred old = nc;   /* the checks judge the set being replaced */
@@ -4758,7 +4761,7 @@ SYSDEF(setreuid) {
 }
 SYSDEF(setregid) {
     struct Machine *m = c->m;
-    if (!m->fake_id) return setregid((gid_t)a0, (gid_t)a1) < 0 ? host_err() : 0;
+    if (!m->fake_id) return syscall(SYS_setregid, (gid_t)a0, (gid_t)a1) < 0 ? host_err() : 0;
     u32 rg = (u32)a0, eg = (u32)a1;
     CRED_UPDATE(m, {
         const Cred old = nc;
@@ -4777,7 +4780,7 @@ SYSDEF(setregid) {
 
 SYSDEF(setresuid) {
     struct Machine *m = c->m;
-    if (!m->fake_id) return setresuid((uid_t)a0, (uid_t)a1, (uid_t)a2) < 0 ? host_err() : 0;
+    if (!m->fake_id) return syscall(SYS_setresuid, (uid_t)a0, (uid_t)a1, (uid_t)a2) < 0 ? host_err() : 0;
     u32 ru = (u32)a0, eu = (u32)a1, su = (u32)a2;
     CRED_UPDATE(m, {
         if (!cred_priv(&nc) &&
@@ -4793,7 +4796,7 @@ SYSDEF(setresuid) {
 }
 SYSDEF(setresgid) {
     struct Machine *m = c->m;
-    if (!m->fake_id) return setresgid((gid_t)a0, (gid_t)a1, (gid_t)a2) < 0 ? host_err() : 0;
+    if (!m->fake_id) return syscall(SYS_setresgid, (gid_t)a0, (gid_t)a1, (gid_t)a2) < 0 ? host_err() : 0;
     u32 rg = (u32)a0, eg = (u32)a1, sg = (u32)a2;
     CRED_UPDATE(m, {
         if (!cred_priv(&nc) &&

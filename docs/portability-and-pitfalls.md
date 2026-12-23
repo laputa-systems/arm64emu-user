@@ -242,11 +242,13 @@ was written off as a `sleep`-child race and was in fact deterministic.
 
 ### A signal the host accepts is not a signal the host delivers (any host under an interposer)
 
-The emulator reserves three host signal numbers for itself: the control-channel
+The emulator needs host signal numbers of its own: the control-channel
 kick — a tracer's attach, a tracee's wake, `execve`'s de_thread call-out — and
-the two carriers that stand in for guest signals 32/33, whose numbers belong to
-the *host* libc. The top of the RT range is the natural place for them, and it
-used to be a compile-time choice.
+the carriers that stand in for guest signals 32/33, whose numbers belong to
+the *host* libc. The top of the RT range was the natural place for them, and it
+used to be a compile-time choice. Now it is the fallback for a host that does
+not give up 32 and 33 (*The reserved numbers* in
+`docs/signals-and-processes.md`).
 
 `qemu-user` reserves host RT signals for itself and shifts the target range up,
 so the **top three target RT signals have no host number left to map onto**.
@@ -260,10 +262,10 @@ the armhf-under-`qemu-arm` host, for months, filed as "the tier is 20× slower,
 these time out". They were not slow — they used 0.1 s of CPU in 5 minutes.
 
 So `sig_probe_reserved` (`src/signal.c`) **asks**: queue each candidate to
-ourselves and check a handler runs. It takes the three highest RT numbers that
-answer, which on a host with nothing in the way are the three it used to
-hardcode. `A64_SIGRT_MAX=N` caps the search so the low-RT tier is exercised
-where there is no hole to find.
+ourselves and check a handler runs. It takes 32 and 33 if they answer, and
+otherwise the three highest RT numbers that do. `A64_SIGRT_MAX=N` forces that
+fallback and caps its search, so it is exercised where there is no hole to
+find.
 
 *The general rule:* a number the host hands you (a signal, an fd class, a
 syscall) is not a capability until something has crossed the boundary on it.

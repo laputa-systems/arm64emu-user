@@ -118,6 +118,15 @@ there. What a *syscall* makes of one is the kernel's tagged-address ABI
   ILP32 process on a 64-bit kernel has no such address, and the emulator
   answers `EBADF`/`EFAULT` itself (`XferCut.denied`).
 
+A branch strips the tag from its target, and so does the exception return into a
+signal handler or out of a `sigreturn` (AArch64.BranchAddr). An address with bit
+55 set is in the kernel's half, where the top byte counts, and keeps it.
+No fast path matches a tagged PC, so the engines carry no check: the fetch slow
+path turns one back to the run loop, which strips it before anything reads it.
+A fault's `si_addr` keeps the tag only for a handler installed with
+`SA_EXPOSE_TAGBITS`, and the sigcontext's `fault_address` never does
+(`tests/fixtures/tagaddr.c`).
+
 A tag used to be ignored where the kernel refuses it — a `write()` from a tagged
 buffer went through with the ABI off — and refused where the kernel ignores it,
 taken for part of an `munmap`'s address. And a read into no user memory at all

@@ -566,6 +566,12 @@ static int lse_order(bool acq, bool rel) {
     return __ATOMIC_RELAXED;
 }
 
+/* The base register of a load or store is a misaligned SP. */
+bool __attribute__((cold)) sp_align_fault(CPU *c) {
+    cpu_raise_sync(c, esr_make(EC_SP_ALIGN, 0), *cpu_cur_sp(c));
+    return false;
+}
+
 /* Raise an alignment fault (unaligned atomic) as a data abort -> SIGBUS. */
 static void atomic_align_fault(CPU *c, u64 va, bool write) {
     cpu_raise_sync(c, esr_make(EC_DABORT_LOWER, iss_dabort(write, FSC_ALIGN)), va);
@@ -623,7 +629,8 @@ static void ldst_atomic(CPU *c, u32 insn) {
     /* o3==1 is SWP (opc==0) or LDAPR (opc==4); other opc are LD<op>. */
     if (o3 && opc != 0) {
         if (opc == 4) {                          /* LDAPR: load-acquire RCpc */
-            u64 v, src = reg_xsp(c, Rn);
+            u64 v, src;
+            if (!ls_base(c, Rn, &src)) return;
             if (atomic_misaligned(c, src, bytes, false)) return;
             if (!mem_read(c, src, bytes, &v)) return;
             set_x(c, Rt, v);
@@ -633,7 +640,8 @@ static void ldst_atomic(CPU *c, u32 insn) {
         return;
     }
 
-    u64 va = reg_xsp(c, Rn);
+    u64 va;
+    if (!ls_base(c, Rn, &va)) return;
     u64 operand = reg_x(c, Rs);
     if (atomic_misaligned(c, va, bytes, true)) return;
     void *hp = atomic_host_ptr(c, va, bytes);
@@ -656,7 +664,8 @@ static void ldst_cas(CPU *c, u32 insn) {
     bool A = BIT(22), R = BIT(15);
     unsigned Rs = BITS(20, 16), Rn = BITS(9, 5), Rt = BITS(4, 0);
     unsigned bytes = 1u << size;
-    u64 va = reg_xsp(c, Rn);
+    u64 va;
+    if (!ls_base(c, Rn, &va)) return;
     if (atomic_misaligned(c, va, bytes, true)) return;
     void *hp = atomic_host_ptr(c, va, bytes);
     if (!hp) return;
@@ -681,7 +690,8 @@ static void ldst_casp(CPU *c, u32 insn) {
     bool A = BIT(22), R = BIT(15);
     unsigned Rs = BITS(20, 16), Rn = BITS(9, 5), Rt = BITS(4, 0);
     unsigned bytes = sz ? 16 : 8;
-    u64 va = reg_xsp(c, Rn);
+    u64 va;
+    if (!ls_base(c, Rn, &va)) return;
     if (atomic_misaligned(c, va, bytes, true)) return;
     void *hp = atomic_host_ptr(c, va, bytes);
     if (!hp) return;
@@ -739,7 +749,9 @@ static void ldst_rcpc_unscaled(CPU *c, u32 insn) {
         undefined(c, insn);
         return;
     }
-    u64 va = reg_xsp(c, Rn) + (u64)(s64)sign_extend(BITS(20, 12), 9);
+    u64 va;
+    if (!ls_base(c, Rn, &va)) return;
+    va += (u64)(s64)sign_extend(BITS(20, 12), 9);
     /* The CPUs that have this extension have FEAT_LSE2 as well: only an access
      * that leaves its 16-byte granule faults. */
     if (UNLIKELY((va & 15) + (1u << size) > 16)) { atomic_align_fault(c, va, opc == 0); return; }
@@ -1016,6 +1028,9 @@ static void ldst_register(CPU *c, u32 insn) {
      * load truncated to 32 — qemu raises SIGILL for both. */
     if (!V && opc == 3 && size >= 2) { undefined(c, insn); return; }
 
+    bool prefetch = !V && size == 3 && opc == 2;
+    if (Rn == 31 && !prefetch && (*cpu_cur_sp(c) & 15)) { sp_align_fault(c); return; }
+
     bool ok;
     if (V) ok = is_store ? vreg_store(c, Rt, va, bytes) : vreg_load(c, Rt, va, bytes);
     else   ok = is_store ? mem_write(c, va, bytes, reg_x(c, Rt)) : do_load(c, Rt, va, size, opc);
@@ -1059,6 +1074,7 @@ static void ldst_pair(CPU *c, u32 insn) {
         case 3: addr = base + offset; wb = true; wbval = addr; break;   /* pre */
         default: undefined(c, insn); return;
     }
+    if (!ls_base(c, Rn, &base)) return;
     if (V) {
         bool ok = L ? (vreg_load(c, Rt, addr, esz) && vreg_load(c, Rt2, addr + esz, esz))
                     : (vreg_store(c, Rt, addr, esz) && vreg_store(c, Rt2, addr + esz, esz));
@@ -1113,7 +1129,6 @@ static void ldst_exclusive(CPU *c, u32 insn) {
     bool o2 = BIT(23), L = BIT(22), o1 = BIT(21);
     unsigned Rs = BITS(20, 16), Rt2 = BITS(14, 10), Rn = BITS(9, 5), Rt = BITS(4, 0);
     unsigned bytes = 1u << size;
-    u64 va = reg_xsp(c, Rn);
 
     if (o2 && o1) {                            /* CAS/CASA/CASL/CASAL (LSE) */
         ldst_cas(c, insn);
@@ -1123,6 +1138,8 @@ static void ldst_exclusive(CPU *c, u32 insn) {
         ldst_casp(c, insn);
         return;
     }
+    u64 va;
+    if (!ls_base(c, Rn, &va)) return;
     /* A pair exclusive is aligned to the pair. */
     if (atomic_misaligned(c, va, bytes << (o1 && !o2), !L)) return;
     if (o2) {                                  /* LDAR / STLR (ordered, non-exclusive) */
@@ -1271,7 +1288,9 @@ static void ldst_vector_multi(CPU *c, u32 insn) {
         default: undefined(c, insn); return;
     }
     unsigned regbytes = Q ? 16 : 8;
-    u64 base = reg_xsp(c, Rn), addr = base;
+    u64 base;
+    if (!ls_base(c, Rn, &base)) return;
+    u64 addr = base;
     unsigned total = nregs * regbytes;
 
     if (sel == 1) {                            /* contiguous: whole registers */
@@ -1333,7 +1352,9 @@ static void ldst_vector_single(CPU *c, u32 insn) {
             replicate = true; ebytes = 1u << size; break;
     }
 
-    u64 base = reg_xsp(c, Rn), addr = base;
+    u64 base;
+    if (!ls_base(c, Rn, &base)) return;
+    u64 addr = base;
     unsigned total = selem * ebytes;
 
     for (unsigned r = 0; r < selem; r++) {
