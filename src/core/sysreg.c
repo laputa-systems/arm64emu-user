@@ -233,6 +233,11 @@ u64 sysreg_id_read(CPU *c, unsigned CRm, unsigned op2) {
     return mrs_value(c, KEY(3, 0, 0, CRm, op2));
 }
 
+/* The fields a CPU without FPCR trap enables, vector lengths or SVE/SME
+ * controls implements; the rest read as zero. */
+#define FPCR_WRITABLE 0x07c80000u   /* AHP DN FZ RMode FZ16 */
+#define FPSR_WRITABLE 0xf800009fu   /* NZCV QC IDC IXC UFC OFC DZC IOC */
+
 /* MSR: write Rt to system register. */
 static void do_msr(CPU *c, unsigned key, unsigned Rt) {
     u64 v = reg_x(c, Rt);
@@ -258,10 +263,10 @@ static void do_msr(CPU *c, unsigned key, unsigned Rt) {
         case KEY(3,3,4,2,0): c->nzcv = (u32)(v & 0xf0000000); break;   /* NZCV */
         case KEY(3,3,4,2,1): c->daif = (u32)(v & (PS_D|PS_A|PS_I|PS_F)); break; /* DAIF */
         case KEY(3,3,4,2,5): c->dit = (v & PS_DIT) != 0; break;        /* DIT */
-        case KEY(3,3,4,4,0): c->fpcr = (u32)v; break;                  /* FPCR */
+        case KEY(3,3,4,4,0): c->fpcr = (u32)v & FPCR_WRITABLE; break;  /* FPCR */
         case KEY(3,3,4,4,1):                                           /* FPSR */
             if (fpsr_sync) fpsr_sync(c);   /* discard pending host/soft flags */
-            c->fpsr = (u32)v;
+            c->fpsr = (u32)v & FPSR_WRITABLE;
             break;
         case KEY(3,0,4,0,0): c->spsr[1] = v; break;                    /* SPSR_EL1 */
         case KEY(3,0,4,0,1): c->elr[1] = v; break;                     /* ELR_EL1 */
