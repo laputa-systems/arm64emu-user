@@ -409,6 +409,10 @@ assumed.
 
 - `DCZID_EL0` advertises a 64-byte DC ZVA block (self-consistent with the
   implementation); it differs from QEMU's advertised value but libc memset works.
+- `FEAT_LSE2` (`HWCAP_USCAT`) is not advertised: a misaligned exclusive,
+  acquire/release access or LSE atomic is a `SIGBUS` even inside one 16-byte
+  granule, where a CPU that has it performs the access. `LDAPUR`/`STLUR` do
+  follow the granule rule.
 - FPCR flush-to-zero (`FZ`, `FZ16`) is implemented, including the boundary:
   the architecture judges tininess *before* rounding, so an exact result
   inside the last ULP below the smallest normal is flushed even though

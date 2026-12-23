@@ -570,8 +570,22 @@ static int lse_order(bool acq, bool rel) {
 static void atomic_align_fault(CPU *c, u64 va, bool write) {
     cpu_raise_sync(c, esr_make(EC_DABORT_LOWER, iss_dabort(write, FSC_ALIGN)), va);
 }
-static void atomic_trans_fault(CPU *c, u64 va, bool write) {
-    cpu_raise_sync(c, esr_make(EC_DABORT_LOWER, iss_dabort(write, FSC_TRANS_L3)), va);
+/* LSE atomics, exclusives and acquire/release accesses must be naturally
+ * aligned: FEAT_LSE2, which relaxes that inside a 16-byte granule, is not
+ * advertised, and a host without it could not run them there. */
+static bool atomic_misaligned(CPU *c, u64 va, unsigned bytes, bool write) {
+    if (LIKELY(!(va & (bytes - 1)))) return false;
+    atomic_align_fault(c, va, write);
+    return true;
+}
+/* Writable host pointer for an aligned atomic, or NULL with the abort raised. */
+static void *atomic_host_ptr(CPU *c, u64 va, unsigned bytes) {
+    void *hp = mem_host_ptr(c, va, bytes, ACC_WRITE);
+    if (LIKELY(hp != NULL)) return hp;
+    u64 probe;
+    if (mem_read(c, va, 1, &probe))
+        cpu_raise_sync(c, esr_make(EC_DABORT_LOWER, iss_dabort(true, FSC_PERM_L3)), va);
+    return NULL;
 }
 
 /* Perform one LD<op>/SWP on a `bytes`-wide host location. Returns the old value
@@ -609,8 +623,9 @@ static void ldst_atomic(CPU *c, u32 insn) {
     /* o3==1 is SWP (opc==0) or LDAPR (opc==4); other opc are LD<op>. */
     if (o3 && opc != 0) {
         if (opc == 4) {                          /* LDAPR: load-acquire RCpc */
-            u64 v;
-            if (!mem_read(c, reg_xsp(c, Rn), bytes, &v)) return;
+            u64 v, src = reg_xsp(c, Rn);
+            if (atomic_misaligned(c, src, bytes, false)) return;
+            if (!mem_read(c, src, bytes, &v)) return;
             set_x(c, Rt, v);
             return;
         }
@@ -620,15 +635,9 @@ static void ldst_atomic(CPU *c, u32 insn) {
 
     u64 va = reg_xsp(c, Rn);
     u64 operand = reg_x(c, Rs);
-    if (va & (bytes - 1)) { atomic_align_fault(c, va, true); return; }
-    void *hp = mem_host_ptr(c, va, bytes, ACC_WRITE);
-    if (!hp) {
-        /* Distinguish permission vs unmapped for the right siginfo. */
-        void *rp = mem_host_ptr(c, va, bytes, ACC_READ);
-        if (rp) atomic_align_fault(c, va, true);  /* mapped RO: perm -> treat as abort */
-        else atomic_trans_fault(c, va, true);
-        return;
-    }
+    if (atomic_misaligned(c, va, bytes, true)) return;
+    void *hp = atomic_host_ptr(c, va, bytes);
+    if (!hp) return;
 
     int mo = lse_order(A, R);
     u64 old = 0;
@@ -648,9 +657,9 @@ static void ldst_cas(CPU *c, u32 insn) {
     unsigned Rs = BITS(20, 16), Rn = BITS(9, 5), Rt = BITS(4, 0);
     unsigned bytes = 1u << size;
     u64 va = reg_xsp(c, Rn);
-    if (va & (bytes - 1)) { atomic_align_fault(c, va, true); return; }
-    void *hp = mem_host_ptr(c, va, bytes, ACC_WRITE);
-    if (!hp) { atomic_trans_fault(c, va, true); return; }
+    if (atomic_misaligned(c, va, bytes, true)) return;
+    void *hp = atomic_host_ptr(c, va, bytes);
+    if (!hp) return;
     int mo = lse_order(A, R);
     /* Strong CAS: a spurious failure would leave the compare register equal to
      * the expected value, which the guest reads as success while memory was not
@@ -673,9 +682,9 @@ static void ldst_casp(CPU *c, u32 insn) {
     unsigned Rs = BITS(20, 16), Rn = BITS(9, 5), Rt = BITS(4, 0);
     unsigned bytes = sz ? 16 : 8;
     u64 va = reg_xsp(c, Rn);
-    if (va & (bytes - 1)) { atomic_align_fault(c, va, true); return; }
-    void *hp = mem_host_ptr(c, va, bytes, ACC_WRITE);
-    if (!hp) { atomic_trans_fault(c, va, true); return; }
+    if (atomic_misaligned(c, va, bytes, true)) return;
+    void *hp = atomic_host_ptr(c, va, bytes);
+    if (!hp) return;
     int mo = lse_order(A, R);
     if (!sz) {                                   /* pair of 32-bit -> one u64 */
         u64 cmp = (reg_x(c, Rs) & 0xffffffff) | (reg_x(c, Rs + 1) << 32);
@@ -731,6 +740,9 @@ static void ldst_rcpc_unscaled(CPU *c, u32 insn) {
         return;
     }
     u64 va = reg_xsp(c, Rn) + (u64)(s64)sign_extend(BITS(20, 12), 9);
+    /* The CPUs that have this extension have FEAT_LSE2 as well: only an access
+     * that leaves its 16-byte granule faults. */
+    if (UNLIKELY((va & 15) + (1u << size) > 16)) { atomic_align_fault(c, va, opc == 0); return; }
     if (opc == 0) mem_write(c, va, 1u << size, reg_x(c, Rt));   /* STLUR */
     else do_load(c, Rt, va, size, opc);                         /* LDAPUR* */
 }
@@ -1111,6 +1123,8 @@ static void ldst_exclusive(CPU *c, u32 insn) {
         ldst_casp(c, insn);
         return;
     }
+    /* A pair exclusive is aligned to the pair. */
+    if (atomic_misaligned(c, va, bytes << (o1 && !o2), !L)) return;
     if (o2) {                                  /* LDAR / STLR (ordered, non-exclusive) */
         /* These are the architecture's acquire/release accesses and commonly
          * pair with CAS/exclusives on the same word (locks). They must be host
@@ -1203,37 +1217,35 @@ static void ldst_exclusive(CPU *c, u32 insn) {
         if (c->excl_valid && c->excl_addr == va && c->excl_size == bytes * 2) {
             if (acq) __atomic_thread_fence(__ATOMIC_RELEASE);
             if (bytes == 8) {                  /* 16-byte pair: one u128 CAS */
-                void *hp = mem_host_ptr(c, va, 16, ACC_WRITE);
-                if (hp) {
+                void *hp = atomic_host_ptr(c, va, 16);
+                if (!hp) return;
 #ifdef __SIZEOF_INT128__
-                    unsigned __int128 exp = (unsigned __int128)c->excl_val |
-                                            ((unsigned __int128)c->excl_val2 << 64);
-                    unsigned __int128 want = (unsigned __int128)reg_x(c, Rt) |
-                                             ((unsigned __int128)reg_x(c, Rt2) << 64);
-                    res = __atomic_compare_exchange_n((unsigned __int128 *)hp, &exp,
-                            want, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED) ? 0 : 1;
+                unsigned __int128 exp = (unsigned __int128)c->excl_val |
+                                        ((unsigned __int128)c->excl_val2 << 64);
+                unsigned __int128 want = (unsigned __int128)reg_x(c, Rt) |
+                                         ((unsigned __int128)reg_x(c, Rt2) << 64);
+                res = __atomic_compare_exchange_n((unsigned __int128 *)hp, &exp,
+                        want, false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED) ? 0 : 1;
 #else
-                    extern void casp16_mutex_lock(void);
-                    extern void casp16_mutex_unlock(void);
-                    casp16_mutex_lock();
-                    u64 cur0, cur1;
-                    if (mem_read(c, va, 8, &cur0) && mem_read(c, va + 8, 8, &cur1) &&
-                        cur0 == c->excl_val && cur1 == c->excl_val2) {
-                        mem_write(c, va, 8, reg_x(c, Rt));
-                        mem_write(c, va + 8, 8, reg_x(c, Rt2));
-                        res = 0;
-                    }
-                    casp16_mutex_unlock();
+                extern void casp16_mutex_lock(void);
+                extern void casp16_mutex_unlock(void);
+                casp16_mutex_lock();
+                u64 cur0, cur1;
+                if (mem_read(c, va, 8, &cur0) && mem_read(c, va + 8, 8, &cur1) &&
+                    cur0 == c->excl_val && cur1 == c->excl_val2) {
+                    mem_write(c, va, 8, reg_x(c, Rt));
+                    mem_write(c, va + 8, 8, reg_x(c, Rt2));
+                    res = 0;
+                }
+                casp16_mutex_unlock();
 #endif
-                } else res = 1;
             } else {                            /* 8-byte pair: one u64 CAS */
-                void *hp = mem_host_ptr(c, va, 8, ACC_WRITE);
-                if (hp) {
-                    u64 exp = (c->excl_val & 0xffffffff) | (c->excl_val2 << 32);
-                    u64 want = (reg_x(c, Rt) & 0xffffffff) | (reg_x(c, Rt2) << 32);
-                    res = __atomic_compare_exchange_n((u64 *)hp, &exp, want, false,
-                            __ATOMIC_SEQ_CST, __ATOMIC_RELAXED) ? 0 : 1;
-                } else res = 1;
+                void *hp = atomic_host_ptr(c, va, 8);
+                if (!hp) return;
+                u64 exp = (c->excl_val & 0xffffffff) | (c->excl_val2 << 32);
+                u64 want = (reg_x(c, Rt) & 0xffffffff) | (reg_x(c, Rt2) << 32);
+                res = __atomic_compare_exchange_n((u64 *)hp, &exp, want, false,
+                        __ATOMIC_SEQ_CST, __ATOMIC_RELAXED) ? 0 : 1;
             }
         }
         set_x(c, Rs, res);

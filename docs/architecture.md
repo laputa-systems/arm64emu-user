@@ -174,7 +174,8 @@ emu_loop:
   if g_tls.pend_exc.valid:
       switch on ESR.EC:
         EC_SVC64            -> syscall_dispatch(c)          // x8=nr, x0..x5 args, x0=ret
-        EC_DABORT/EC_IABORT -> sig_deliver_fault(SIGSEGV)   // MAPERR vs ACCERR from mem.c
+        EC_DABORT/EC_IABORT -> sig_deliver_fault(SIGSEGV)   // MAPERR vs ACCERR from mem.c;
+                                                            // an alignment DABORT is SIGBUS
         EC_PC_ALIGN/SP      -> sig_deliver_fault(SIGBUS)
         EC_BRK64            -> sig_deliver_fault(SIGTRAP)
         EC_UNKNOWN/default   -> sig_deliver_fault(SIGILL)

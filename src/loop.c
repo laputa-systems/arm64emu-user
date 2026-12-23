@@ -255,6 +255,8 @@ int emu_loop(CPU *c) {
                      * SIGSEGV (mem.c raise_dabort). */
                     if (fsc == FSC_EXTERNAL)
                         sig_deliver_fault(c, SIGBUS, 2 /*BUS_ADRERR*/, far);
+                    else if (fsc == FSC_ALIGN)
+                        sig_deliver_fault(c, SIGBUS, 1 /*BUS_ADRALN*/, far);
                     else
                         sig_deliver_fault(c, SIGSEGV,
                                           (fsc >= FSC_PERM_L0 && fsc <= FSC_PERM_L3) ? 2 : 1,
