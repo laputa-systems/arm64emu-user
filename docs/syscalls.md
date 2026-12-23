@@ -2722,6 +2722,9 @@ identity. Design (all gated on `m->fake_id`; plain host passthrough when off):
   (`prctl(PR_CAP_AMBIENT)`) and `PR_SET/GET_KEEPCAPS`
   are real host-kernel state independent of the fake identity, so those are
   passed straight through to the host `prctl()` instead (`sys_proc.c`).
+  `PR_SET_MM` answers an unprivileged guest as the kernel does (EINVAL for bad
+  arguments, then EPERM for want of `CAP_SYS_RESOURCE`); its MAP forms, and any
+  request from a fake root, are reported unsupported.
 
 Limitations (documented in the top-level README): no persistent per-file
 ownership DB, and host DAC is not actually bypassed for real I/O.

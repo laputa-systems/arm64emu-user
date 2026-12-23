@@ -3478,6 +3478,7 @@ fi
 # not even empty the inheritable set. The expected block is a real kernel's,
 # taken natively as uid 1000 with no capabilities.
 check_fixture capset $'badver=-22 version_is_v3=1\nnull_data=-14\nother_pid_null_data=-1\nnegative_pid=-1\nempty=0\nempty_own_pid=0\nempty_v1=0\nv1_ignores_second_word=0\nraise_inh=-1\nraise_perm=-1\nraise_eff=-1\nraise_cap40=-1\nraise_cap41=0\nraise_cap63=0\nafter rc=0 eff=0,0 perm=0,0 inh=0,0\ndone'
+check_fixture prsetmm $'arg_start=-1\nstart_brk=-1\nunknown=-1\nauxv=-1\narg4=-22\narg5=-22\ndone' "A64_STRICT=1" "strict"
 # The prctl operations a guest process owns because it is a host process
 # (subreaper, timer slack, THP, MCE, timing, speculation, securebits), the
 # parent-death signal translated both ways (32/33 ride a carrier), the tid
