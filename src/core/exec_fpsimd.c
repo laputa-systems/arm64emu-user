@@ -3715,9 +3715,9 @@ static void simd_shift_imm(CPU *c, u32 insn) {
     c->v[Rd] = r;
 }
 
-/* AdvSIMD scalar shift by immediate — the 64-bit D-form SHL / SSHR / USHR.
- * Emitted by libc float formatting (e.g. `SHL d,d,#52` to assemble a mantissa).
- * Only esize=64 is defined for these scalar same-width shifts (immh top bit set). */
+/* AdvSIMD scalar shift by immediate. SHL / SSHR / USHR and the other plain
+ * same-width shifts are 64-bit only (immh top bit set); libc float formatting
+ * emits them (e.g. `SHL d,d,#52` to assemble a mantissa). */
 static void simd_scalar_shift(CPU *c, u32 insn) {
     unsigned U = BIT(29), immh = BITS(22, 19), immb = BITS(18, 16);
     unsigned opc = BITS(15, 11), Rn = BITS(9, 5), Rd = BITS(4, 0);
@@ -3770,6 +3770,16 @@ static void simd_scalar_shift(CPU *c, u32 insn) {
         c->v[Rd] = r; return;
     }
 
+    /* SQSHL/UQSHL/SQSHLU exist at every element width. */
+    if (opc == 0x0e || (opc == 0x0c && U == 1)) {
+        u64 emask = (esize == 64) ? ~0ULL : ((1ULL << esize) - 1);
+        u64 a = velem_get(&c->v[Rn], size, 0);
+        int sh = (int)(immhb - esize);
+        u64 v = (opc == 0x0c) ? sqshlu_sat(sx(a, esize), sh, emask)
+                              : vreg_shift(a, sh, esize, U == 0, 0, 1);
+        V128 r; r.d[0] = r.d[1] = 0; velem_set(&r, size, 0, v & emask); c->v[Rd] = r; return;
+    }
+
     if (!(immh & 8)) { fpsimd_undef(c, insn); return; }   /* remaining same-width shifts are 64-bit */
     u64 a = c->v[Rn].d[0], v;
     int rsh = -(int)(128 - immhb);                                          /* right-shift amount */
@@ -3790,10 +3800,6 @@ static void simd_scalar_shift(CPU *c, u32 insn) {
         case (1 << 5) | 0x04: v = vreg_shift(a, rsh, 64, 0, 1, 0); break;   /* URSHR */
         case (0 << 5) | 0x06: v = c->v[Rd].d[0] + vreg_shift(a, rsh, 64, 1, 1, 0); break; /* SRSRA */
         case (1 << 5) | 0x06: v = c->v[Rd].d[0] + vreg_shift(a, rsh, 64, 0, 1, 0); break; /* URSRA */
-        case (0 << 5) | 0x0e: v = vreg_shift(a, (int)(immhb - 64), 64, 1, 0, 1); break;    /* SQSHL  */
-        case (1 << 5) | 0x0e: v = vreg_shift(a, (int)(immhb - 64), 64, 0, 0, 1); break;    /* UQSHL  */
-        case (1 << 5) | 0x0c:                                            /* SQSHLU (signed -> unsigned) */
-            v = sqshlu_sat((s64)a, (int)(immhb - 64), ~0ULL); break;
         default: fpsimd_undef(c, insn); return;
     }
     c->v[Rd].d[0] = v; c->v[Rd].d[1] = 0;
