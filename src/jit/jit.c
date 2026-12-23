@@ -458,13 +458,22 @@ static const u8 *rx_of(JitEnv *env, const u8 *rw) {
     return env->cache_rx + (rw - env->cache_rw);
 }
 
+/* What an empty jump-cache entry holds: a pc another slot serves, so no branch
+ * target, valid or not, matches it. Zero does for every slot but its own. */
+static inline u64 jcache_empty_pc(u32 slot) { return slot ? 0 : 4; }
+
+static void jit_jcache_clear(JitEnv *env) {
+    memset(env->jcache, 0, sizeof env->jcache);
+    env->jcache[0].pc = jcache_empty_pc(0);
+}
+
 static void jit_flush_all(JitEnv *env, int why) {
     if (UNLIKELY(__atomic_load_n(&g_jit_stats, __ATOMIC_RELAXED) > 0))
         __atomic_add_fetch(&g_jstat_flush[why], 1, __ATOMIC_RELAXED);
     if (madvise(env->hash, sizeof env->tables->hash, MADV_DONTNEED) != 0)
         memset(env->hash, 0, sizeof env->tables->hash);
     memset(env->pages, 0, JIT_PAGE_TBL * sizeof *env->pages);
-    memset(env->jcache, 0, sizeof env->jcache);
+    jit_jcache_clear(env);
     env->nblocks = 0;
     env->nedges = 0;
     env->nfixups = 0;
@@ -484,6 +493,7 @@ static void jit_env_destroy(JitEnv *env) {
 static int jit_env_init(JitEnv *env, CPU *c) {
     if (!be_available()) return -1;
     memset(env, 0, sizeof *env);
+    jit_jcache_clear(env);
     env->c = c;
     env->helper_exec1 = (void *)jit_exec1;
     env->helper_exec1_ic = (void *)jit_exec1_ic;
@@ -595,12 +605,11 @@ static void jit_unlink_block(JitEnv *env, JBlock *b) {
 }
 
 /* Invalidate only the jcache entries whose target pc lies in [lo, hi): an
- * indirect branch to unrelated code keeps its warm entry across a drop.
- * pc == 0 is the empty sentinel (a real guest target is never 0). */
+ * indirect branch to unrelated code keeps its warm entry across a drop. */
 static void jit_jcache_purge(JitEnv *env, u64 lo, u64 hi) {
     for (u32 i = 0; i < JIT_JC_SIZE; i++)
         if (env->jcache[i].pc >= lo && env->jcache[i].pc < hi)
-            env->jcache[i].pc = 0;
+            env->jcache[i].pc = jcache_empty_pc(i);
 }
 
 /* Drop this thread's translations whose entry lies on `page`. Their code

@@ -50,7 +50,9 @@ the first branch, system instruction, or unrecognized group-0xa/0xb encoding;
 it is capped at 128 instructions and **never crosses a 4 KB guest page** (the
 invalidation granularity). Direct branches are chained block-to-block by
 patching the exit jump after the successor is first translated; indirect
-branches (`BR`/`BLR`/`RET`) probe a per-thread guest-pc → host-code cache.
+branches (`BR`/`BLR`/`RET`) probe a per-thread guest-pc → host-code cache. An
+empty entry there holds a pc that indexes another slot, so no target matches it,
+address 0 included (`tests/fixtures/nullbranch.c`).
 
 **Per-thread everything.** Each guest thread has its own `JitEnv`: code cache,
 block table, chain-edge list, jump cache, and D-TLB view. There are no locks in
