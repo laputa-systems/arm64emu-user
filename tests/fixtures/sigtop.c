@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/ptrace.h>
 #include <sys/signalfd.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
@@ -120,6 +121,24 @@ int main(void) {
         printf("%d wait=%d status=%d from=%d\n", nr[i], w == kid, st,
                take(bit(nr[i]), &si, 0) == nr[i] && si.si_pid == kid);
     }
+
+    /* A tracer is watched over by a thread of the emulator's own, which is not
+     * the one to take a signal that every thread of the guest blocks. */
+    pid_t tracee = fork();
+    if (tracee == 0) {
+        sleep(10);
+        _exit(0);
+    }
+    long seized = ptrace(PTRACE_SEIZE, tracee, 0, 0);
+    for (int i = 0; i < N; i++) {
+        siginfo_t si;
+        queue(me, nr[i], 300 + i);
+        usleep(10000);
+        printf("%d tracer=%ld pending=%d taken=%d\n", nr[i], seized, pending() == bit(nr[i]),
+               take(bit(nr[i]), &si, 0) == nr[i] && si.si_value.sival_int == 300 + i);
+    }
+    kill(tracee, SIGKILL);
+    waitpid(tracee, NULL, 0);
 
     /* Main blocks them all; a thread that waits for one is handed it, and
      * answers with 35. (34 is musl's own, which its threads keep open.) */

@@ -281,12 +281,11 @@ static int sig_gateable(int hostsig) {
     }
 }
 
-/* Shut the gate: block every signal that may be blocked, in the mask this
- * handler returns to, so the queue takes nothing more until a consumer has
- * made room. Async-signal-safe -- it is a few stores into the frame the
- * kernel built for us. */
-static void sigq_gate(void *uctx) {
-    if (!uctx) return;
+/* Block `set` in the mask this handler returns to, and answer which of it was
+ * not blocked before. Async-signal-safe -- it is a few stores into the frame
+ * the kernel built for us. */
+static u64 frame_block(void *uctx, u64 set) {
+    if (!uctx) return 0;
     ucontext_t *uc = uctx;
     /* The kernel's own sigset -- 64 bits on every Linux architecture -- sits
      * at the front of this field whatever width the libc declares for it, and
@@ -304,14 +303,34 @@ static void sigq_gate(void *uctx) {
         w = sizeof m;
     if (w > sizeof m) w = sizeof m;
     memcpy(&m, &uc->uc_sigmask, w);
-    u64 gate = 0;
-    for (int i = 1; i <= 64 && i <= (int)(w * 8); i++)
-        if (sig_gateable(i)) gate |= 1ULL << (i - 1);
-    gate &= ~m;                     /* what was already blocked is not ours */
-    if (!gate) return;
-    m |= gate;
+    if (w < sizeof m) set &= (1ULL << (w * 8)) - 1;
+    set &= ~m;
+    if (!set) return 0;
+    m |= set;
     memcpy(&uc->uc_sigmask, &m, w);
-    __atomic_fetch_or(&sigq_gated, gate, __ATOMIC_RELAXED);
+    return set;
+}
+
+/* Shut the gate: block every signal that may be blocked, so the queue takes
+ * nothing more until a consumer has made room. What was already blocked is
+ * not the gate's to open. */
+static void sigq_gate(void *uctx) {
+    u64 gate = 0;
+    for (int i = 1; i <= 64; i++)
+        if (sig_gateable(i)) gate |= 1ULL << (i - 1);
+    gate = frame_block(uctx, gate);
+    if (gate) __atomic_fetch_or(&sigq_gated, gate, __ATOMIC_RELAXED);
+}
+
+/* A signal that reached a thread with no guest in it: one of the emulator's
+ * own (or a guest's, in the instant before it is one). They start with
+ * everything blocked, but musl opens 33 and 34 in every thread it starts. The
+ * process gets it back, for a guest thread to take. */
+static int sig_pass_on(int sig, siginfo_t *si, void *uctx) {
+    if (g_tls.tid) return 0;
+    frame_block(uctx, 1ULL << (sig - 1));
+    syscall(SYS_rt_sigqueueinfo, (pid_t)getpid(), sig, si);
+    return 1;
 }
 
 /* Unblock a set given as the kernel's own 64-bit mask. A libc's sigset_t may
@@ -2102,6 +2121,7 @@ notice:
 }
 
 static void host_catcher(int sig, siginfo_t *si, void *uctx) {
+    if (sig_pass_on(sig, si, uctx)) return;
     /* The host SIGCONT a tracer's attach woke a host-stopped tracee with
      * (ptrace_wake_stopped): the host's continue was the whole point, and a
      * kernel's attach sends no SIGCONT. */
@@ -2493,6 +2513,9 @@ void sig_install_sigsys_net(void) {
  * capture queue, so the guest keeps full use of the signal. The net owns
  * PTRACE_KICKSIG for the process lifetime (sig_host_update skips it). */
 static void sig_kick_net(int sig, siginfo_t *si, void *uctx) {
+    int attach = si->si_code == SI_QUEUE && si->si_value.sival_int == PT_KICK_MAGIC;
+    /* An attach may be to this very thread, which is about to be a guest's. */
+    if (sig_pass_on(sig, si, uctx) && !attach) return;
     /* Each of the emulator's own uses below exists to get this thread out of
      * a host wait, and each can land where a capture can -- inside the
      * dispatcher, after the run loop's SVC check and before the host syscall
@@ -2501,7 +2524,7 @@ static void sig_kick_net(int sig, siginfo_t *si, void *uctx) {
      * as a tracee blocked in read(2) was rewinding the SVC its SEIZE had cut
      * short, left the tracer waiting for a stop that never came. So each
      * arms the kick timer there, as a capture does ("the capture kick"). */
-    if (si->si_code == SI_QUEUE && si->si_value.sival_int == PT_KICK_MAGIC) {
+    if (attach) {
         g_ptrace_kick = 1;
         sig_selfintr();         /* ours: the guest must not see this EINTR */
         g_sig_npend = 1;            /* make the run loop exit its fast path */

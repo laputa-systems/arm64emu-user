@@ -2038,8 +2038,12 @@ themselves. Each parked tracee checks, once per service-loop slice, and
 traced one host thread of the emulator's own watches its tracers every 100 ms
 (`pt_watchdog`): a thread whose tracer is gone has the tracer cleared on its link
 and is kicked to leave the trace at its next boundary, or the process is
-killed, under `EXITKILL`. The thread blocks every signal but the host libc's
-own — 32 up to its `SIGRTMIN` (`sig_helper_mask`): glibc's set*id broadcast
+killed, under `EXITKILL`. The thread blocks every signal
+(`sig_helper_mask`), but musl opens 33 and 34 in each thread it starts: one of
+those that reaches the thread is sent on to the process and blocked
+(`sig_pass_on`), or a guest's stop, which rides the kick, was lost to it. On
+the carrier tier the host libc's own numbers, 32 up to its `SIGRTMIN`, stay
+open: glibc's set*id broadcast
 (`SIGSETXID`) and musl's `__synccall` send one to every thread of the process
 and wait for each to answer, and a thread that blocks it never does, so a
 traced process's `setgid` never returned (`strace` of busybox, which drops its
