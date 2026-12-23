@@ -1131,7 +1131,7 @@ if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o tests/fixtures/seccomp_probe.bin \
             tests/fixtures/seccomp_probe.c 2>/dev/null; then
         got=$("$EMU" / tests/fixtures/seccomp_probe.bin 2>/dev/null)
-        expect=$'nonnp=-1 1\nnonnp_null=1\nnonnp_badflag=1\nnonnp_tsync_null=1\nnonnp_empty=1\navail_data=1\navail_errno=0\nnnp=0\nstrict=1 sig=1\nempty=1\nbadinsn=1\nbadflag=1\nlistener=1\nlistener_tsync=1\nlistener_badflag=1\nnotif_sizes=1\ndiv0=1\nmod0=1\nmod3=1\ninstall=0\nchdir=-1 1\ngetpid_ok=1\nmode=2\ninstall2=0\nwrite99=-1 1\nwrite1=0\nchdir2=-1 1\ninstall3=0\nchdir3=-1 1\ninstall4=0\ntrap sig=1 code=1 nr=1 arch=1 ret=-1 errno=1 data=1\nforked=1\nkilled=1 sig=1\nalu_neg=1\nnoswitch=1\ndone'
+        expect=$'nonnp=-1 1\nnonnp_null=1\nnonnp_badflag=1\nnonnp_tsync_null=1\nnonnp_empty=1\navail_data=1\navail_errno=0\nnnp=0\nstrict=1 sig=1\nempty=1\nbadinsn=1\nbadflag=1\nlistener=1\nlistener_tsync=1\nlistener_badflag=1\nnotif_sizes=1\ndiv0=1\nmod0=1\nmod3=1\ninstall=0\nchdir=-1 1\ngetpid_ok=1\nmode=2\ninstall2=0\nwrite99=-1 1\nwrite1=0\nchdir2=-1 1\ninstall3=0\nchdir3=-1 1\ninstall4=0\ntrap sig=1 code=1 nr=1 arch=1 ret=0 errno=0 data=1\nforked=1\nkilled=1 sig=1\nalu_neg=1\nnoswitch=1\ndone'
         if [ "$got" = "$expect" ]; then pass=$((pass+1)); echo "PASS fixture: seccomp_probe"
         else
             fail=$((fail+1)); echo "FAIL fixture: seccomp_probe"
@@ -3496,6 +3496,9 @@ check_fixture capset $'badver=-22 version_is_v3=1\nnull_data=-14\nother_pid_null
 # Every blocked real-time signal, 62 to 64 included, waits in the kernel's
 # pending set, where sigpending, sigtimedwait and a signalfd find it.
 check_fixture sigtop $'34 pending=1 queued=1 sent=1 empty=1\n35 pending=1 queued=1 sent=1 empty=1\n61 pending=1 queued=1 sent=1 empty=1\n62 pending=1 queued=1 sent=1 empty=1\n63 pending=1 queued=1 sent=1 empty=1\n64 pending=1 queued=1 sent=1 empty=1\n34 idle=0 ready=1 records=2 nr=34,34 code=-6,-1 val=7 pid=1 drained=1\n35 idle=0 ready=1 records=2 nr=35,35 code=-6,-1 val=7 pid=1 drained=1\n61 idle=0 ready=1 records=2 nr=61,61 code=-6,-1 val=7 pid=1 drained=1\n62 idle=0 ready=1 records=2 nr=62,62 code=-6,-1 val=7 pid=1 drained=1\n63 idle=0 ready=1 records=2 nr=63,63 code=-6,-1 val=7 pid=1 drained=1\n64 idle=0 ready=1 records=2 nr=64,64 code=-6,-1 val=7 pid=1 drained=1\norder 34 35 61 62 63 64\n34 wait=1 status=0 from=1\n35 wait=1 status=0 from=1\n61 wait=1 status=0 from=1\n62 wait=1 status=0 from=1\n63 wait=1 status=0 from=1\n64 wait=1 status=0 from=1\n61 thread=1 value=202\n62 thread=1 value=203\n63 thread=1 value=204\n64 thread=1 value=205\n34 dies=34\n35 dies=35\n61 dies=61\n62 dies=62\n63 dies=63\n64 dies=64'
+# x0 after a filtered call: the error of a RET_ERRNO, the first argument again
+# after a RET_TRAP -- in the SIGSYS frame, and after a handler that leaves it.
+check_fixture seccomp_x0 $'trap x0=77 args=1 frames=1 frame x0=77 args=1\ntrap -EINTR x0=-4 args=1 frames=1 frame x0=-4 args=1\ntrap answered x0=4242 args=1 frames=1 frame x0=77 args=1\nerrno x0=-13 args=1 frames=0\nerrno 0 x0=0 args=1 frames=0\nerrno 5000 x0=-4095 args=1 frames=0\ntrace, no tracer x0=-38 args=1 frames=0'
 # The prctl operations a guest process owns because it is a host process
 # (subreaper, timer slack, THP, MCE, timing, speculation, securebits), the
 # parent-death signal translated both ways (32/33 ride a carrier), the tid

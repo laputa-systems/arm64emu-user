@@ -731,8 +731,9 @@ static void syscall_dispatch_impl(CPU *c) {
     /* Note EINTR so a pending signal with SA_RESTART -- or one of the emulator's
      * own interruptions (syscall_restart_internal) -- can rewind the SVC. Read
      * after the exit stop above, so a tracer that overrode the return value
-     * decides whether this still counts as interrupted. */
-    g_tls.sc_ret_eintr = ((s64)ret == -EINTR);
+     * decides whether this still counts as interrupted. A trapped call's x0 is
+     * its argument, not a result. */
+    g_tls.sc_ret_eintr = ((s64)ret == -EINTR && scskip != 2);
 
     if (m->strace) {
         char namebuf[32];
@@ -760,9 +761,9 @@ static void syscall_dispatch_impl(CPU *c) {
     }
     syscall_return(c, ret);
 
-    /* SECCOMP_RET_TRAP: now that the result is in x0, the SIGSYS frame
-     * captures it and the guest's handler runs with x0..x2 as its arguments;
-     * sigreturn restores the result the guest then observes. */
+    /* SECCOMP_RET_TRAP: the SIGSYS frame captures x0 as the call had it and the
+     * guest's handler runs with x0..x2 as its arguments; sigreturn restores
+     * what the handler left in the frame. */
     if (UNLIKELY(scskip == 2))
         sig_deliver_seccomp_trap(c, sctrap, (s32)nr);
 }

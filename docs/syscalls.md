@@ -1130,7 +1130,7 @@ do by themselves; it used to end the program here (`tests/fixtures/smallabi.c`).
 `SECCOMP_RET_ALLOW`/`LOG`, `ERRNO` (with the kernel's `MAX_ERRNO` clamp),
 `TRAP` (SIGSYS carrying `si_call_addr`/`si_syscall`/`si_arch`, plus the filter's
 own `SECCOMP_RET_DATA` in `si_errno` — that is how one filter tells its several
-traps apart — with the call skipped and `-ENOSYS` left behind), `TRACE` (a
+traps apart — with the call skipped and x0 its first argument again), `TRACE` (a
 `PTRACE_EVENT_SECCOMP` stop for a tracer that set `PTRACE_O_TRACESECCOMP`, the
 filter's data as its event message, after which the call runs as the tracer left
 it — renumbered, and judged again, a second `TRACE` allowing it, or skipped
