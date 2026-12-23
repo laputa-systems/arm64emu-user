@@ -315,6 +315,54 @@ issues disabled, and posting any of them needs the owner's consent.
   find what touches those pages, since it inflates every short-lived guest
   process on those kernels.
 
+### Generated instruction tests and a donor reading, 2026-12-23
+
+Instructions generated from Arm's A64 specification by TinyARM's `isa-diff`
+(Apache-2.0, https://trylle.com/xlab/tinyarm, `65d5bdf`) ran on Neoverse N2
+(`ubuntu-24.04-arm`) and under the three engines: 1.15 million
+single-instruction cases and 200,000 short streams. They found defects that
+the suite missed.
+
+- **Fixed, each with a regression test:** a guest could kill its emulator
+  with a misaligned STXP; misaligned exclusives and ordered accesses did not
+  fault; atomics reported the wrong signal code; FPCR.RMode was ignored by
+  arithmetic; scalar SQSHL raised SIGILL at b, h and s; three NaN rules, two
+  flush-to-zero corners and FPCR/FPSR reserved bits were wrong. In the JIT,
+  `.2s` arithmetic leaked flags from unused lanes, a faulting access lost
+  NZCV from the signal frame, and a fetch fault reported a stale pc.
+- **Adopted:** `insnfuzz wide` reaches these classes with no new dependency.
+  Without the fixes it fails in all three engines.
+- **Rejected:** vendoring the Python tools, and a scheduled job that fetches
+  the specification. Arm's notice limits its reproduction, so neither it nor
+  anything derived from it is in this repository.
+- **Open, outside the CPU core or larger:** SP alignment checks are missing;
+  `si_addr` drops the tag byte, and so does a branch to a tagged address;
+  `SECCOMP_RET_TRAP` puts the wrong x0 in the frame; many unallocated words
+  still execute; FPCR.DN and FPCR.AHP are not modelled; SSE misses Underflow in
+  a sliver below the smallest normal. FEAT_MOPS was not checked, because the
+  runner lacks it.
+- **Trap for the next sweep:** a harness that rewrites one code page tests the
+  interpreter under `--jit`, because translation stops after 32 invalidations
+  of a page (`JIT_THRASH_LIMIT`). Raise the limit in a scratch build or
+  spread the cases over pages, as `insnfuzz` does.
+- **Donor unchanged.** The question was whether TinyARM's x86-64 translator is
+  at least 1.5 times faster than `arm64chroot -j`. It is not. Over 20 paired
+  runs of the pinned XSH release on a Ryzen 9 9950X (load 22 to 39, two pinned
+  CPUs), the median CPU ratio of ours to TinyARM's, guest boot (0.2 s)
+  excluded, was 0.98 (range 0.73 to 1.29) for an arithmetic loop and 1.06
+  (0.62 to 2.09) for 100 XSH startups in one guest. With a warm `A64_PCACHE`
+  the startups took 0.83 times TinyARM's CPU (0.48 to 1.71). The host was busy,
+  so only the large ratio in question is decided. In an earlier six-round run
+  `qemu-aarch64` 8.2.2 matched both on the loop and took over twice our CPU for
+  the startups.
+
+To reproduce the sweep, generate cases with `tools/isa-diff` at that revision
+from the archive its README pins, build its `hwrun.c` statically, run the same
+case file on an arm64 host and as `arm64chroot / hwrun CASES OUT WORKERS`, and
+compare with its `compare.py`. For the reading, build TinyARM with Zig 0.17.0
+and its Linux 7.4 configuration, and time a static launcher that forks and
+executes XSH, as the guest's init and under each user-mode emulator.
+
 ## Revised sequence — owner decision, 2026-12-21
 
 Treat arm64emu-user as a **CPU translation donor**, not an obligation to
