@@ -1,0 +1,9 @@
+# Environment facts that differ between the native and emulated corpus runs.
+# <fact><TAB><reason>. An undeclared difference fails the corpus workflow, and
+# so does a line whose fact no longer differs: this list only shrinks.
+cpu.CPU part	the native runner is a Neoverse N2; arm64chroot reports the Cortex-A57 part it models
+cpu.Features	arm64chroot has no SVE, pointer authentication, BF16, I8MM, SM3/SM4 or RNG, and adds DIT and MOPS, which the N2 lacks
+kernel.landlock	arm64chroot answers ENOSYS for landlock_create_ruleset by design (docs/roadmap.md, known limitations)
+kernel.release	arm64chroot advertises a fixed 6.1 kernel; the native side shows its runner's kernel
+kernel.version	arm64chroot advertises a fixed version string
+mounts	arm64chroot synthesizes the mount table: it lists its binds, and not the mounts below the host's /dev and /sys

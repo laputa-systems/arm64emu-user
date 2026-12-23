@@ -1,26 +1,65 @@
-# Corpus comparison baseline
+# Corpus comparison
 
-`bench/corpus/compare.sh NATIVE CHROOT [BASELINE]` compares the native arm64
-corpus run with the arm64chroot run. The baseline defaults to
-`bench/corpus/baseline.txt` (override with the optional third argument or
-`CORPUS_BASELINE`). It prints the Markdown summary (also written to the
-`corpus` workflow's step summary) and exits nonzero unless the emulated run is
-accounted for by the baseline. A green corpus workflow therefore means no
-unbaselined emulator-only change against native arm64, not merely that the
-jobs ran.
+The `corpus` workflow runs the pinned XSH sample and the Crabc tests twice:
+natively on `ubuntu-24.04-arm`, and under `arm64chroot -j` on x86_64. It then
+compares the two runs in two steps, and each step fails the workflow:
 
-## What the comparison enforces
+- `environment.xsh compare` checks that both sides ran in the same environment;
+- `compare.sh` checks that every test had the same result on both sides.
 
-The comparison exits nonzero, with the reason in the step summary, when:
+A green workflow means that every known difference is written down with a
+reason, not merely that the jobs ran.
 
-- a test passes natively and does not pass under emulation, and is not in the
-  matching `[xsh]` or `[crabc]` baseline section;
-- a baseline entry now matches native (the ratchet: remove it);
-- a baseline entry's emulated result changed (for example `failed` to
-  `missing`), or it names a test missing from the native run;
-- a test in the native run never reports under emulation unless a baseline
-  entry records it as `missing` (or it never appears in either side, or a test
-  appears only on the emulated side);
+## One environment
+
+The native job builds everything that both sides use, and the emulated job
+downloads it:
+
+- the Crabc test binaries, and one rootfs: a pinned Alpine arm64 image with the
+  tools in `bench/corpus/rootfs-packages.sh`, each package and dependency pinned
+  and taken from the fleet's Alpine repository where that serves it;
+- the XSH release binaries and both source trees come from the pins in
+  `bench/corpus/pins.sh` on each side.
+
+`bench/corpus/run.xsh` starts every suite through `bench/corpus/enter.xsh`,
+which sets the host name, user, groups, limits, signals, variables and working
+directory. Natively it then pivots into the rootfs; otherwise it starts
+arm64chroot on the same rootfs with the same bind mounts. The invoking user
+needs `sudo` on both sides.
+
+`run.xsh environment` runs a probe inside each environment and records what it
+sees: the kernel, identity, limits, signals, capabilities, variables, mounts,
+sysctls, CPU, and a digest of every file in the rootfs, the test binaries and
+the sources. `bench/corpus/environment-differences.tsv` lists each fact that
+may differ, with its reason. An undeclared difference fails the comparison. So
+does a listed fact that no longer differs, so the list only shrinks.
+
+To run a suite by hand on a host with `sudo`:
+
+```sh
+sh bench/corpus/fetch.sh "$CORPUS"
+sh bench/corpus/rootfs.sh unpack "$INPUTS" "$CORPUS" "$ROOTFS"
+"$CORPUS/xsh-bin/$(uname -m)/xsh" bench/corpus/run.xsh -- \
+    xsh "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot"
+```
+
+`$INPUTS` holds the `corpus-inputs` artifact of a corpus run. Without
+`--emulator` the suite runs natively, which needs an arm64 host.
+
+## What the result comparison enforces
+
+`bench/corpus/compare.sh NATIVE CHROOT [BASELINE]` reads both runs and
+`bench/corpus/baseline.txt` (or `CORPUS_BASELINE`), prints the Markdown summary
+and exits nonzero when:
+
+- a test's two results differ and the baseline does not list it. The summary
+  names the kind: `native pass, emulated fail`; `native fail, emulated pass`,
+  since an emulator that hides a failure is as wrong as one that invents it;
+  `different skip set`; `one side only`; or `different failure`, such as a
+  failure on one side and a timeout on the other;
+- a listed difference no longer differs (remove it: the list only shrinks), or
+  either side's result is not the one listed;
+- a test started on both sides and reported on neither;
 - an XSH or Crabc log is empty, truncated or unparsable, including a Crabc
   binary with no final `test result:` line that is not wholly covered by
   `missing` baseline entries;
@@ -31,11 +70,18 @@ The comparison exits nonzero, with the reason in the step summary, when:
   the emulator regressed.
 
 Tests in the `[xsh-flaky]` and `[crabc-flaky]` sections are named with their
-evidence and a run link. When one flips, the summary lists it under `known
-flaky tests that flipped` and the comparison does not fail for it. A flaky test
-that never reports under emulation still fails. No script retries a test. A
-test whose result depends on the runner's speed belongs here, not in the
-baseline sections, where a faster runner would trip the ratchet.
+evidence and a run link. When one passes natively and fails or times out under
+emulation, the summary lists it under `known flaky tests that flipped` and the
+comparison does not fail for it. Any other difference in a flaky test still
+fails. No script retries a test. A test whose result depends on the runner's
+speed belongs here, not in the baseline sections, where a faster runner would
+trip the ratchet.
+
+Two tests that fail on both sides for different reasons still count as equal.
+Only the results are compared, not the messages.
+
+`tests/run_corpus_compare.sh` and `tests/corpus_environment_test.xsh` check
+each of these cases on small fixtures, and the workflow runs both first.
 
 ## Baseline file format
 
@@ -44,26 +90,18 @@ baseline sections, where a faster runner would trip the ratchet.
 - header metadata lines pin the XSH selection and native oracle:
   `# selection-xsh tests=N stride=S ids-sha256=H`,
   `# native-xsh count=N digest=H`, `# native-crabc count=N digest=H`;
-- `[xsh]` and `[crabc]` list each test that passes natively and does not pass
-  under emulation as `<test>\t<emulated-result>\t<cause>`, where the emulated
-  result is `failed`, `skipped`, `timeout` or `missing`, and the cause class is
-  `rootfs gap`, `environment`, `runner timeout` or `emulator defect`;
+- `[xsh]` and `[crabc]` list each expected difference as
+  `<test>\t<native>\t<emulated>\t<cause>\t<reason>`. A result is `ok`,
+  `failed`, `skipped`, `timeout` or `missing`; the cause class is
+  `environment`, `runner timeout` or `emulator defect`;
 - `[native-xsh]` and `[native-crabc]` list the native non-`ok` results. The
   digest covers the full sorted native result map; together they detect any
   moved oracle result;
 - `[xsh-flaky]` and `[crabc-flaky]` list `<test>\t<evidence>\t<run-url>`.
 
-The baseline committed at head `9285d0d` was generated from corpus run
-[50988364101](https://github.com/laputa-systems/arm64emu-user/actions/runs/50988364101).
-It pins 35 XSH and 5 Crabc differences: 29 missing-rootfs-tool gaps and 5
-environment differences, 1 Landlock emulator gap, and the 5
-Crabc signalfd/RT-signal emulator defects. Seven XSH tests are listed as flaky:
-five flipped between run 50955269918 and runs 50981254236/50988364101, and two
-fail on the runner's time limits.
-
 ## Updating the baseline
 
-1. Download the artifacts from the passing corpus run for the exact commit:
+1. Download the artifacts of the corpus run for the exact commit:
 
    ```sh
    run=50988364101
@@ -74,8 +112,8 @@ fail on the runner's time limits.
        -n chroot-results -D ".work/tmp/runs/$run/chroot"
    ```
 
-2. Emit a candidate baseline, preserving reviewed cause classes and flaky
-   entries from the current file:
+2. Emit a candidate baseline, preserving reviewed causes, reasons and
+   flaky entries from the current file:
 
    ```sh
    XSH_STRIDE=10 sh bench/corpus/emit-baseline.sh \
@@ -86,8 +124,9 @@ fail on the runner's time limits.
    diff -u bench/corpus/baseline.txt .work/tmp/baseline.new
    ```
 
-   Review every changed entry. The emitter guesses a new discrepancy's cause
-   from the emulated log evidence; confirm it is one of the four cause classes.
+   Review every changed entry. A new difference is emitted with the cause
+   `unreviewed`, which `compare.sh` rejects: find the cause and write it with
+   its reason.
    Do not add a baseline entry for a run-to-run difference outside the known
    flake list: report it instead. Only add a flaky entry when there is evidence
    and a run link, and keep the list few. Remove entries that now pass (the

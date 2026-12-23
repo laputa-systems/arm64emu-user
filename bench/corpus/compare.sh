@@ -1,8 +1,8 @@
 #!/bin/sh
 # compare.sh NATIVE CHROOT [BASELINE]: validate a corpus run against the
 # committed baseline (or CORPUS_BASELINE), print the Markdown summary, and
-# exit nonzero when the emulated run disagrees with the baseline, the baseline
-# has a stale entry, logs are empty/truncated/unparsable, the selection changed,
+# exit nonzero when any test differs from native in either direction without a
+# baseline entry, a baseline entry no longer differs, logs are empty/truncated/unparsable, the selection changed,
 # or the native oracle moved. See docs/corpus.md for the baseline format and
 # update procedure.
 set -eu
@@ -13,28 +13,11 @@ here=$(cd "$(dirname "$0")" && pwd)
 base=${3:-${CORPUS_BASELINE:-$here/baseline.txt}}
 
 crabc() { # dir -> "binary::test<TAB>result" lines
-    for f in "$1"/crabc/*.txt; do
-        [ -f "$f" ] || continue
-        n=$(basename "$f" .txt)
-        sed -n "s/^test \(.*\) \.\.\. \(ok\|FAILED\|ignored\)$/$n::\1\t\2/p" "$f"
-        printf '\n'
-    done | awk 'NF' | sort
+    find "$1/crabc" -name '*.txt' -exec awk -f "$here/crabc-results.awk" {} +
 }
 xsh() { # dir -> "test<TAB>result" lines
     [ -f "$1/xsh.log" ] || return 0
     sed -n 's/^\([^ ]*::[^ ]*\) \.\.\. \([A-Za-z]*\).*/\1\t\2/p' "$1/xsh.log" | sort
-}
-crabc_ids() { # dir -> every test name that starts a "test ..." line
-    for f in "$1"/crabc/*.txt; do
-        [ -f "$f" ] || continue
-        n=$(basename "$f" .txt)
-        sed -n "s/^test \(.*\) \.\.\..*$/$n::\1/p" "$f"
-        printf '\n'
-    done | awk 'NF' | sort -u
-}
-xsh_ids() {
-    [ -f "$1/xsh.log" ] || return 0
-    sed -n 's/^\([^ ]*::[^ ]*\) \.\.\..*$/\1/p' "$1/xsh.log" | sort -u
 }
 dedupe() { awk -F '\t' '{ r[$1] = $2 } END { for (k in r) print k "\t" r[k] }' | sort; }
 count() { awk -F '\t' '{ c[$2]++ } END { for (k in c) printf "%s=%d ", k, c[k] }'; }
@@ -45,6 +28,8 @@ trap 'rm -rf "$tmp"' 0 1 2 3 15
 : > "$tmp/native-changes"
 : > "$tmp/emu-failures"
 : > "$tmp/flaky-flips"
+: > "$tmp/xsh.diffs"
+: > "$tmp/crabc.diffs"
 
 if [ ! -s "$base" ]; then
     echo "compare: baseline missing or empty: $base"
@@ -153,10 +138,6 @@ if [ ! -f "$tmp/xsh.nat.raw" ]; then xsh "$nat" > "$tmp/xsh.nat.raw"; fi
 if [ ! -f "$tmp/xsh.emu.raw" ]; then xsh "$emu" > "$tmp/xsh.emu.raw"; fi
 dedupe < "$tmp/xsh.nat.raw" > "$tmp/xsh.nat"
 dedupe < "$tmp/xsh.emu.raw" > "$tmp/xsh.emu"
-crabc_ids "$nat" > "$tmp/crabc.nat.ids"
-crabc_ids "$emu" > "$tmp/crabc.emu.ids"
-xsh_ids "$nat" > "$tmp/xsh.nat.ids"
-xsh_ids "$emu" > "$tmp/xsh.emu.ids"
 
 meta() { # prefix key -> value
     awk -v prefix="$1" -v key="$2" '
@@ -195,13 +176,13 @@ fi
 
 validate_diff_section() { # section name
     awk -F '\t' -v sec="$1" '
-        NF != 3 { printf "baseline [%s]: malformed line %d (expected 3 tab-separated fields)\n", sec, NR; next }
-        $1 == "" || $2 == "" || $3 == "" { printf "baseline [%s]: malformed line %d (empty field)\n", sec, NR; next }
-        $2 != "failed" && $2 != "skipped" && $2 != "timeout" && $2 != "missing" {
-            printf "baseline [%s]: malformed emulated result %s for %s\n", sec, $2, $1
-        }
-        $3 != "rootfs gap" && $3 != "environment" && $3 != "runner timeout" && $3 != "emulator defect" {
-            printf "baseline [%s]: unknown cause class %s for %s\n", sec, $3, $1
+        function known(r) { return r == "ok" || r == "failed" || r == "skipped" || r == "timeout" || r == "missing" }
+        NF != 5 { printf "baseline [%s]: malformed line %d (expected 5 tab-separated fields)\n", sec, NR; next }
+        $1 == "" || $2 == "" || $3 == "" || $4 == "" || $5 == "" { printf "baseline [%s]: malformed line %d (empty field)\n", sec, NR; next }
+        !known($2) { printf "baseline [%s]: malformed native result %s for %s\n", sec, $2, $1 }
+        !known($3) { printf "baseline [%s]: malformed emulated result %s for %s\n", sec, $3, $1 }
+        $4 != "environment" && $4 != "runner timeout" && $4 != "emulator defect" {
+            printf "baseline [%s]: unknown cause class %s for %s\n", sec, $4, $1
         }
         seen[$1]++ { printf "baseline [%s]: duplicate entry for %s\n", sec, $1 }
     ' "$tmp/base.$1" >> "$tmp/errors"
@@ -310,72 +291,48 @@ native_check crabc
 
 emu_check() { # suite
     s=$1
-    awk -F '\t' -v suite="$s" -v flakyfile="$tmp/flaky-flips" '
-        function norm(s) {
-            if (s == "ok") return "ok"
-            if (s == "FAILED") return "failed"
-            if (s == "skipped" || s == "ignored") return "skipped"
-            if (s == "TIMEOUT") return "timeout"
-            return tolower(s)
+    awk -F '\t' -v flakyfile="$tmp/flaky-flips" -v difffile="$tmp/$s.diffs" -v suite="$s" '
+        function norm(r) {
+            if (r == "FAILED") return "failed"
+            if (r == "ignored") return "skipped"
+            return tolower(r)
         }
-        function fail(id, msg) {
-            if (id != "" && (id in done)) return
-            print msg
-            if (id != "") done[id] = 1
+        function kind(ns, es) {
+            if (ns == "missing" || es == "missing") return "one side only"
+            if (ns == "skipped" || es == "skipped") return "different skip set"
+            if (ns == "ok") return "native pass, emulated fail"
+            if (es == "ok") return "native fail, emulated pass"
+            return "different failure"
         }
-        FILENAME == ARGV[1] { n[$1] = $2; next }
-        FILENAME == ARGV[2] { e[$1] = $2; next }
-        FILENAME == ARGV[3] { np[$1] = 1; next }
-        FILENAME == ARGV[4] { ep[$1] = 1; next }
-        FILENAME == ARGV[5] {
-            split($0, f, "\t"); b[f[1]] = f[2]; next
-        }
-        FILENAME == ARGV[6] {
-            split($0, f, "\t"); fl_ev[f[1]] = f[2]; fl_url[f[1]] = f[3]; next
-        }
+        FILENAME == ARGV[1] { n[$1] = $2; all[$1] = 1; next }
+        FILENAME == ARGV[2] { e[$1] = $2; all[$1] = 1; next }
+        FILENAME == ARGV[3] { bn[$1] = $2; be[$1] = $3; all[$1] = 1; next }
+        FILENAME == ARGV[4] { fl_ev[$1] = $2; fl_url[$1] = $3; next }
         END {
-            for (id in b) all[id] = 1
-            for (id in n) all[id] = 1
-            for (id in e) all[id] = 1
             for (id in all) {
-                ns = (id in n) ? n[id] : ""
+                ns = (id in n) ? norm(n[id]) : "missing"
                 es = (id in e) ? norm(e[id]) : "missing"
-                if (id in b) {
-                    if (ns == "ok") {
-                        if (es == "ok") {
-                            fail(id, "baseline entry now matches native: " id " (remove it from baseline.txt)")
-                        } else if (es != b[id]) {
-                            fail(id, "baseline emulated result changed: " id " expected " b[id] ", got " es)
-                        }
-                    } else if (ns == "") {
-                        fail(id, "baseline entry missing from native run: " id)
-                    } else if (es == "missing" && b[id] != "missing") {
-                        fail(id, "baseline emulated result changed: " id " expected " b[id] ", got missing")
+                if (ns == "missing" && es == "missing") {
+                    print "no result on either side: " id
+                    continue
+                }
+                if (ns != es) print kind(ns, es) "\t" id "\t" ns "\t" es >> difffile
+                if (id in bn) {
+                    if (ns == es) {
+                        print "expected difference no longer differs: " id " (both " ns "; remove it from baseline.txt)"
+                    } else if (ns != bn[id] || es != be[id]) {
+                        print "expected difference changed: " id " expected native " bn[id] ", emulated " be[id] "; got native " ns ", emulated " es
                     }
-                } else if (ns == "ok" && es != "ok") {
-                    if (id in fl_ev && es != "missing") {
-                        print id "\t" es "\t" fl_ev[id] "\t" fl_url[id] >> flakyfile
+                } else if (ns != es) {
+                    if (id in fl_ev && ns == "ok" && (es == "failed" || es == "timeout")) {
+                        print suite "\t" id "\t" es "\t" fl_ev[id] "\t" fl_url[id] >> flakyfile
                     } else {
-                        fail(id, "new emulator-only failure: " id " (emulated " es ")")
+                        print kind(ns, es) ": " id " (native " ns ", emulated " es ")"
                     }
-                } else if (es == "missing" && ns != "") {
-                    fail(id, "test missing from emulation: " id " (native " norm(ns) ")")
                 }
-            }
-            for (id in np) {
-                if (!(id in ep)) {
-                    if (id in b && b[id] == "missing") continue
-                    fail(id, "test missing from emulation: " id)
-                }
-            }
-            for (id in ep) {
-                if (!(id in np)) fail(id, "test missing from native run: " id)
-            }
-            for (id in e) {
-                if (!(id in np)) fail(id, "test missing from native run: " id)
             }
         }
-    ' "$tmp/$s.nat" "$tmp/$s.emu" "$tmp/$s.nat.ids" "$tmp/$s.emu.ids" \
+    ' "$tmp/$s.nat" "$tmp/$s.emu" \
       "$tmp/base.$s" "$tmp/base.$s-flaky" >> "$tmp/emu-failures"
 }
 emu_check xsh
@@ -392,7 +349,7 @@ check_incomplete_crabc() { # side
             continue
         fi
         awk -F '\t' -v b="$b" '
-            FILENAME == ARGV[1] { e[$1] = 1; next }
+            FILENAME == ARGV[1] { if ($2 != "missing") e[$1] = 1; next }
             index($1, b "::") == 1 && !($1 in e) { print $1 }
         ' "$tmp/crabc.emu" "$tmp/crabc.nat" > "$tmp/crabc.missing.list"
         if [ ! -s "$tmp/crabc.missing.list" ]; then
@@ -400,7 +357,7 @@ check_incomplete_crabc() { # side
             continue
         fi
         while IFS= read -r id; do
-            res=$(awk -F '\t' -v id="$id" '$1 == id { print $2; exit }' "$tmp/base.crabc")
+            res=$(awk -F '\t' -v id="$id" '$1 == id { print $3; exit }' "$tmp/base.crabc")
             if [ "$res" != "missing" ]; then
                 echo "crabc (emulated): truncated or unparsable log $b: $id never reported and is not a baseline missing entry" >> "$tmp/emu-failures"
             fi
@@ -410,6 +367,17 @@ check_incomplete_crabc() { # side
 check_incomplete_crabc native
 check_incomplete_crabc emulated
 
+report_differences() { # suite
+    echo "Different from native arm64, by kind:"
+    echo
+    echo '```'
+    sort "$tmp/$1.diffs" | awk -F '\t' '
+        $1 != kind { kind = $1; print kind ":" }
+        { printf "  %s (native %s, emulated %s)\n", $2, $3, $4 }
+    '
+    echo '```'
+}
+
 echo "### crabc"
 echo
 echo "| run | results |"
@@ -417,15 +385,7 @@ echo "|---|---|"
 echo "| native arm64 | $(count < "$tmp/crabc.nat") |"
 echo "| arm64chroot | $(count < "$tmp/crabc.emu") |"
 echo
-echo "Pass natively, not under arm64chroot:"
-echo
-echo '```'
-awk -F '\t' '
-    FILENAME == ARGV[1] { e[$1] = $2; next }
-    $2 == "ok" && !($1 in e) { print $1 " missing"; next }
-    $2 == "ok" && e[$1] != "ok" { print $1 " " e[$1] }
-' "$tmp/crabc.emu" "$tmp/crabc.nat"
-echo '```'
+report_differences crabc
 echo
 
 echo "### xsh"
@@ -435,15 +395,7 @@ echo "|---|---|"
 echo "| native arm64 | $(count < "$tmp/xsh.nat") |"
 echo "| arm64chroot | $(count < "$tmp/xsh.emu") |"
 echo
-echo "Pass natively, not under arm64chroot:"
-echo
-echo '```'
-awk -F '\t' '
-    FILENAME == ARGV[1] { e[$1] = $2; next }
-    $2 == "ok" && !($1 in e) { print $1 " missing"; next }
-    $2 == "ok" && e[$1] != "ok" { print $1 " " e[$1] }
-' "$tmp/xsh.emu" "$tmp/xsh.nat"
-echo '```'
+report_differences xsh
 echo
 
 echo "### unsupported features reported by arm64chroot"
@@ -476,9 +428,7 @@ if [ -s "$tmp/flaky-flips" ]; then
     echo
     echo "| suite | test | emulated result | evidence | run |"
     echo "|---|---|---|---|---|"
-    for s in xsh crabc; do
-        awk -F '\t' -v suite="$s" '{ printf "| %s | %s | %s | %s | %s |\n", suite, $1, $2, $3, $4 }' "$tmp/flaky-flips"
-    done
+    awk -F '\t' '{ printf "| %s | %s | %s | %s | %s |\n", $1, $2, $3, $4, $5 }' "$tmp/flaky-flips"
     echo
 fi
 rm -rf "$tmp"

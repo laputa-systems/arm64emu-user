@@ -41,6 +41,16 @@
 #ifndef PR_CAP_AMBIENT
 #define PR_CAP_AMBIENT 47
 #endif
+#ifndef PR_SET_MM
+#define PR_SET_MM 35
+#endif
+#ifndef PR_SET_MM_AUXV
+#define PR_SET_MM_AUXV 12
+#endif
+#ifndef PR_SET_MM_MAP
+#define PR_SET_MM_MAP 14
+#define PR_SET_MM_MAP_SIZE 15
+#endif
 
 /* States of the de_thread rendezvous (m->dethread_state); the protocol they
  * belong to is documented at dethread_begin, below. Up here because clone()'s
@@ -4598,6 +4608,15 @@ SYSDEF(prctl) {
             pid_t pid = (pid_t)(s32)a1;
             if (pid <= 0 || (kill(pid, 0) < 0 && errno == ESRCH)) return (u64)(s64)-EINVAL;
             return 0;
+        }
+        /* prctl_set_mm: moving one field of the image's layout takes
+         * CAP_SYS_RESOURCE, checked after the arguments. The MAP forms do not,
+         * and neither they nor a privileged guest's request are implemented. */
+        case PR_SET_MM: {
+            int map = a1 == PR_SET_MM_MAP || a1 == PR_SET_MM_MAP_SIZE;
+            if (a4 || (a3 && a1 != PR_SET_MM_AUXV && !map)) return (u64)(s64)-EINVAL;
+            if (!map && !fake_root(c->m)) return (u64)(s64)-EPERM;
+            return emu_unsupported(c, "prctl PR_SET_MM operation", a1, NULL, -EINVAL);
         }
         default:
             return emu_unsupported(c, "prctl option", (u64)(u32)op, NULL, -EINVAL);

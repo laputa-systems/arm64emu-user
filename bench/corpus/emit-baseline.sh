@@ -1,8 +1,8 @@
 #!/bin/sh
 # emit-baseline.sh NATIVE CHROOT [OLD_BASELINE] [SOURCE]: print a corpus
 # baseline for the two result directories, preserving reviewed cause classes
-# and flaky entries from OLD_BASELINE. New discrepancy causes are classified
-# from the emulated log evidence and must be reviewed. See docs/corpus.md.
+# and reasons and flaky entries from OLD_BASELINE. A new difference is printed
+# as "unreviewed", which compare.sh rejects. See docs/corpus.md.
 set -eu
 LC_ALL=C
 export LC_ALL
@@ -10,13 +10,9 @@ nat=$1 emu=$2
 old=${3:-}
 source=${4:-}
 
+here=$(cd "$(dirname "$0")" && pwd)
 crabc() { # dir -> "binary::test<TAB>result" lines
-    for f in "$1"/crabc/*.txt; do
-        [ -f "$f" ] || continue
-        n=$(basename "$f" .txt)
-        sed -n "s/^test \(.*\) \.\.\. \(ok\|FAILED\|ignored\)$/$n::\1\t\2/p" "$f"
-        printf '\n'
-    done | awk 'NF' | sort
+    find "$1/crabc" -name '*.txt' -exec awk -f "$here/crabc-results.awk" {} +
 }
 xsh() { # dir -> "test<TAB>result" lines
     [ -f "$1/xsh.log" ] || return 0
@@ -50,8 +46,10 @@ for s in xsh crabc; do
         xsh "$nat" | dedupe > "$tmp/xsh.nat"
         xsh "$emu" | dedupe > "$tmp/xsh.emu"
     else
-        crabc "$nat" | dedupe > "$tmp/crabc.nat"
-        crabc "$emu" | dedupe > "$tmp/crabc.emu"
+        crabc "$nat" > "$tmp/crabc.nat.raw"
+        crabc "$emu" > "$tmp/crabc.emu.raw"
+        dedupe < "$tmp/crabc.nat.raw" > "$tmp/crabc.nat"
+        dedupe < "$tmp/crabc.emu.raw" > "$tmp/crabc.emu"
     fi
 done
 
@@ -69,77 +67,29 @@ cmp -s "$nat/xsh-ids.json" "$emu/xsh-ids.json" || {
     echo "emit-baseline: native/emulated xsh-ids.json differ" >&2; exit 1; }
 ids_hash=$(sha256sum "$nat/xsh-ids.json" | awk '{print $1}')
 
-old_cause() { # section id
-    [ -n "$old" ] && [ -f "$old" ] || return 0
-    awk -F '\t' -v want="[$1]" -v id="$2" '
-        /^#/ { next }
-        /^\[/ { inside = ($0 == want); next }
-        inside && $1 == id { print $3; exit }
-    ' "$old"
-}
-block() { # log id
-    awk -v id="$2" '
-        $0 == "---- " id " ----" { on = 1; next }
-        on && /^---- .* ----$/ { exit }
-        on { print }
-    ' "$1"
-}
-classify_xsh() { # id result
-    id=$1 res=$2
-    oc=$(old_cause xsh "$id")
-    if [ -n "$oc" ]; then printf '%s\n' "$oc"; return 0; fi
-    case $res in
-    timeout) printf '%s\n' "runner timeout"; return 0 ;;
-    missing) printf '%s\n' "emulator defect"; return 0 ;;
-    skipped)
-        reason=$(awk -v id="$id" '
-            index($0, id " ... skipped:") == 1 { sub("^.*skipped: ", ""); print; exit }
-        ' "$emu/xsh.log")
-        case $reason in
-        *perl*|*util-linux*|*strace*) printf '%s\n' "rootfs gap" ;;
-        *identity*) printf '%s\n' "environment" ;;
-        *Landlock*|*confinement*) printf '%s\n' "emulator defect" ;;
-        *) printf '%s\n' "environment" ;;
-        esac
-        return 0 ;;
-    failed)
-        case $id in
-        *test-groups.xsh::*|*test-uu-date-2.xsh::*|*test-uu-tail-1.xsh::*|\
-        *test-cargo-steps.xsh::*|*test-uu-test-1.xsh::*)
-            printf '%s\n' "environment"; return 0 ;;
-        esac
-        ev=$(block "$emu/xsh.log" "$id")
-        case $ev in
-        *timeout:\ process\ timed\ out*) printf '%s\n' "runner timeout" ;;
-        *"executable not found"*) printf '%s\n' "rootfs gap" ;;
-        *taipei*|*/sys/*|*cargo*|*flock*) printf '%s\n' "environment" ;;
-        *) printf '%s\n' "emulator defect" ;;
-        esac
-        return 0 ;;
-    *) printf '%s\n' "emulator defect" ;;
-    esac
-}
-classify_crabc() { # id result
-    oc=$(old_cause crabc "$1")
-    if [ -n "$oc" ]; then printf '%s\n' "$oc"; else printf '%s\n' "emulator defect"; fi
-}
-diff_map() { # suite: known flaky tests stay in their own section
+diff_section() { # suite: known flaky tests stay in their own section
     s=$1
+    section "$old" "$s" > "$tmp/$s.old"
     section "$old" "$s-flaky" > "$tmp/$s.flaky"
     awk -F '\t' '
-        function norm(s) {
-            if (s == "ok") return "ok"
-            if (s == "FAILED") return "failed"
-            if (s == "skipped" || s == "ignored") return "skipped"
-            if (s == "TIMEOUT") return "timeout"
-            return tolower(s)
+        function norm(r) {
+            if (r == "") return "missing"
+            if (r == "FAILED") return "failed"
+            if (r == "ignored") return "skipped"
+            return tolower(r)
         }
-        FILENAME == ARGV[1] { e[$1] = norm($2); next }
+        FILENAME == ARGV[1] { if (NF == 5) cause[$1] = $4 "\t" $5; next }
         FILENAME == ARGV[2] { flaky[$1] = 1; next }
-        $2 == "ok" && !($1 in flaky) && (!($1 in e) || e[$1] != "ok") {
-            print $1 "\t" (($1 in e) ? e[$1] : "missing")
+        FILENAME == ARGV[3] { n[$1] = $2; all[$1] = 1; next }
+        { e[$1] = $2; all[$1] = 1 }
+        END {
+            for (id in all) {
+                ns = norm(n[id]); es = norm(e[id])
+                if (ns == es || id in flaky) continue
+                print id "\t" ns "\t" es "\t" ((id in cause) ? cause[id] : "unreviewed\tunreviewed")
+            }
         }
-    ' "$tmp/$s.emu" "$tmp/$s.flaky" "$tmp/$s.nat" | sort
+    ' "$tmp/$s.old" "$tmp/$s.flaky" "$tmp/$s.nat" "$tmp/$s.emu" | sort
 }
 
 xsh_count=$(wc -l < "$tmp/xsh.nat" | tr -d ' ')
@@ -157,9 +107,9 @@ tab=$(printf '\t')
     fi
     echo "# Update instructions: docs/corpus.md."
     echo "#"
-    echo "# Each discrepancy entry is <test>${tab}<emulated-result>${tab}<cause>."
-    echo "# Emulated results: failed, skipped, timeout, missing."
-    echo "# Causes: rootfs gap, environment, runner timeout, emulator defect."
+    echo "# Each expected difference is <test>${tab}<native>${tab}<emulated>${tab}<cause>${tab}<reason>."
+    echo "# Results: ok, failed, skipped, timeout, missing."
+    echo "# Causes: environment, runner timeout, emulator defect."
     echo "# Known flaky entries are <test>${tab}<evidence>${tab}<run-url>."
     echo "#"
     echo "# selection-xsh tests=$tests stride=$stride ids-sha256=$ids_hash"
@@ -167,14 +117,10 @@ tab=$(printf '\t')
     echo "# native-crabc count=$crabc_count digest=$crabc_digest"
     echo
     echo "[xsh]"
-    diff_map xsh | while IFS="$tab" read -r id res; do
-        printf '%s\t%s\t%s\n' "$id" "$res" "$(classify_xsh "$id" "$res")"
-    done
+    diff_section xsh
     echo
     echo "[crabc]"
-    diff_map crabc | while IFS="$tab" read -r id res; do
-        printf '%s\t%s\t%s\n' "$id" "$res" "$(classify_crabc "$id" "$res")"
-    done
+    diff_section crabc
     echo
     echo "[native-xsh]"
     awk -F '\t' '$2 != "ok"' "$tmp/xsh.nat"

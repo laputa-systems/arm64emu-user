@@ -74,10 +74,10 @@ ids_hash=$(sha256sum "$fixture/native/xsh-ids.json" | awk '{print $1}')
     printf '# native-xsh count=5 digest=%s\n' "$xsh_digest"
     printf '# native-crabc count=4 digest=%s\n' "$crabc_digest"
     printf '\n%s\n' '[xsh]'
-    printf 'suite/a.xsh::test_fail\tfailed\trootfs gap\n'
-    printf 'suite/a.xsh::test_skip\tskipped\tenvironment\n'
+    printf 'suite/a.xsh::test_fail\tok\tfailed\temulator defect\treason one\n'
+    printf 'suite/a.xsh::test_skip\tok\tskipped\tenvironment\treason two\n'
     printf '\n%s\n' '[crabc]'
-    printf 'tests_hang.rs::h_hang\tmissing\temulator defect\n'
+    printf 'tests_hang.rs::h_hang\tok\tmissing\temulator defect\treason three\n'
     printf '\n%s\n' '[native-xsh]'
     printf 'suite/a.xsh::test_native_fail\tFAILED\n'
     printf '\n%s\n' '[native-crabc]'
@@ -144,8 +144,8 @@ mutate "$work/chroot/xsh.log" \
     -e 's/^suite\/a\.xsh::test_pass \.\.\. ok/suite\/a.xsh::test_pass ... FAILED/' \
     -e 's/2 passed; 2 failed; 1 skipped/1 passed; 3 failed; 1 skipped/'
 run_compare 10
-fail_case "new emulator-only failure" \
-    "new emulator-only failure: suite/a.xsh::test_pass"
+fail_case "native pass, emulated fail" \
+    "native pass, emulated fail: suite/a.xsh::test_pass (native ok, emulated failed)"
 
 fresh
 mutate "$work/chroot/xsh.log" \
@@ -153,28 +153,68 @@ mutate "$work/chroot/xsh.log" \
     -e 's/2 passed; 2 failed; 1 skipped/3 passed; 1 failed; 1 skipped/'
 run_compare 10
 fail_case "baseline entry that now matches native" \
-    "baseline entry now matches native: suite/a.xsh::test_fail"
+    "expected difference no longer differs: suite/a.xsh::test_fail (both ok"
 
 fresh
 mutate "$work/baseline.txt" \
-    -e 's/^suite\/a\.xsh::test_fail\tfailed\trootfs gap/suite\/a.xsh::test_fail\tskipped\trootfs gap/'
+    -e 's/^suite\/a\.xsh::test_fail\tok\tfailed\t/suite\/a.xsh::test_fail\tok\tskipped\t/'
 run_compare 10
 fail_case "baseline emulated result changed" \
-    "baseline emulated result changed: suite/a.xsh::test_fail"
+    "expected difference changed: suite/a.xsh::test_fail expected native ok, emulated skipped; got native ok, emulated failed"
+
+fresh
+mutate "$work/chroot/xsh.log" \
+    -e 's/^suite\/a\.xsh::test_native_fail \.\.\. FAILED/suite\/a.xsh::test_native_fail ... ok/' \
+    -e 's/2 passed; 2 failed; 1 skipped/3 passed; 1 failed; 1 skipped/'
+run_compare 10
+fail_case "native fail, emulated pass" \
+    "native fail, emulated pass: suite/a.xsh::test_native_fail (native failed, emulated ok)"
+
+mutate "$work/baseline.txt" \
+    -e 's/^suite\/a\.xsh::test_skip.*/&\nsuite\/a.xsh::test_native_fail\tfailed\tok\tenvironment\treason four/'
+run_compare 10
+pass_case "declared native fail, emulated pass" \
+    "suite/a.xsh::test_native_fail (native failed, emulated ok)"
+
+fresh
+mutate "$work/chroot/xsh.log" \
+    -e 's/^suite\/a\.xsh::test_native_fail \.\.\. FAILED/suite\/a.xsh::test_native_fail ... skipped: no tool/' \
+    -e 's/2 passed; 2 failed; 1 skipped/2 passed; 1 failed; 2 skipped/'
+run_compare 10
+fail_case "test skipped on one side only" \
+    "different skip set: suite/a.xsh::test_native_fail (native failed, emulated skipped)"
+
+fresh
+mutate "$work/chroot/crabc/tests_demo.rs.txt" \
+    -e 's/^test c_failboth \.\.\. FAILED/test c_failboth ... sh: noise\nrunning 1 test\ntest c_nested ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored;\n\nok/' \
+    -e 's/1 passed; 1 failed; 0 ignored; 0 measured/2 passed; 0 failed; 0 ignored; 0 measured/'
+run_compare 10
+fail_case "result separated from its test name by output" \
+    "native fail, emulated pass: tests_demo.rs::c_failboth (native failed, emulated ok)"
+
+fresh
+mutate "$work/baseline.txt" -e 's/\tenvironment\treason two/\tunreviewed\tunreviewed/'
+run_compare 10
+fail_case "unreviewed difference" "unknown cause class unreviewed for suite/a.xsh::test_skip"
+
+fresh
+mutate "$work/baseline.txt" -e 's/\treason two//'
+run_compare 10
+fail_case "expected difference without a reason" "malformed line 2 (expected 5 tab-separated fields)"
 
 fresh
 mutate "$work/baseline.txt" -e '/^tests_hang\.rs::h_hang/d'
 run_compare 10
 fail_case "test missing from emulation" \
-    "new emulator-only failure: tests_hang.rs::h_hang (emulated missing)"
+    "one side only: tests_hang.rs::h_hang (native ok, emulated missing)"
 
 fresh
 mutate "$work/chroot/xsh.log" \
     -e 's/^suite\/a\.xsh::test_pass \.\.\. ok/suite\/a.xsh::test_extra ... ok/'
 run_compare 10
 fail_case "test missing from native run" \
-    "test missing from native run: suite/a.xsh::test_extra" \
-    "suite/a.xsh::test_pass"
+    "one side only: suite/a.xsh::test_extra (native missing, emulated ok)" \
+    "one side only: suite/a.xsh::test_pass (native ok, emulated missing)"
 
 fresh
 mutate "$work/chroot/xsh.log" -e "\$d"

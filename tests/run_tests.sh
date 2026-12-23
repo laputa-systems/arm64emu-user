@@ -715,6 +715,15 @@ if [ -x tests/fixtures/unsupported.bin ]; then
     check_unsup "strict designed ENOSYS" 70 "" 1 "" --strict / "$UB" quiet
     check_unsup "A64_STRICT=1"           70 "" 1 1 / "$UB" syscall
     fx_rm "$UB"
+    # PR_SET_MM is answered, not reported: the expected block is a real
+    # kernel's, taken without capabilities.
+    SMM=tests/fixtures/prsetmm.bin
+    if "$AGCC" -static -O2 -o "$SMM" tests/fixtures/prsetmm.c 2>/dev/null; then
+        check_unsup "PR_SET_MM quiet"    0  $'arg_start=-1\nstart_brk=-1\nunknown=-1\nauxv=-1\narg4=-22\narg5=-22\ndone' 0 "" / "$SMM"
+        fx_rm "$SMM"
+    else
+        skip_build "fixtures/prsetmm"
+    fi
 else
     skip_build "fixtures/unsupported"
 fi
