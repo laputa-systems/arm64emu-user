@@ -139,7 +139,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
-    timeout-minutes: 60
+    timeout-minutes: ${{ github.event_name == 'workflow_dispatch' && 150 || 60 }}
     strategy:
       fail-fast: false
       matrix:
