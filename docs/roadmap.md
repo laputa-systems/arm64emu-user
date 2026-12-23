@@ -136,12 +136,14 @@ personality rather than repaired in the legacy one.
 - **Mount table.** Every bind reports the rootfs's file system type, so a bound
   `/sys` reads as `ext4`. No corpus test depends on it.
 - **A native Crabc test can hang.** `signal_process` hung on arm64 in run
-  51304162700 and passed in run 51292685404. Its child asserts that no signal is
+  51304162700 and in attempt 1 of run 51373923076, and passed in the other 9 of
+  11 native results checked on 2026-12-23. Its child asserts that no signal is
   pending after it has told the parent to send one; if the signal arrives first,
   the child dies and the parent waits on a pipe it holds open itself. That
   reading comes from the source at `4162c56`; the hung child was not captured.
-  The comparison reports it as a changed native result. The fix belongs in
-  crabc-rs.
+  The comparison reports it as a changed native result, which fails the gate;
+  rerun the failed jobs once. The fix belongs in crabc-rs
+  (https://github.com/joshuarli/crabc/pull/68 files the ticket).
 - **`tests/ptrace/attachwait.c` and `ignoredwait.c` assume a pre-7.3
   kernel.** On Linux 7.3 a `sigtimedwait` interrupted by a ptrace stop is
   restarted, and it returns EAGAIN when its timeout expires instead of EINTR.
