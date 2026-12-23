@@ -4354,7 +4354,7 @@ static int pwait_mask_enter(CPU *c, u64 gmask) {
  * standing one.
  *
  * One of the held-out numbers matters here in particular. The emulator
- * reserves a high RT signal for its own control channel (PTRACE_KICKSIG: a
+ * keeps one RT signal for its own control channel (PTRACE_KICKSIG: a
  * tracer's attach kick, and execve's de_thread call-out), and the guest must
  * not be able to switch that off. It otherwise could, because blocking
  * everything is the usual way to reach one of these calls and sigfillset
@@ -4364,13 +4364,13 @@ static int pwait_mask_enter(CPU *c, u64 gmask) {
  * exact number arriving while the guest has it blocked and is inside one of
  * these three calls: it is still queued in the capture ring (not lost, and
  * delivered once the guest unblocks it), but the wait returns EINTR where a
- * kernel would have kept waiting. Nothing sends the top of the RT range in
- * practice; being unable to reach our own threads is the worse failure. */
+ * kernel would have kept waiting. That number is guest 33, which the guest
+ * libcs leave out of the sets they block; being unable to reach our own
+ * threads is the worse failure. */
 static void pwait_host_mask(sigset_t *ss, u64 gmask) {
     u64 hm = sig_host_wait_mask(gmask);
-    sigemptyset(ss);
-    for (int i = 1; i <= 64; i++)
-        if (hm & (1ULL << (i - 1))) sigaddset(ss, i);
+    memset(ss, 0, sizeof *ss);
+    memcpy(ss, &hm, sizeof *ss < sizeof hm ? sizeof *ss : sizeof hm);
 }
 
 static void pwait_mask_leave(CPU *c) {

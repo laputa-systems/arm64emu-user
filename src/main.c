@@ -372,10 +372,10 @@ static void help(void) {
                         "write-sealed memfd the way a kernel older than 6.x "
                         "does, so the emulator's own backing is what serves "
                         "the guest that mapping."},
-        {"A64_SIGRT_MAX=N", "Reserve the emulator's own host signals below N "
-                        "instead of at the top of the RT range (exercises the "
-                        "tier a host that cannot deliver its top RT signals is "
-                        "served by)."},
+        {"A64_SIGRT_MAX=N", "Reserve the emulator's own host signals at or below N "
+                        "instead of using the host libc's 32 and 33 (exercises "
+                        "the tier a host that cannot deliver those is served "
+                        "by)."},
         {"A64_OWNFD_FORCE_DENY", "Refuse the path spelling of the emulator's "
                         "own fds (/proc/self/fd/N), as Android's policy does "
                         "for a memfd, so exec and open take the descriptor "

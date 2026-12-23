@@ -22,11 +22,6 @@ core/tests/test-util-linux-storage-regressions.xsh::test_util_linux_lsns_selects
 tests/xsh/stdlib/linux_confined.xsh::test_linux_run_confined_fails_before_exec_for_a_missing_declared_path	ok	skipped	environment	landlock_create_ruleset answers ENOSYS by design, so the test skips
 
 [crabc]
-tests_x86_64_signal_mask.rs::x86_64_signal_mask_pending_inheritance_and_signalfd_drain	ok	failed	emulator defect	guest signals 63 and 64 are remapped on the host, where signalfd and the pending set miss them
-tests_x86_64_signal_queue.rs::x86_64_signal_queue_payload_metadata_coalescing_and_errors	ok	failed	emulator defect	guest signals 63 and 64 are remapped on the host, where signalfd and the pending set miss them
-tests_x86_64_signal_wait.rs::x86_64_signal_wait_consumes_selected_pending_and_realtime_queue_records	ok	missing	emulator defect	the binary hangs on a remapped real-time signal, so none of its tests report
-tests_x86_64_signal_wait.rs::x86_64_signal_wait_layout_and_timeout_errors	ok	missing	emulator defect	the binary hangs on a remapped real-time signal, so none of its tests report
-tests_x86_64_signal_wait.rs::x86_64_signal_wait_preserves_kernel_eintr_and_errno	ok	missing	emulator defect	the binary hangs on a remapped real-time signal, so none of its tests report
 
 [native-xsh]
 core/tests/test-basename.xsh::test_basename_runs_as_executable_shebang_script	skipped

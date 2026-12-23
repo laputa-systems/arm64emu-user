@@ -62,7 +62,6 @@ The remaining differences:
 | namespaces that are requested but not created (known limitations) | 6 XSH |
 | `SIOCSIFADDR` and `SIOCSIFNETMASK` unsupported | 1 XSH |
 | Landlock unsupported by design | 1 XSH |
-| signalfd and guest RT signals 63/64: two fail, and a hang hides three | 5 Crabc |
 | time limits on the 4-vCPU runner, listed as flaky: `gnu-od`, `uu-ln`, `seq` | 3 XSH |
 | native only: `signal_process` hung (known limitations) | 1 Crabc |
 
@@ -122,9 +121,6 @@ arm64chroot runs and one between the two qemu runs.
 These stay open in the reference. Each is evaluated against the kernel-backed
 personality rather than repaired in the legacy one.
 
-- **signalfd and guest RT signals 63/64** (Crabc: 2 tests and a hang). Guest
-  signals 63 and 64 are remapped on the host, and only a process-shared
-  pending queue for the remapped signals would let signalfd read them.
 - **Landlock.** `landlock_create_ruleset` is in the designed-ENOSYS set, so
   `--strict` stops `xsht` itself when `tests/xsh/stdlib/linux_confined.xsh`
   probes for Landlock. Natively those tests pass; under the emulator they skip.
@@ -214,7 +210,7 @@ Open arm64chroot classes, each with its root cause and next step:
 |---|---|---|---|
 | openat2 | 4 | Not implemented. | Fixed (#7). |
 | `/proc/<pid>/task/<tid>/syscall` | 3 | The file reads EACCES, so a test cannot see a sibling blocked in a syscall. | Fixed (#13). |
-| signalfd and guest RT signals 63/64 | 2, plus a hang | Guest signals 63 and 64 are remapped on the host. sigtimedwait finds them, but signalfd reads EAGAIN. | Open; see the known limitations. |
+| signalfd and guest RT signals 63/64 | 2, plus a hang | Host 62–64 were the emulator's own, so the guest's were held where signalfd and the pending set do not look. | Fixed: the emulator uses host 32 and 33 instead (`tests/fixtures/sigtop.c`). |
 | prlimit on a child | 1 | RLIMIT_NOFILE is virtualized per process, so another process's limit is unreachable and the call returns EPERM. | Fixed (#14). |
 | sync, syncfs | 2 | Host: a native `sync -f` took 107 s on the loaded host. | None in the emulator; run on an idle host. |
 

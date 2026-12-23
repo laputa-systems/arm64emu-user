@@ -2665,7 +2665,7 @@ static void pt_wd_start(void) {
     pthread_t th;
     helper_enter();
     __atomic_store_n(&pt_wd_made, 1, __ATOMIC_RELEASE);
-    if (pthread_create(&th, &a, pt_watchdog, NULL) != 0) {
+    if (emu_pthread_create(&th, &a, pt_watchdog, NULL) != 0) {
         helper_leave();
         __atomic_store_n(&pt_wd_made, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&pt_wd_on, 0, __ATOMIC_SEQ_CST);

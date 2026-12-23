@@ -2599,6 +2599,12 @@ check_fixture() {   # check_fixture <name> <expected> ["VAR=VAL ..." <tier-label
         sc=(-E "TMPDIR=$A64_SCRATCH")
     got=$("$EMU" "${sc[@]}" / "tests/fixtures/$name.bin" 2>/dev/null)
     fixture_verdict "$name" "$expect" "$got"
+    # A NATIVE-ORACLE marker holds the expected block to a real arm64 kernel
+    # wherever the suite runs on one.
+    if grep -qm1 'NATIVE-ORACLE' "tests/fixtures/$name.c" && a64_host_arm64 && a64_native_exec_works; then
+        got=$("tests/fixtures/$name.bin" 2>/dev/null)
+        fixture_verdict "$name (native)" "$expect" "$got"
+    fi
     # The fallback tiers the same expectations have to survive: what the guest
     # reads must not depend on which tier the host let the emulator use. Each
     # is an environment (unquoted on purpose -- a tier may need more than one
@@ -3487,6 +3493,9 @@ fi
 # not even empty the inheritable set. The expected block is a real kernel's,
 # taken natively as uid 1000 with no capabilities.
 check_fixture capset $'badver=-22 version_is_v3=1\nnull_data=-14\nother_pid_null_data=-1\nnegative_pid=-1\nempty=0\nempty_own_pid=0\nempty_v1=0\nv1_ignores_second_word=0\nraise_inh=-1\nraise_perm=-1\nraise_eff=-1\nraise_cap40=-1\nraise_cap41=0\nraise_cap63=0\nafter rc=0 eff=0,0 perm=0,0 inh=0,0\ndone'
+# Every blocked real-time signal, 62 to 64 included, waits in the kernel's
+# pending set, where sigpending, sigtimedwait and a signalfd find it.
+check_fixture sigtop $'34 pending=1 queued=1 sent=1 empty=1\n35 pending=1 queued=1 sent=1 empty=1\n61 pending=1 queued=1 sent=1 empty=1\n62 pending=1 queued=1 sent=1 empty=1\n63 pending=1 queued=1 sent=1 empty=1\n64 pending=1 queued=1 sent=1 empty=1\n34 idle=0 ready=1 records=2 nr=34,34 code=-6,-1 val=7 pid=1 drained=1\n35 idle=0 ready=1 records=2 nr=35,35 code=-6,-1 val=7 pid=1 drained=1\n61 idle=0 ready=1 records=2 nr=61,61 code=-6,-1 val=7 pid=1 drained=1\n62 idle=0 ready=1 records=2 nr=62,62 code=-6,-1 val=7 pid=1 drained=1\n63 idle=0 ready=1 records=2 nr=63,63 code=-6,-1 val=7 pid=1 drained=1\n64 idle=0 ready=1 records=2 nr=64,64 code=-6,-1 val=7 pid=1 drained=1\norder 34 35 61 62 63 64\n34 wait=1 status=0 from=1\n35 wait=1 status=0 from=1\n61 wait=1 status=0 from=1\n62 wait=1 status=0 from=1\n63 wait=1 status=0 from=1\n64 wait=1 status=0 from=1\n61 thread=1 value=202\n62 thread=1 value=203\n63 thread=1 value=204\n64 thread=1 value=205\n34 dies=34\n35 dies=35\n61 dies=61\n62 dies=62\n63 dies=63\n64 dies=64'
 # The prctl operations a guest process owns because it is a host process
 # (subreaper, timer slack, THP, MCE, timing, speculation, securebits), the
 # parent-death signal translated both ways (32/33 ride a carrier), the tid
@@ -3963,13 +3972,13 @@ done
 rm -f "$kltout"
 
 # ---- reserved host signals: the low-RT fallback tier ----
-# The emulator keeps three host signal numbers for itself -- the control-channel
-# kick (a tracer's attach, a tracee's wake, execve's de_thread call-out) and the
-# two carriers that stand in for guest signals 32/33 -- and normally takes the
-# top of the RT range. A host that accepts sigaction on those numbers but cannot
-# deliver them (qemu-user reserves host RT signals and shifts the guest's range,
-# so the top three have nowhere to land) turns every one of those wake-ups into a
-# deadlock, so the emulator probes and drops to lower numbers instead.
+# The emulator needs host signal numbers of its own -- the control-channel kick
+# (a tracer's attach, a tracee's wake, execve's de_thread call-out) and the
+# carriers that stand in for guest signals 32/33 -- and normally takes the host
+# libc's 32 and 33. Where those are not delivered it takes the highest RT numbers
+# that are, probing each: a host may accept sigaction on a number it cannot
+# deliver (qemu-user reserves host RT signals and shifts the guest's range), and
+# a wake-up sent on one would be a deadlock.
 # A64_SIGRT_MAX forces that tier on a host with no hole of its own: one ptrace
 # test for the kick, the timer test for the carriers.
 if [ -x tests/ptrace/basic.bin ]; then

@@ -551,10 +551,10 @@ inherited table copy (the host already dropped the timers themselves).
 One wrinkle: guest signals **32/33** are the *guest* libc's internal numbers
 (its `SIGTIMER`/`SIGCANCEL` — the glibc/musl `SIGEV_THREAD` helper arms a
 `SIGEV_THREAD_ID` timer on 32), but the *host* libc owns those same numbers, so
-they can never be raised as host signals. A timer armed with guest 32/33 is
-created with one of the emulator's two reserved host RT carriers instead
-(normally `SIGRTMAX-1`/`SIGRTMAX-2` — see *the three reserved numbers* below),
-translated back to the guest number when the capture handler queues it. The same carrier carries a guest signal 32/33 sent *directly* —
+a host libc that owns them would act on one sent as it is. A timer armed with
+guest 32/33 is created with its host *carrier* instead (see *the reserved
+numbers* below), translated back to the guest number when the capture handler
+queues it. The same carrier carries a guest signal 32/33 sent *directly* —
 `kill`/`tkill`/`tgkill`/`rt_sigqueueinfo`/`rt_tgsigqueueinfo` all route through
 `sig_send_host_nr`
 — which is what makes `pthread_cancel` (musl and glibc send `SIGCANCEL` = 32)
@@ -563,34 +563,55 @@ they hit the *host* libc's own handler for those numbers, and the emulator died
 of its own signal instead of the guest receiving one. Threads share the armed
 carrier, which is what those two cases need, since both are intra-process; a
 cross-process send to a peer that has not armed its carrier still misnames the
-signal. The carriers are armed on first use, so a guest that never touches 32/33
-keeps those host numbers; a guest using *both* 32/33 timers *and* the top RT
-numbers directly would collide — a documented corner. `SIGEV_THREAD` itself
+signal where the carrier is another number. `SIGEV_THREAD` itself
 never reaches the syscall level (guest libc implements it in userspace), and is
 rejected with `-EINVAL` like the kernel does — critically so, since letting it
 reach the *host* wrapper would spawn a host helper thread on a junk guest
 function pointer.
 
-### The three reserved numbers, and why they are probed
+### The reserved numbers, and why they are probed
 
-Three host signal numbers belong to the emulator rather than the guest: the two
-carriers above, and the control-channel kick (`PTRACE_KICKSIG` — a tracer's
-attach, a tracee's wake out of a blocking `wait4`, `execve`'s de_thread
-call-out). They are taken from the top of the RT range because nothing in
-practice sends `SIGRTMAX` and the host libcs reserve from the bottom (32/33).
+The emulator needs a host number of its own for the control-channel kick
+(`PTRACE_KICKSIG` — a tracer's attach, a tracee's wake out of a blocking
+`wait4`, `execve`'s de_thread call-out), and a carrier for guest 32 and one for
+guest 33. A host number the emulator takes is one the guest cannot have: a guest
+signal of that number is caught unblocked and held in the ring, where the
+kernel's pending set, and so a `signalfd`, never shows it. A guest may use every
+number from 34 to 64, so none of them can be spared.
 
-Which three is a question for the host, not a constant. `sig_probe_reserved`
-(`src/signal.c`, called by `main` before any handler is installed or any process
-is forked) queues each candidate to itself and checks a handler runs, then takes
-the three highest that answer — the kick first, since losing it deadlocks the
-emulator rather than the guest. On a host with nothing in the way those are
-`SIGRTMAX`, `SIGRTMAX-1`, `SIGRTMAX-2`, exactly what used to be compiled in; the
-probe only matters where a number can be installed but not delivered, which is
-what `qemu-user` does to the top three (see *A signal the host accepts is not a
-signal the host delivers* in `docs/portability-and-pitfalls.md`). Every process
-of a session reaches the same answer without sharing it, because the answer is a
-property of the host. `A64_SIGRT_MAX=N` caps the search, which is how the suite
-exercises the low-RT tier on a host that has no hole of its own.
+What is left is 32 and 33, which the *host* libc owns: it uses them for
+`pthread_cancel`, `SIGEV_THREAD` and the `setuid` broadcast, none of which the
+emulator uses. So it takes them back (`sig_probe_reserved`, `src/signal.c`,
+called by `main` before any handler is installed or any process is forked).
+Host 32 stands for guest 32, host 33 for guest 33 *and* the kick, told apart by
+the kick's payload, and every other guest signal is the host signal of the same
+number, dequeued in the same order. Three rules follow:
+
+- Both libcs refuse 32–34 in `sigaction` and `sigprocmask`, so the emulator
+  installs and blocks them with the raw system calls (`host_sigaction`).
+- glibc's first `pthread_create` installs its own handler on 33 and unblocks
+  both. Every thread is therefore started through `emu_pthread_create`, which
+  takes them back.
+- The `setuid` family is made with raw system calls. That is also what the
+  kernel does for one: the calling thread alone changes, and the guest's libc
+  broadcasts to the others.
+
+The kick cannot be blocked, so neither can host 33. Guest 33 is the one signal
+still held in the ring while blocked; only a libc's own handler uses it, and it
+sends it to a thread.
+
+Whether the host delivers a number is a question for the host, not a constant:
+`sig_probe_reserved` queues each candidate to itself and checks a handler runs.
+Where 32 or 33 does not answer (Bionic, `qemu-user`), or `A64_SIGRT_MAX=N`
+asks for it, the three highest numbers that do answer (up to N) are the kick
+and the two carriers, as they once were everywhere, and the guest's signals of
+those numbers are held in the ring. `qemu-user` cannot deliver the top three
+(see *A signal the host accepts is not a signal the host delivers* in
+`docs/portability-and-pitfalls.md`). Every process of a session reaches the same
+answer without sharing it, because the answer is a property of the host.
+
+`tests/fixtures/sigtop.c` sends 34, 35 and 61–64 while they are blocked and
+reads them back through `sigpending`, `rt_sigtimedwait` and a `signalfd`.
 
 ### The guest's blocked set is the host thread's
 
@@ -630,18 +651,18 @@ because blocking them on the host would be fatal rather than faithful: the
 synchronous fault numbers (a blocked host fault is a forced kill; a guest that
 blocks `SIGSEGV` still has a *sent* one queued for it by the sync net, and the
 ring holds it until the unblock), `SIGSYS` (a seccomp trap arriving blocked
-kills the process), the control-channel kick, and host 32/33, the host libc's
-own. Guest 32/33 block the *carriers* that stand in for them — whether armed
+kills the process) and the control-channel kick, which is guest 33 as well.
+Where the carriers are numbers from the top of the range, host 32/33 are held
+out as the host libc's own, and guest 32/33 block the carriers — whether armed
 yet or not, and the carriers' host numbers stand for nothing else in a mask:
 arming is lazy and per-process while a mask is per-thread, so a thread whose
 mask was mirrored before a sibling armed a carrier would otherwise be holding
 the carrier because it blocks the guest number that host number spells (a
 `sigfillset` does) with guest 32 itself unblocked — the `pthread_cancel` aimed
 at it, or the timer signal its `sigwait` was entered for, waiting in the kernel
-until its next mask change (`c/timers` hung on the second, one run in six). A
-guest 62/63/64 of its own is caught unblocked and held in the ring instead, as
-every signal used to be. A
-held-out signal caught while the guest has it blocked interrupts nothing a
+until its next mask change (`c/timers` hung on the second, one run in six). In
+that tier a guest signal with a carrier's number is caught unblocked and held in
+the ring instead. A held-out signal caught while the guest has it blocked interrupts nothing a
 kernel would have interrupted: the capture handler flags it as the emulator's
 own interruption and the syscall rewinds (`g_sig_selfintr`,
 `syscall_restart_internal`), the same way the kick is hidden. The gate
