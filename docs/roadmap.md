@@ -35,31 +35,42 @@ thread state across exec, and three ptrace races (#15, #16, #19).
 
 #### Correctness against native arm64
 
-The corpus workflow on `39af3f9` (run 50856480661) ran the pinned corpus
-natively on `ubuntu-24.04-arm` and under `arm64chroot -j` on x86_64, using
-the same binaries and the same test selection:
+The corpus workflow runs the pinned corpus natively on `ubuntu-24.04-arm` and
+under `arm64chroot -j` on x86_64, in one environment: the same binaries, the
+same Alpine rootfs with the tools the tests need, the same test ids, identity,
+limits, signals and variables. A probe checks that on every run, and the six
+facts that may differ are declared with a reason
+([corpus comparison](corpus.md)). The comparison fails on a difference in
+either direction. Run 51304162700 (`df249c6`):
 
-| Suite | native arm64 | arm64chroot `-j` | Pass natively, not emulated | At phase 1's first run |
+| Suite | native arm64 | arm64chroot `-j` | Differ | Differ before equalization |
 |---|---|---|---|---|
-| Crabc | 773 ok, 7 failed | 770 ok, 9 failed | 5 | 15 |
-| XSH, every tenth test | 1,599 ok, 156 failed, 39 skipped | 1,563 ok, 177 failed, 53 skipped, 1 timeout | 38 | 123 |
+| Crabc | 777 ok, 3 failed, 5 ignored, 1 missing | 773 ok, 5 failed, 5 ignored, 3 missing | 6 | 7 |
+| XSH, every tenth test | 1,753 ok, 9 failed, 32 skipped | 1,742 ok, 15 failed, 36 skipped, 1 timeout | 11 | 51 |
 
-All five Crabc tests are the signalfd and RT signal class listed under the
-known limitations: two fail, and the three `signal_wait` tests never report
-because their binary hangs. The 38 XSH tests break down as follows:
+The last column is run 51280569248 on `main`, counted by the same comparison.
+The old gate read only native passes, so it reported neither the 14 XSH
+differences where native arm64 did not pass nor two native Crabc failures
+that passed under emulation. More than
+120 XSH tests failed on both sides, and counted as equal, only because `xsh`
+was not on the tests' `PATH`.
+
+The remaining differences:
 
 | Cause | Tests |
 |---|---|
-| `git` missing from the rootfs | 15 |
-| other tools missing (`perl` 5, util-linux references 3, `strace` 2, `bash`, `script`, `zip`, `filefrag` 1 each) | 14 |
-| `/etc/group` gids, tzdata, empty `/sys`, invoking identity, checkout-dependent plan | 5 |
-| a timeout on the 4-vCPU runner: `gnu-od` hit the 10-minute limit; `uu-ln` and `seq` hit their own short limits and also fail under qemu on a loaded host | 3 |
-| Landlock (`linux_confined` skips) | 1 |
+| namespaces that are requested but not created (known limitations) | 6 XSH |
+| `SIOCSIFADDR` and `SIOCSIFNETMASK` unsupported | 1 XSH |
+| Landlock unsupported by design | 1 XSH |
+| signalfd and guest RT signals 63/64: two fail, and a hang hides three | 5 Crabc |
+| time limits on the 4-vCPU runner, listed as flaky: `gnu-od`, `uu-ln`, `seq` | 3 XSH |
+| native only: `signal_process` hung (known limitations) | 1 Crabc |
 
-None of the reports was for an unsupported feature, since tests that capture
-their own stderr hide them; see Landlock below. The 34 environment ids are rootfs
-gaps of the corpus environment, not emulator work: equalizing the rootfs with
-the native runner closes them.
+The nine XSH and three Crabc tests that fail on both sides are workload
+failures: the pinned XSH release has no `xsh-test-helper` and no
+`native-tests` feature, some account fixtures and a util-linux version string
+do not match the rootfs, and the three Crabc tests need root or
+`CAP_SETGID`.
 
 #### Throughput
 
@@ -118,8 +129,24 @@ personality rather than repaired in the legacy one.
   `--strict` stops `xsht` itself when `tests/xsh/stdlib/linux_confined.xsh`
   probes for Landlock. Natively those tests pass; under the emulator they skip.
   XSH corpus runs therefore stay non-strict (#22, draft).
+- **Namespaces are requested, not created.** `unshare` and `clone` succeed and
+  record the request ([syscalls](syscalls.md)). A guest that then uses the
+  namespace sees the difference: a dummy or veth link is acknowledged but does
+  not exist (`dhcp-integration`, `dhcp-world`, `ethtool`, `net-state`),
+  `/proc/self/ns/user` keeps its inode (`lsns`), and changing the
+  propagation of `/` answers EPERM (`unshare`). Real namespaces belong to the
+  kernel-backed personality.
 - **`SIOCSIFADDR` and `SIOCSIFNETMASK`** are unsupported, and the
   `ifconfig` tests that set addresses fail.
+- **Mount table.** Every bind reports the rootfs's file system type, so a bound
+  `/sys` reads as `ext4`. No corpus test depends on it.
+- **A native Crabc test can hang.** `signal_process` hung on arm64 in run
+  51304162700 and passed in run 51292685404. Its child asserts that no signal is
+  pending after it has told the parent to send one; if the signal arrives first,
+  the child dies and the parent waits on a pipe it holds open itself. That
+  reading comes from the source at `4162c56`; the hung child was not captured.
+  The comparison reports it as a changed native result. The fix belongs in
+  crabc-rs.
 - **`tests/ptrace/attachwait.c` and `ignoredwait.c` assume a pre-7.3
   kernel.** On Linux 7.3 a `sigtimedwait` interrupted by a ptrace stop is
   restarted, and it returns EAGAIN when its timeout expires instead of EINTR.
@@ -290,7 +317,8 @@ issues disabled, and posting any of them needs the owner's consent.
 
 - `.github/workflows/corpus.yml` runs the pinned corpus natively on
   `ubuntu-24.04-arm`, then under `arm64chroot -j` on x86_64, and compares
-  the two. Its first JIT run (50745844406) found:
+  the two, first their environments and then their results in both
+  directions. Its first JIT run (50745844406) found:
 
   | Suite | native arm64 | arm64chroot `-j` | Pass natively, not emulated |
   |---|---|---|---|
@@ -381,12 +409,13 @@ regressions; it is an oracle, not the target architecture.
   fixtures and tests that expose real semantic gaps; do not grow the legacy
   personality merely to reach universal Linux compatibility. Changes that
   duplicate a kernel-backed alternative can remain reference-only.
-- Equalize the native and emulated corpus environment (same ELF bytes,
-  rootfs tools, test selection, resources and declared kernel differences).
-  Report matching pass/fail/skip/timeout separately, and distinguish emulator
-  defects from workload failures and host contention. Run the full XSH and
-  Crabc functional corpus, not just the stride sample; any gaps remain
-  explicitly classified. Native ARM64 release qualification stays separate.
+- Done: the native and emulated corpus environments are equal (same ELF bytes,
+  rootfs tools, test selection and resources, with declared kernel
+  differences), and every difference between the results is reported by kind
+  and listed with a cause.
+- Run the full XSH functional corpus, not just the stride sample; any gaps
+  remain explicitly classified. Native ARM64 release qualification stays
+  separate.
 - Keep musl-host AMD64 interpreter and JIT CI, native ARM64 oracle CI,
   instruction differential tests and deterministic regressions. Use the
   existing admission control on shared hosts. Pin the repaired C reference
