@@ -386,13 +386,14 @@ static int overflow_to_inf(int negative) {
  *     asked -- which is the whole reason the inline surface has to be
  *     withdrawn on a host without this (see jit/ir.h).
  *
- * The mirror is maintained by the places that read c->fpcr before running
- * guest FP -- the latch below, and the JIT's helper and dispatch loop --
- * rather than by hooking every write to the register: nothing between an MSR
- * FPCR and the next FP operation can tell the difference, and a check against
- * a cached value costs a compare. The cache starts at a value no FPCR field
- * can hold, so the first sync on a thread always writes: a thread inherits
- * its creator's FPCR, which need not be the default.
+ * The mirror and the latches above are maintained together, by the places
+ * that read c->fpcr before running guest FP -- exec_fpsimd, and the JIT's
+ * helper and dispatch loop -- rather than by hooking every write to the
+ * register: nothing between an MSR FPCR and the next FP operation can tell the
+ * difference, and fpcr_host_sync() (cpu.h) costs a compare against the
+ * value last latched. That starts wider than any FPCR, so the first sync on a
+ * thread always writes: a thread inherits its creator's FPCR, which need not
+ * be the default.
  *
  * RMode is mirrored on every host, since they all have the four IEEE modes:
  * x86 in MXCSR, ARM in FPCR/FPSCR. Nothing in the emulator outside guest FP
@@ -405,27 +406,28 @@ static int overflow_to_inf(int negative) {
 #else
 #define FPCR_MIRRORED FPCR_RMODE
 #endif
-static __thread u32 g_host_fpmode = ~0u;
-void fpcr_host_forget(void) { g_host_fpmode = ~0u; }
+__thread u64 g_fpcr_latched = ~0ull;
+void fpcr_host_forget(void) { g_fpcr_latched = ~0ull; }
 #if defined(__aarch64__)
-static void __attribute__((noinline)) fpcr_host_set(u32 want) {
+static void fpcr_host_set(u32 want) {
     u64 h;
     __asm__ volatile("mrs %0, fpcr" : "=r"(h));
     h = (h & ~(u64)FPCR_MIRRORED) | want;
     __asm__ volatile("msr fpcr, %0" :: "r"(h));
-    g_host_fpmode = want;
 }
 #else
 /* No host flush-to-zero: the software flush is the whole implementation. */
-static void __attribute__((noinline)) fpcr_host_set(u32 want) {
+static void fpcr_host_set(u32 want) {
     static const int mode[4] = { FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO };
     fesetround(mode[(want & FPCR_RMODE) >> 22]);
-    g_host_fpmode = want;
 }
 #endif
-void fpcr_host_sync(u32 fpcr) {
-    u32 want = fpcr & FPCR_MIRRORED;
-    if (want != g_host_fpmode) fpcr_host_set(want);
+void fpcr_latch(u32 fpcr) {
+    g_fz    = (fpcr & FPCR_FZ)   != 0;
+    g_fz16  = (fpcr & FPCR_FZ16) != 0;
+    g_rmode = (fpcr & FPCR_RMODE) >> 22;
+    fpcr_host_set(fpcr & FPCR_MIRRORED);
+    g_fpcr_latched = fpcr;
 }
 
 /* FPProcessDenorm: a denormal operand reads as zero of its own sign. */
@@ -4444,12 +4446,9 @@ static void simd_scalar_three_same_extra(CPU *c, u32 insn) {
 }
 
 void exec_fpsimd(CPU *c, u32 insn) {
-    /* Flush-to-zero and rounding for this instruction: latched here so the lane kernels
-     * need no CPU pointer (see the FPCR.FZ block above), and mirrored into
-     * the host's FPCR where the host has the same modes. */
-    g_fz   = (c->fpcr & FPCR_FZ)   != 0;
-    g_fz16 = (c->fpcr & FPCR_FZ16) != 0;
-    g_rmode = (c->fpcr & FPCR_RMODE) >> 22;
+    /* Flush-to-zero and rounding for this instruction: latched so the lane
+     * kernels need no CPU pointer (see the FPCR.FZ block above), and mirrored
+     * into the host's FPCR where the host has the same modes. */
     fpcr_host_sync(c->fpcr);
 
     /* Scalar floating-point (bit30=0 distinguishes from scalar AdvSIMD). */
