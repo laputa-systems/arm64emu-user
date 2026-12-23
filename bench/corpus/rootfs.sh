@@ -12,8 +12,8 @@ build)
     name=corpus-rootfs-$$
     remove() { docker rm -f "$name" > /dev/null 2>&1 || :; }
     trap remove EXIT
-    trap 'exit 130' INT
-    trap 'exit 143' TERM
+    trap 'remove; trap - EXIT INT; kill -INT $$' INT
+    trap 'remove; trap - EXIT TERM; kill -TERM $$' TERM
     mkdir -p "$3"
     docker run --name "$name" -v "$here:/scripts:ro" "$ROOTFS_IMAGE" sh /scripts/rootfs-packages.sh
     docker export -o "$3/rootfs.tar" "$name"
