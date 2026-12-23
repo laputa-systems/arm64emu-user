@@ -83,6 +83,7 @@ int main(void) {
     RUN("fcvtn 4h",  S3 - 1, 0, 0, "fcvtn v3.4h, v0.4s");
     RUN("scvtf d,x", 0x8000000000000001ULL, 0, 0, "scvtf d3, d0");
     RUN("ucvtf d,x", 0xffffffffffffffffULL, 0, 0, "fmov x9, d0\n\tucvtf d3, x9");
+    RUN("ucvtf d,x 0", 0, 0, 0, "fmov x9, d0\n\tucvtf d3, x9");
     RUN("ucvtf s,x", 0xffffffffffffffffULL, 0, 0, "fmov x9, d0\n\tucvtf s3, x9");
     RUN("scvtf 4s",  0x7fffffff80000001ULL, 0, 0, "scvtf v3.4s, v0.4s");
     RUN("scvtf 4s #7", 0x7fffffff80000001ULL, 0, 0, "scvtf v3.4s, v0.4s, #7");

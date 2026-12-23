@@ -1009,9 +1009,12 @@ static A64_NOSPEC double d_from_s64(s64 v) {
     i2f_inexact(v < 0 ? -(u64)v : (u64)v, 53);
     return (double)v;
 }
+/* x86-64 has no unsigned conversion, and clang's expansion of the cast rounds
+ * correctly only to nearest (0 even becomes -0 toward minus infinity). Halve a
+ * value past the signed range, keeping the lost bit as sticky, and double. */
 static A64_NOSPEC double d_from_u64(u64 v) {
     i2f_inexact(v, 53);
-    return (double)v;
+    return (s64)v >= 0 ? (double)(s64)v : (double)(s64)(v >> 1 | (v & 1)) * 2;
 }
 static A64_NOSPEC float  f_from_s64(s64 v) {
     i2f_inexact(v < 0 ? -(u64)v : (u64)v, 24);
@@ -1019,7 +1022,7 @@ static A64_NOSPEC float  f_from_s64(s64 v) {
 }
 static A64_NOSPEC float  f_from_u64(u64 v) {
     i2f_inexact(v, 24);
-    return (float)v;
+    return (s64)v >= 0 ? (float)(s64)v : (float)(s64)(v >> 1 | (v & 1)) * 2;
 }
 
 /* FSQRT's Invalid-Operation flag, raised here rather than inherited from
