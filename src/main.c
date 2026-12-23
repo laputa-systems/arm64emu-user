@@ -412,6 +412,12 @@ static void help(void) {
                         "condition under which a dead tracer's notice and the "
                         "release of the child it traced must keep the "
                         "kernel's order."},
+        {"A64_SPAWN_DELAY=MS", "Hold a new guest process MS milliseconds in the "
+                        "emulator's half of its fork, and each execve, the "
+                        "first included, before the old image's signal state is "
+                        "reset (what a loaded host does to a process it "
+                        "preempts there): the instants a signal sent to a "
+                        "process just started must survive."},
         {"A64_SICODE_FORCE_KNOWN", "Send the emulator's own signals between "
                         "processes with si_codes of a layout the kernel knows "
                         "only (the tier a host that cannot carry a private "
@@ -978,10 +984,12 @@ int main(int argc, char **argv)
      * the first access to a __thread variable mallocs, and a signal handler
      * must never be the first toucher (sig_tls_prewarm). */
     sig_tls_prewarm();
+    g_tls.tid = getpid();     /* main thread tid == pid; before the first
+                               * net, which hands a signal on from a thread
+                               * that has none (sig_pass_on) */
     as_bus_init();   /* host SIGBUS on a file truncated from outside this
                       * address space becomes the guest's own abort */
     m->cpu.m = m;
-    g_tls.tid = getpid();     /* main thread tid == pid */
 
     /* Arm the SIGSYS net (seccomp trap -> -ENOSYS) before any guest work:
      * the ELF loader below already forwards host syscalls. */

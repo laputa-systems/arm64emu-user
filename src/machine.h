@@ -922,8 +922,15 @@ void sig_tls_prewarm(void);
  * into, and empty it. Called where a guest thread ends. */
 void sig_tls_release(void);
 /* And the same for a fork child, which inherits its parent's queue by copy
- * and must start with an empty pending set. */
-void sig_fork_child(void);
+ * and must start with an empty pending set -- but for what was sent to the
+ * child itself, which the host holds blocked from sig_fork_block (the mask
+ * before, for the other two) until sig_fork_child, or, in the parent,
+ * sig_fork_unblock. */
+u64 sig_fork_block(void);
+void sig_fork_unblock(u64 prev);
+void sig_fork_child(u64 prev);
+/* A64_SPAWN_DELAY's hold (signal.c). */
+void sig_spawn_hold(void);
 /* Give up the emulator's claim on the host signals its pending-signal gate is
  * holding, without unblocking them (signal.c). For a caller that has taken the
  * host mask over itself. */
