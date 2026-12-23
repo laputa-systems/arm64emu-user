@@ -22,6 +22,7 @@ env:
   ROOTFS: /home/runner/work/_temp/rootfs
   INPUTS: /home/runner/work/_temp/inputs
   XSH_STRIDE: ${{ inputs.xsh_stride || '10' }}
+  XSH_SHARDS: "6"
 
 jobs:
   changes:
@@ -48,9 +49,13 @@ jobs:
     needs: changes
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
     timeout-minutes: 150
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Fetch pinned corpus
         run: sh bench/corpus/fetch.sh "$CORPUS"
       - name: Build crabc-rs tests (Alpine aarch64, static musl)
@@ -81,14 +86,19 @@ jobs:
           path: out/native
 
   chroot-x86_64:
+    name: chroot-x86_64 (environment + crabc)
     needs:
       - changes
       - native-arm64
     if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    permissions:
+      contents: read
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Build
         run: make -j4
       - name: Fetch pinned corpus
@@ -97,6 +107,8 @@ jobs:
         run: sh tests/run_corpus_compare.sh
       - name: Check environment comparison
         run: PATH="$CORPUS/xsh-bin/x86_64:$PATH" xsht test tests/corpus_environment_test.xsh
+      - name: Check shard comparison
+        run: PATH="$CORPUS/xsh-bin/x86_64:$PATH" xsht test tests/corpus_shard_test.xsh
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: corpus-inputs
@@ -109,16 +121,88 @@ jobs:
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Environment (arm64chroot -j)
         run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- environment "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot"'
-      - name: XSH (arm64chroot -j)
-        run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- xsh "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot" --stride "$XSH_STRIDE"'
       - name: crabc-rs (arm64chroot -j --strict)
         if: always()
         run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- crabc "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot"'
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
+        with:
+          name: chroot-base
+          path: out/chroot
+
+  chroot-x86_64-xsh:
+    name: chroot-x86_64-xsh (${{ matrix.shard }})
+    needs:
+      - changes
+      - native-arm64
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build
+        run: make -j4
+      - name: Fetch pinned corpus
+        run: sh bench/corpus/fetch.sh "$CORPUS"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: corpus-inputs
+          path: /home/runner/work/_temp/inputs
+      - name: Unpack the native job's test binaries and rootfs
+        run: sh bench/corpus/rootfs.sh unpack "$INPUTS" "$CORPUS" "$ROOTFS"
+      - name: Allow unprivileged user namespaces
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: XSH shard (arm64chroot -j)
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- xsh "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot" --stride "$XSH_STRIDE" --shards "$XSH_SHARDS" --shard "$SHARD"'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: chroot-xsh-${{ matrix.shard }}
+          path: out/chroot
+
+  chroot-x86_64-compare:
+    name: chroot-x86_64 (merge + compare)
+    needs:
+      - changes
+      - native-arm64
+      - chroot-x86_64
+      - chroot-x86_64-xsh
+    if: ${{ !cancelled() && needs.native-arm64.result == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Fetch pinned corpus
+        run: sh bench/corpus/fetch.sh "$CORPUS"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: native-results
           path: out/native
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: chroot-base
+          path: out/chroot
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: chroot-xsh-*
+          path: out/shards
+          merge-multiple: false
+      - name: Merge XSH shards
+        run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- merge out/native out/shards out/chroot --shards "$XSH_SHARDS" --stride "$XSH_STRIDE"'
       - name: Compare environments
         if: always()
         run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/environment.xsh -- compare out/native/environment.json out/chroot/environment.json bench/corpus/environment-differences.tsv >> "$GITHUB_STEP_SUMMARY"'
@@ -138,6 +222,8 @@ jobs:
       - changes
       - native-arm64
       - chroot-x86_64
+      - chroot-x86_64-xsh
+      - chroot-x86_64-compare
     runs-on: ubuntu-24.04
     permissions: {}
     timeout-minutes: 5
