@@ -7,6 +7,19 @@ compares the two runs in two steps, and each step fails the workflow:
 - `environment.xsh compare` checks that both sides ran in the same environment;
 - `compare.sh` checks that every test had the same result on both sides.
 
+The emulated XSH selection runs in a matrix of `XSH_SHARDS` jobs, one shard
+each, while the environment probe and the Crabc suite run once. A separate job
+merges the shard logs into the complete emulated result and does both
+comparisons. `run.xsh xsh --shards N --shard I` takes the I'th round-robin
+slice of the stride-selected ids; the unsharded invocation, its `xsh-ids.json`
+and the baseline selection digest do not change. Each shard writes
+`xsh-shard.json` beside its id manifest. `run.xsh merge NATIVE SHARDS OUT`
+checks every shard's manifest and id slice against the full native selection
+and validates each shard's log (header, summary counts, final line, one result
+per selected id, no duplicates) before writing the merged `xsh.log` and
+`xsh-ids.json`; a missing, truncated, duplicated or disagreeing shard fails
+instead of contributing a partial log.
+
 A green workflow means that every known difference is written down with a
 reason, not merely that the jobs ran.
 
@@ -80,8 +93,10 @@ trip the ratchet.
 Two tests that fail on both sides for different reasons still count as equal.
 Only the results are compared, not the messages.
 
-`tests/run_corpus_compare.sh` and `tests/corpus_environment_test.xsh` check
-each of these cases on small fixtures, and the workflow runs both first.
+`tests/run_corpus_compare.sh`, `tests/corpus_environment_test.xsh` and
+`tests/corpus_shard_test.xsh` check each of these cases, the partition and the
+merge refusals on small fixtures; the workflow runs them in the environment
+job.
 
 ## Baseline file format
 
