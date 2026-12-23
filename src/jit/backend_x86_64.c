@@ -1342,6 +1342,13 @@ static void vop_src(BE *be, int xscratch, unsigned vn) {
     if (!vra_enabled()) { vld_q(be, xscratch, vn); return; }
     sse_rr(be->e, 0x66, 0x6F, xscratch, vra_use(be, vn));
 }
+/* As vop_src for packed FP. A .2s form (half) computes two lanes of four, so
+ * they are repeated in the upper half: whatever the register held there must
+ * not reach the host's sticky flags. */
+static void vop_src_fp(BE *be, int xscratch, unsigned vn, int half) {
+    vop_src(be, xscratch, vn);
+    if (half) sse_rr(be->e, 0x66, 0x6C, xscratch, xscratch);    /* punpcklqdq */
+}
 /* Recipe result commit: Vd = xscratch; !q zero-extends first (the scalar /
  * 64-bit forms' architectural clear-high). */
 static void vop_dst(BE *be, int xscratch, unsigned vn, int q) {
@@ -2423,12 +2430,12 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             u8 pfx = sz ? 0x66 : 0;              /* pd : ps */
             int res = 0;
             materialize_flags(be);
-            vop_src(be, 0, rn);
-            vop_src(be, 1, rm);
+            vop_src_fp(be, 0, rn, !Q && !sz);
+            vop_src_fp(be, 1, rm, !Q && !sz);
             if (opc3 == 0x19) {                  /* FMLA / FMLS: FMA3 fused —
                                                   * be_vop_ok declined us if
                                                   * the host has none */
-                vop_src(be, 2, rd);              /* Vd is the accumulator */
+                vop_src_fp(be, 2, rd, !Q && !sz);    /* Vd is the accumulator */
                 fma231_rr(e, a23 ? 0xBC : 0xB8, (int)sz, 2, 0, 1);
                 res = 2;
             } else if (opc3 == 0x1a && U && !a23) { /* FADDP (a23 set is FABD):
@@ -2483,8 +2490,8 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             unsigned opc3 = (insn >> 11) & 0x1f, U = (insn >> 29) & 1;
             u8 pfx = sz ? 0x66 : 0;
             int res;
-            vop_src(be, 0, rn);
-            vop_src(be, 1, rm);
+            vop_src_fp(be, 0, rn, !Q && !sz);
+            vop_src_fp(be, 1, rm, !Q && !sz);
             if (opc3 == 0x1d) {                  /* FACGE/FACGT: abs first */
                 sse_rr(e, 0x66, 0x76, 2, 2);
                 sse_shift_i(e, sz ? 0x73 : 0x72, 2, 2, 1);
@@ -2543,7 +2550,7 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             int res = 0, gated = 1;
             materialize_flags(be);
             if (key == 0x59 || key == 0x79) slow2 = rmode_gate(be);
-            vop_src(be, 0, rn);
+            vop_src_fp(be, 0, rn, !Q && !sz);
             switch (key) {
                 case 0x2f:                       /* FABS: clear sign bits */
                     sse_rr(e, 0x66, 0x76, 1, 1);
@@ -2698,14 +2705,14 @@ static void emit_vop(BE *be, const IRBlock *ir, int i, const IROp *o) {
             u8 pfx = dbl ? 0x66 : 0;
             int res = 0;
             materialize_flags(be);
-            vop_src(be, 0, rn);
+            vop_src_fp(be, 0, rn, !Q && !dbl);
             vop_src(be, 1, rm);
             sse_rr(e, 0x66, 0x70, 1, 1);                 /* broadcast elem */
             e8(e, dbl ? (idx ? 0xEE : 0x44) : (u8)(idx * 0x55));
             if (eopc == 0x9) {                           /* FMUL */
                 sse_rr(e, pfx, 0x59, 0, 1);
             } else {                                     /* FMLA / FMLS */
-                vop_src(be, 2, rd);
+                vop_src_fp(be, 2, rd, !Q && !dbl);
                 fma231_rr(e, eopc == 0x5 ? 0xBC : 0xB8, dbl, 2, 0, 1);
                 res = 2;
             }
