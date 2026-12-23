@@ -59,8 +59,7 @@ The remaining differences:
 
 | Cause | Tests |
 |---|---|
-| namespaces that are requested but not created (known limitations) | 6 XSH |
-| `SIOCSIFADDR` and `SIOCSIFNETMASK` unsupported | 1 XSH |
+| namespaces that are requested but not created (known limitations) | 7 XSH |
 | Landlock unsupported by design | 1 XSH |
 | time limits on the 4-vCPU runner, listed as flaky: `gnu-od`, `uu-ln`, `seq` | 3 XSH |
 | native only: `signal_process` hung (known limitations) | 1 Crabc |
@@ -132,8 +131,10 @@ personality rather than repaired in the legacy one.
   `/proc/self/ns/user` keeps its inode (`lsns`), and changing the
   propagation of `/` answers EPERM (`unshare`). Real namespaces belong to the
   kernel-backed personality.
-- **`SIOCSIFADDR` and `SIOCSIFNETMASK`** are unsupported, and the
-  `ifconfig` tests that set addresses fail.
+- **`SIOCSIFADDR` and `SIOCSIFNETMASK`** are unsupported. Translating them is
+  not enough for the `ifconfig` test that sets addresses, which first creates a
+  dummy link in a namespace of its own; and while namespaces are only requested,
+  the translated call would change the host's interface.
 - **Mount table.** Every bind reports the rootfs's file system type, so a bound
   `/sys` reads as `ext4`. No corpus test depends on it.
 - **A native Crabc test can hang.** `signal_process` hung on arm64 in run
