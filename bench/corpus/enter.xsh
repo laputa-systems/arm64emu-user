@@ -3,8 +3,10 @@
 
 const HOSTNAME = "corpus"
 const GUEST_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# wheel and users, which the rootfs names.
+const SUPPLEMENTARY = "10,100"
 const LIMITS = [
-  "--core=0:0",
+  "--core=0:unlimited",
   "--memlock=8388608:8388608",
   "--msgqueue=819200:819200",
   "--nice=0:0",
@@ -29,6 +31,7 @@ proc mount_guest(rootfs: Path, corpus: Path) {
 
 cli main(mode: Str, rootfs: Path, corpus: Path, cwd: Path, seconds: Int, uid: Int, gid: Int, emulator: Path, strict: Bool, ...command: List[Str]) {
   run hostname $HOSTNAME
+  process.set_signal_action("PIPE", "default")
   let variables: Map[Str] = {
     PATH: f"{corpus}/xsh-bin/aarch64:{GUEST_PATH}",
     HOME: "/home/fleet",
@@ -36,7 +39,7 @@ cli main(mode: Str, rootfs: Path, corpus: Path, cwd: Path, seconds: Int, uid: In
     CARGO_BIN_EXE_xsh: f"{corpus}/xsh-bin/aarch64/xsh",
     CARGO_BIN_EXE_xsht: f"{corpus}/xsh-bin/aarch64/xsht",
   }
-  let limited = ["prlimit", @LIMITS, "setpriv", f"--reuid={uid}", f"--regid={gid}", f"--groups={gid}", "--inh-caps=-all"]
+  let limited = ["prlimit", @LIMITS, "setpriv", f"--reuid={uid}", f"--regid={gid}", f"--groups={gid},{SUPPLEMENTARY}", "--inh-caps=-all"]
   let bounded = if seconds == 0 { limited } else { [@limited, "timeout", "-k", "10", f"{seconds}"] }
   if mode == "native" {
     mount_guest(rootfs, corpus)

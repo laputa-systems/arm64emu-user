@@ -68,7 +68,7 @@ proc probe(corpus: Path) -> Result[Map[Str], Error] {
     continue when row.is_empty()
     facts[f"limit.{row[1].trim()}"] = f"{row[2]}:{row[3]}"
   }
-  for line in p"/proc/self/status".lines()? {
+  for line in (run.text cat /proc/self/status).lines() {
     let row = rx"^(Cap[A-Z][a-z]+|NoNewPrivs|Seccomp|SigBlk|SigIgn):\s*(.*)$".captures(line)
     continue when row.is_empty()
     facts[f"status.{row[1]}"] = row[2]
