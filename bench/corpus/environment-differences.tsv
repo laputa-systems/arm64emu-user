@@ -1,0 +1,3 @@
+# Environment facts that differ between the native and emulated corpus runs.
+# <fact><TAB><reason>. An undeclared difference fails the corpus workflow, and
+# so does a line whose fact no longer differs: this list only shrinks.

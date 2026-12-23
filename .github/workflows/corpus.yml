@@ -19,6 +19,8 @@ concurrency:
 
 env:
   CORPUS: /home/runner/work/_temp/corpus
+  ROOTFS: /home/runner/work/_temp/rootfs
+  INPUTS: /home/runner/work/_temp/inputs
   XSH_STRIDE: ${{ inputs.xsh_stride || '10' }}
 
 jobs:
@@ -31,15 +33,24 @@ jobs:
         run: sh bench/corpus/fetch.sh "$CORPUS"
       - name: Build crabc-rs tests (Alpine aarch64, static musl)
         run: sh bench/corpus/crabc-docker.sh "$CORPUS"
-      - name: XSH (native)
-        run: sh bench/corpus/xsh.sh native "$CORPUS" out/native "$XSH_STRIDE"
-      - name: crabc-rs (native)
-        if: always()
-        run: sh bench/corpus/crabc.sh native "$CORPUS" out/native
+      - name: Build the corpus rootfs
+        run: |
+          mkdir -p "$INPUTS"
+          sh bench/corpus/rootfs.sh build "$INPUTS/rootfs.tar"
+          tar -cf "$INPUTS/crabc-bin.tar" -C "$CORPUS" crabc-bin
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: crabc-bin
-          path: /home/runner/work/_temp/corpus/crabc-bin
+          name: corpus-inputs
+          path: /home/runner/work/_temp/inputs
+      - name: Unpack the corpus rootfs
+        run: sh bench/corpus/rootfs.sh unpack "$INPUTS/rootfs.tar" "$ROOTFS"
+      - name: Environment (native)
+        run: '"$CORPUS/xsh-bin/aarch64/xsh" bench/corpus/run.xsh -- environment native "$CORPUS" out/native "$ROOTFS"'
+      - name: XSH (native)
+        run: '"$CORPUS/xsh-bin/aarch64/xsh" bench/corpus/run.xsh -- xsh native "$CORPUS" out/native "$ROOTFS" --stride "$XSH_STRIDE"'
+      - name: crabc-rs (native)
+        if: always()
+        run: '"$CORPUS/xsh-bin/aarch64/xsh" bench/corpus/run.xsh -- crabc native "$CORPUS" out/native "$ROOTFS"'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
@@ -56,26 +67,36 @@ jobs:
         run: make -j4
       - name: Fetch pinned corpus
         run: sh bench/corpus/fetch.sh "$CORPUS"
-      - name: Fetch pinned rootfs
-        run: sh bench/corpus/rootfs.sh "$RUNNER_TEMP/rootfs"
+      - name: Check comparison logic
+        run: |
+          sh tests/run_corpus_compare.sh
+          PATH="$CORPUS/xsh-bin/x86_64:$PATH" xsht test tests/corpus_environment_test.xsh
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: crabc-bin
-          path: /home/runner/work/_temp/corpus/crabc-bin
+          name: corpus-inputs
+          path: /home/runner/work/_temp/inputs
+      - name: Unpack the native job's test binaries and rootfs
+        run: |
+          tar -xpf "$INPUTS/crabc-bin.tar" -C "$CORPUS"
+          sh bench/corpus/rootfs.sh unpack "$INPUTS/rootfs.tar" "$ROOTFS"
+      - name: Environment (arm64chroot -j)
+        run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- environment chroot "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot"'
       - name: XSH (arm64chroot -j)
-        run: sh bench/corpus/xsh.sh chroot "$CORPUS" out/chroot "$XSH_STRIDE" "$RUNNER_TEMP/rootfs" "$PWD/arm64chroot"
+        run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- xsh chroot "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot" --stride "$XSH_STRIDE"'
       - name: crabc-rs (arm64chroot -j --strict)
         if: always()
-        run: sh bench/corpus/crabc.sh chroot "$CORPUS" out/chroot "$RUNNER_TEMP/rootfs" "$PWD/arm64chroot"
+        run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- crabc chroot "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot"'
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         if: always()
         with:
           name: native-results
           path: out/native
-      - name: Check comparison logic
+      - name: Compare environments
         if: always()
-        run: sh tests/run_corpus_compare.sh
-      - name: Compare
+        run: |
+          "$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/environment.xsh -- compare out/native/environment.json \
+            out/chroot/environment.json bench/corpus/environment-differences.tsv >> "$GITHUB_STEP_SUMMARY"
+      - name: Compare results
         if: always()
         run: sh bench/corpus/compare.sh out/native out/chroot >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

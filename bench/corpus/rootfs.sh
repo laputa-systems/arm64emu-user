@@ -1,18 +1,27 @@
 #!/bin/sh
-# rootfs.sh DEST: the pinned Alpine aarch64 minirootfs with the invoking user
-# and group added, a home directory and the host's resolver.
+# rootfs.sh build TAR: on an aarch64 host, export the pinned Alpine image with
+# the corpus tools installed. Both corpus jobs unpack this one archive.
+# rootfs.sh unpack TAR DEST: unpack it as the invoking user and add that user.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/pins.sh"
-D=$1
-mkdir -p "$D"
-tgz="$D.tar.gz"
-curl -fsSL --retry 3 -o "$tgz" "$ALPINE_MINIROOTFS_URL"
-printf '%s  %s\n' "$SHA256_ALPINE_MINIROOTFS" "$tgz" | sha256sum -c - >/dev/null
-tar -xzf "$tgz" -C "$D"
-rm -f "$tgz"
-u=$(id -u); g=$(id -g)
-printf 'fleet:x:%s:%s:fleet:/home/fleet:/bin/sh\n' "$u" "$g" >> "$D/etc/passwd"
-printf 'fleet:x:%s:\n' "$g" >> "$D/etc/group"
-mkdir -p "$D/home/fleet"
-cp /etc/resolv.conf "$D/etc/resolv.conf" 2>/dev/null || :
+case $1 in
+build)
+    name=corpus-rootfs-$$
+    trap 'docker rm -f "$name" > /dev/null 2>&1' 0
+    docker run --name "$name" -v "$here:/scripts:ro" "$ROOTFS_IMAGE" sh /scripts/rootfs-packages.sh
+    docker export -o "$2" "$name"
+    ;;
+unpack)
+    D=$3
+    mkdir -p "$D"
+    tar -xpf "$2" -C "$D" --no-same-owner --exclude='dev/*' --exclude=.dockerenv --exclude=scripts
+    u=$(id -u); g=$(id -g)
+    printf 'fleet:x:%s:%s:fleet:/home/fleet:/bin/sh\n' "$u" "$g" >> "$D/etc/passwd"
+    printf 'fleet:x:%s:\n' "$g" >> "$D/etc/group"
+    mkdir -p "$D/home/fleet"
+    printf '127.0.0.1 localhost corpus\n::1 localhost\n' > "$D/etc/hosts"
+    printf 'corpus\n' > "$D/etc/hostname"
+    printf 'nameserver 127.0.0.53\n' > "$D/etc/resolv.conf"
+    ;;
+esac
