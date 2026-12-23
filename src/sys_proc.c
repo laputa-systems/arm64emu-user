@@ -2058,7 +2058,7 @@ SYSDEF(clone) {
          * is drained only while this address space has one thread, so the
          * count must never lag behind reality. */
         as_thread_enter(&m->as);
-        int e = emu_pthread_create(&t->host, &at, thread_entry, t);
+        int e = pthread_create(&t->host, &at, thread_entry, t);
         pthread_attr_destroy(&at);
         if (e) { as_thread_enter_undo(&m->as); free(t); return (u64)(s64)-EAGAIN; }
         s32 tid;

@@ -589,9 +589,10 @@ number, dequeued in the same order. Three rules follow:
 
 - Both libcs refuse 32–34 in `sigaction` and `sigprocmask`, so the emulator
   installs and blocks them with the raw system calls (`host_sigaction`).
-- glibc's first `pthread_create` installs its own handler on 33 and unblocks
-  both. Every thread is therefore started through `emu_pthread_create`, which
-  takes them back.
+- A process's first `pthread_create` under glibc installs glibc's handler on 33
+  and unblocks both, and a kick that met that handler was lost. So the first one
+  is made before the kick's handler is installed (`sig_libc_settle`), and holds
+  for every process forked from there.
 - The `setuid` family is made with raw system calls. That is also what the
   kernel does for one: the calling thread alone changes, and the guest's libc
   broadcasts to the others.

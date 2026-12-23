@@ -935,10 +935,6 @@ int  sig_altstack_set(u64 sp, u32 flags, u64 size, int on, u64 min_size);
 /* Arm the process-lifetime SIGSYS net: seccomp traps become -ENOSYS. */
 void sig_install_sigsys_net(void);
 void sig_install_kick_net(void);
-/* pthread_create, for every host thread: glibc's first one takes signal 33 for
- * itself, and this takes it back. */
-int  emu_pthread_create(pthread_t *t, const pthread_attr_t *a,
-                        void *(*fn)(void *), void *arg);
 void sig_install_sync_nets(void);   /* SIGSEGV/ILL/FPE/TRAP: sent ones are the guest's */
 void sig_host_catch(int sig, siginfo_t *si, void *uctx);   /* the capture handler */
 /* Pick the host signal numbers the emulator uses for its control-channel kick

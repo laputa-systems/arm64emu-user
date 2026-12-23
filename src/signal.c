@@ -820,9 +820,7 @@ int sig_guest_nr(int sig) { return sig_remap_to_guest(sig); }
  * themselves, which also keeps the order the kernel dequeues them in. That
  * takes the host libc's internal numbers for ours. No emulator code may then
  * call what makes a libc use them -- pthread_cancel, SIGEV_THREAD timers, the
- * setuid family (sys_proc.c uses the raw calls) -- and glibc's pthread_create,
- * which installs its setxid handler once, is called only
- * through emu_pthread_create.
+ * setuid family (sys_proc.c uses the raw calls).
  *
  * Where the host does not deliver those, three numbers come from the top of
  * the RT range instead: the kick and a carrier each for guest 32 and 33.
@@ -883,6 +881,24 @@ static int sig_deliverable(int sig) {
 
 static void sig_probe_host(void);
 
+/* A process's first pthread_create under glibc installs its setxid handler on
+ * 33 and unblocks 32 and 33. It is made here, for this process and all it
+ * forks, before a kick can meet that handler. */
+#ifdef __GLIBC__
+static void *settle_thread(void *arg) { return arg; }
+#endif
+static int sig_libc_settle(void) {
+#ifdef __GLIBC__
+    u64 mask = 0;
+    pthread_t t;
+    syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, &mask, (size_t)8);
+    if (pthread_create(&t, NULL, settle_thread, NULL) != 0) return 0;
+    pthread_join(t, NULL);
+    syscall(SYS_rt_sigprocmask, SIG_SETMASK, &mask, NULL, (size_t)8);
+#endif
+    return 1;
+}
+
 /* The host libc's internal numbers, free to be used as the guest's? Bionic
  * keeps more of them than the kernel's three and hands them to handlers of its
  * own, so it is not asked. */
@@ -892,7 +908,7 @@ static int sig_libc_numbers_free(void) {
 #else
     for (int s = 32; s < SIGRTMIN; s++)
         if (!sig_deliverable(s)) return 0;
-    return sig_deliverable(33) && sig_deliverable(SIGRTMAX);
+    return sig_deliverable(33) && sig_deliverable(SIGRTMAX) && sig_libc_settle();
 #endif
 }
 
@@ -2666,27 +2682,6 @@ void sig_install_kick_net(void) {
     host_sigaction(PTRACE_KICKSIG, &sa, NULL);
 }
 
-/* glibc's first pthread_create installs its setxid handler on 33 and unblocks
- * 32 and 33 in the calling thread; both are taken back. */
-int emu_pthread_create(pthread_t *t, const pthread_attr_t *a,
-                       void *(*fn)(void *), void *arg) {
-    u64 mask = 0;
-#ifdef __GLIBC__
-    syscall(SYS_rt_sigprocmask, SIG_BLOCK, NULL, &mask, (size_t)8);
-#endif
-    int e = pthread_create(t, a, fn, arg);
-#ifdef __GLIBC__
-    struct sigaction cur;
-    if (sig_libc_numbers_ours() && host_sigaction(PTRACE_KICKSIG, NULL, &cur) == 0 &&
-        cur.sa_sigaction != sig_kick_net) {
-        sig_install_kick_net();
-        host_set_mask(mask);
-    }
-#endif
-    (void)mask;
-    return e;
-}
-
 /* ---- handing a captured signal back to the process -------------------------
  *
  * A signal in a thread's capture ring has left the kernel's pending set: the
@@ -3299,7 +3294,7 @@ void sig_chld_watch(void) {
     pthread_t th;
     helper_enter();
     __atomic_store_n(&cw_tid, -1, __ATOMIC_RELEASE);   /* being made */
-    if (emu_pthread_create(&th, &a, sig_chld_watcher, NULL) != 0) {
+    if (pthread_create(&th, &a, sig_chld_watcher, NULL) != 0) {
         helper_leave();
         __atomic_store_n(&cw_tid, 0, __ATOMIC_RELEASE);
         __atomic_store_n(&cw_on, 0, __ATOMIC_SEQ_CST);
