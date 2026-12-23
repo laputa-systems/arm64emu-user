@@ -154,7 +154,8 @@ static int take(void) {
     sigaddset(&s, sig);
     sigpending(&pend);
     printf("pending=%d", sigismember(&pend, sig));
-    if (sigtimedwait(&s, &si, &zero) == sig) {
+    /* The syscall itself: glibc's sigtimedwait turns SI_TKILL into SI_USER. */
+    if (syscall(SYS_rt_sigtimedwait, &s, &si, &zero, _NSIG / 8) == sig) {
         printf(" code=%d from itself=%d", si.si_code, si.si_pid == getpid());
         if (si.si_code == SI_QUEUE) printf(" value=%d", si.si_value.sival_int);
     }
