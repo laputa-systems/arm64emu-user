@@ -3499,6 +3499,9 @@ check_fixture sigtop $'34 pending=1 queued=1 sent=1 empty=1\n35 pending=1 queued
 # x0 after a filtered call: the error of a RET_ERRNO, the first argument again
 # after a RET_TRAP -- in the SIGSYS frame, and after a handler that leaves it.
 check_fixture seccomp_x0 $'trap x0=77 args=1 frames=1 frame x0=77 args=1\ntrap -EINTR x0=-4 args=1 frames=1 frame x0=-4 args=1\ntrap answered x0=4242 args=1 frames=1 frame x0=77 args=1\nerrno x0=-13 args=1 frames=0\nerrno 0 x0=0 args=1 frames=0\nerrno 5000 x0=-4095 args=1 frames=0\ntrace, no tracer x0=-38 args=1 frames=0'
+# The top byte of an address: ignored by an access, shown in si_addr only with
+# SA_EXPOSE_TAGBITS, stripped by a branch, a handler's entry and a sigreturn.
+check_fixture tagaddr $'data 42\nexpose=0\nunmapped sig=11 code=1 addr=00/1 fault=00/1\nreadonly sig=11 code=2 addr=00/1 fault=00/1\nmisaligned sig=7 code=1 addr=00/1 fault=00/1\nbit55 sig=11 code=1 addr=5a/1 fault=5a/1\nbranch sig=11 code=1 addr=00/1 pc=00/1\nbranch+2 sig=7 code=1 addr=00/1 pc=00/1\nbranch55 sig=11 code=1 addr=ff/1 pc=ff/1\nexpose=1\nunmapped sig=11 code=1 addr=5a/1 fault=00/1\nreadonly sig=11 code=2 addr=5a/1 fault=00/1\nmisaligned sig=7 code=1 addr=5a/1 fault=00/1\nbit55 sig=11 code=1 addr=5a/1 fault=5a/1\nbranch sig=11 code=1 addr=00/1 pc=00/1\nbranch+2 sig=7 code=1 addr=00/1 pc=00/1\nbranch55 sig=11 code=1 addr=ff/1 pc=ff/1\nblr 1\nbr 1\nuntagged 1\nall ones 00\nret 00\nhandler 1\nsigreturn 00'
 # The prctl operations a guest process owns because it is a host process
 # (subreaper, timer slack, THP, MCE, timing, speculation, securebits), the
 # parent-death signal translated both ways (32/33 ride a carrier), the tid

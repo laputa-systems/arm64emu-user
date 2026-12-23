@@ -3054,8 +3054,8 @@ static inline u8 *translate(CPU *c, u64 va, u32 need, bool *perm_fault) {
     *perm_fault = false;
     /* TBI0: data accesses ignore the VA top byte (see A64_TBI_MASK). Strip it
      * before the range check and the walk. Instruction fetch (PTE_X) is left
-     * untouched — the PC is never tagged and the mmu.h fetch fast path compares
-     * the raw page. `va` is by value, so the caller keeps the tagged address for
+     * untouched — the PC is never tagged by the time it gets here
+     * (mem_ifetch_slow). `va` is by value, so the caller keeps the tagged address for
      * fault reporting (FAR retains the tag, as on hardware). */
     if (need != PTE_X) va &= A64_TBI_MASK;
     if (UNLIKELY(va >= GUEST_TASK_SIZE)) return NULL;
@@ -3196,6 +3196,10 @@ bool mem_peek(CPU *c, u64 va, unsigned size, u64 *out) {
 }
 
 bool mem_ifetch_slow(CPU *c, u64 va, u32 *insn_out) {
+    /* A branch strips the tag from its target. No fast path matches a tagged
+     * PC -- not the fetch cache, nor the JIT's block lookups -- so it is found
+     * here, and the run loop strips it (emu_loop) before anything reads it. */
+    if (UNLIKELY(va != a64_untag(va))) return false;
     if (va & 3) {
         cpu_raise_sync(c, esr_make(EC_PC_ALIGN, 0), va);
         return false;

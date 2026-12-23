@@ -48,6 +48,7 @@
 #define G_SA_NOCLDSTOP 0x00000001
 #define G_SA_NOCLDWAIT 0x00000002
 #define G_SA_SIGINFO   0x00000004
+#define G_SA_EXPOSE_TAGBITS 0x00000800
 #define G_SA_ONSTACK   0x08000000
 #define G_SA_RESTART   0x10000000
 #define G_SA_NODEFER   0x40000000
@@ -4164,6 +4165,13 @@ static void deliver_to_handler(CPU *c, int sig, const PendSig *info) {
     sig_action_snapshot(m, sig, &snap);
     const GSigAction *act = &snap;
 
+    /* The tag of a fault's address is the handler's only if it asked for it
+     * (the kernel's hide_si_addr_tag_bits), and never the sigcontext's. */
+    PendSig shown = *info;
+    u64 fault_addr = is_sync_sig(sig) ? info->addr & a64_untag(info->addr) : 0;
+    if (info->code > 0 && is_sync_sig(sig) && !(act->flags & G_SA_EXPOSE_TAGBITS))
+        shown.addr = fault_addr;
+
     int restart = sc_restart_wanted(c, (unsigned)act->flags);
     u64 saved_pc = c->pc, saved_x0 = c->x[0];
     if (restart) { saved_pc = g_tls.sc_svc_pc; saved_x0 = g_tls.sc_orig_x0; }
@@ -4192,7 +4200,7 @@ static void deliver_to_handler(CPU *c, int sig, const PendSig *info) {
     memset(fr, 0, sizeof fr);
 
     /* siginfo (LP64 layout: signo, errno, code, pad, fields at +16) */
-    siginfo_to_guest(fr + SI_OFF, sig, info);
+    siginfo_to_guest(fr + SI_OFF, sig, &shown);
 
     /* ucontext */
     u64 mask_to_save = g_tls.have_saved_sigmask ? g_tls.saved_sigmask
@@ -4205,7 +4213,7 @@ static void deliver_to_handler(CPU *c, int sig, const PendSig *info) {
     wr64(fr, UC_SIGMASK, mask_to_save);
 
     /* sigcontext */
-    wr64(fr, MC_FAULTADDR, is_sync_sig(sig) ? info->addr : 0);
+    wr64(fr, MC_FAULTADDR, fault_addr);
     for (int i = 0; i < 31; i++) wr64(fr, MC_REGS + 8u * (unsigned)i,
                                       (i == 0) ? saved_x0 : c->x[i]);
     wr64(fr, MC_SP, *cpu_cur_sp(c));
