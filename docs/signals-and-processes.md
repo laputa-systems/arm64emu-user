@@ -131,8 +131,19 @@ A fork child starts with none of it: `fork(2)` gives the child an empty
 pending set, and this queue is the one piece of the emulator's signal state
 that is per-thread and therefore comes across in the copy, so the child would
 otherwise deliver signals aimed at its parent (`sig_fork_child`, next to the
-other "not inherited" resets in the fork child). `exec` and thread exit reset
-it too, handing back whatever it grew into.
+other "not inherited" resets in the fork child). Thread exit resets it too,
+handing back whatever it grew into. What is sent to the child itself is its own
+from the instant it exists, and a queue emptied after the fork could not tell it
+from the parent's: so the host `fork` runs with every signal blocked
+(`sig_fork_block`), and the child lets them in once the inherited queue is gone.
+
+An `execve` keeps the queue, as a kernel keeps what is pending: a signal caught
+since the last boundary, or held there because its number is never blocked on
+the host (`SIGSEGV`, `SIGBUS`), is the new image's, under the dispositions it
+starts with. Only a POSIX timer's signal goes, with the timer. Emptied there, as
+it was, a `SIGSEGV` or `SIGTERM` sent to a process on its way through the fork,
+the `execve` or the emulator's own start left it running
+(`tests/fixtures/earlysig.c`, under `A64_SPAWN_DELAY` for the two windows).
 
 Three things are never held at the gate: the control-channel kick (it is the
 wake that gets a parked thread to a consumer at all, so blocking it deadlocks

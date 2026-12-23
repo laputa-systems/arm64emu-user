@@ -393,30 +393,30 @@ static void sigq_sync(void) {
     if (sigq_gated) sigq_ungate();
 }
 
-/* Give up any grown buffer and empty the queue. Ordinary context (exec, thread
- * exit); signals are blocked across it because the handler may still fire on
- * this thread afterwards -- it lands back in the static floor. */
+/* Give up any grown buffer and empty the queue. The caller has every signal
+ * blocked: the handler may still fire on this thread afterwards, and lands
+ * back in the static floor. */
 static void sigq_reset(void) {
-    /* Before the mask is captured below, so the restore cannot put the gate's
-     * blocks back: this thread is starting over (a new image, or an ending
-     * thread) and nothing here is holding anything for the kernel. */
-    sigq_ungate_now();
-    u64 prev = host_block_all();
     PendSig *old = sigq == sigq_base ? NULL : sigq;
     sigq = sigq_base;
     sigq_cap = SIGQ_MIN;
     sigq_head = sigq_tail = 0;
     sigq_grow_req = 0;
-    sigq_gated = 0;   /* anything caught during the ungate above goes with the
-                       * entries: the queue this reset leaves behind is empty */
+    sigq_gated = 0;
     memset((void *)sigq_cnt, 0, sizeof sigq_cnt);
     sigq_ninj = sigq_nthr = 0;
     g_sig_npend = 0;
-    host_set_mask(prev);
     free(old);
 }
 
-void sig_tls_release(void) { sigq_reset(); }
+void sig_tls_release(void) {
+    /* Before the mask is captured below, so the restore cannot put the gate's
+     * blocks back: this thread is ending and holds nothing for the kernel. */
+    sigq_ungate_now();
+    u64 prev = host_block_all();
+    sigq_reset();
+    host_set_mask(prev);
+}
 
 /* fork(2) gives the child an empty pending set -- "the child does not inherit
  * its parent's pending signals". Every other emulator queue is per-process
@@ -425,11 +425,21 @@ void sig_tls_release(void) { sigq_reset(); }
  * blocks SIGINT or SIGCHLD around fork -- which is what a shell does -- is all
  * it takes: whatever was pending at that moment ran in the child too, at its
  * next unblock. Also lifts anything the gate had blocked host-side, since the
- * child holds nothing back for the kernel. */
+ * child holds nothing back for the kernel.
+ *
+ * What is sent to the child from its first instant is its own, though, and the
+ * reset cannot tell the two apart. So the fork runs with every signal blocked
+ * (sig_fork_block): the host keeps the child's in its pending set, and they
+ * are let in, to the new queue, once the inherited one is gone. `prev` is
+ * the mask sig_fork_block found. */
 static void rq_fork_child(void);
 static u32 cw_on, cw_tok;   /* (the SIGCHLD watcher's, below) */
 
-void sig_fork_child(void) {
+u64 sig_fork_block(void) { return host_block_all(); }
+void sig_fork_unblock(u64 prev) { host_set_mask(prev); }
+
+void sig_fork_child(u64 prev) {
+    prev &= ~(__atomic_load_n(&sigq_gated, __ATOMIC_RELAXED) & ~sig_host_blockmask());
     sigq_reset();
     rq_fork_child();
     /* No watcher came across (no thread does), and nothing of its is ours. */
@@ -439,6 +449,7 @@ void sig_fork_child(void) {
      * POSIX timer does): this thread, the child's only one, makes its own
      * (the inherited handle is not deleted -- it is not ours to delete). */
     sig_kick_timer_init();
+    host_set_mask(prev);
 }
 
 /* Append one captured signal. Async-signal-safe: no allocation, no lock, and
@@ -861,6 +872,13 @@ static int sig_deliverable(int sig) {
     if (host_sigaction(sig, &sa, &old) != 0) return 0;
 
     u64 one = 1ULL << (sig - 1), prev = 0;   /* an inherited block would hide it */
+    /* One is waiting already, from before we were exec'd: the host queues the
+     * number, and the unblock below would spend the guest's signal on it. */
+    u64 pend = 0;
+    if (syscall(SYS_rt_sigpending, &pend, (size_t)8) == 0 && (pend & one)) {
+        host_sigaction(sig, &old, NULL);
+        return 1;
+    }
     syscall(SYS_rt_sigprocmask, SIG_UNBLOCK, &one, &prev, (size_t)8);
 
     siginfo_t si;
@@ -1001,6 +1019,7 @@ static int rq_stale(const siginfo_t *si);
 static int g_sig_sicode_ok = 1;   /* a private si_code, si_errno and si_value
                                    * go out and come back as they were */
 static int g_sig_chld_delay;      /* A64_SIGCHLD_DELAY, ms (sig_chld_notice) */
+static int g_sig_spawn_delay;     /* A64_SPAWN_DELAY, ms (sig_spawn_hold) */
 static int g_sig_nocld_ok = 1;    /* SA_NOCLDWAIT reaps and SA_NOCLDSTOP
                                    * spares the notices */
 
@@ -1576,15 +1595,27 @@ static int sig_probe_procpnd(void) {
     return trust;
 }
 
+static int env_delay_ms(const char *name) {
+    const char *d = getenv(name);
+    int ms = d ? atoi(d) : 0;
+    return ms < 0 ? 0 : ms > 10000 ? 10000 : ms;
+}
+
+/* A64_SPAWN_DELAY: a new process held in the emulator's half of its fork, and
+ * of each execve, where a signal sent to it is caught with no guest code to
+ * deliver it to yet. The whole time, whatever is caught meanwhile. */
+void sig_spawn_hold(void) {
+    if (!g_sig_spawn_delay) return;
+    struct timespec d = { g_sig_spawn_delay / 1000, (long)(g_sig_spawn_delay % 1000) * 1000000L };
+    while (nanosleep(&d, &d) != 0 && errno == EINTR) ;
+}
+
 static void sig_probe_host(void) {
     g_sig_sicode_ok = sig_probe_sicode();
     g_sig_nocld_ok = sig_probe_nocld();
     if (!g_sig_sicode_ok) g_sig_pnd_trust = sig_probe_procpnd();
-    const char *d = getenv("A64_SIGCHLD_DELAY");
-    if (d && *d) {
-        int ms = atoi(d);
-        g_sig_chld_delay = ms < 0 ? 0 : ms > 10000 ? 10000 : ms;
-    }
+    g_sig_chld_delay = env_delay_ms("A64_SIGCHLD_DELAY");
+    g_sig_spawn_delay = env_delay_ms("A64_SPAWN_DELAY");
 }
 
 /* ---- group stop ----------------------------------------------------------
@@ -3896,7 +3927,13 @@ void sig_reset_for_exec(struct Machine *m) {
         if (was_handler || had_flags) sig_host_update_locked(m, s);
     }
     EMU_UNLOCK(&sigact_lock, EMU_LK_SIGACT);
-    sigq_reset();   /* this thread's queue; post-exec is single-threaded */
+    /* What this thread has queued stays: pending signals survive an execve,
+     * and one caught since the last boundary is delivered at the next, to the
+     * new image. Only a POSIX timer's go, with the timer (flush_itimer_signals). */
+    u64 prev = host_block_all();
+    for (int t = sigq_tail; t != sigq_head; t = sigq_next(t))
+        if (sigq[t].code == SI_TIMER) sigq_take(t);
+    host_set_mask(prev);
     g_tls.sig_altstack_sp = g_tls.sig_altstack_size = 0;   /* execve drops the
                                                             * stack, keeps the
                                                             * flags word */

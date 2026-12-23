@@ -2205,9 +2205,11 @@ SYSDEF(clone) {
                                                 pt_options, pt_seize) : NULL;
 
     emu_fork_check("the guest fork/clone syscall");
+    u64 hmask = sig_fork_block();   /* what is sent to the child is its own */
     pid_t pid = fork();
+    int e = errno;
+    if (pid != 0) sig_fork_unblock(hmask);
     if (pid < 0) {
-        int e = errno;
         ptrace_fork_publish(pt_slot, -1);
         if (box) munmap(box, VF_BOX_SIZE);
         proctab_release(rsv);
@@ -2226,6 +2228,8 @@ SYSDEF(clone) {
         if (__atomic_load_n(&m->seccomp_mode, __ATOMIC_RELAXED)) seccomp_publish(m);
         g_fork_parent_tid = (s32)g_tls.tid;   /* the parent's forking thread */
         g_tls.tid = getpid();             /* new process: tid == pid */
+        sig_spawn_hold();
+        sig_fork_child(hmask);            /* the pending set is not inherited */
         /* Only our own thread came across, so anything else the host lists in
          * our thread group is not a guest thread. Re-sampled rather than
          * inherited because an interposer gives the child a thread of its own,
@@ -2286,7 +2290,6 @@ SYSDEF(clone) {
             if (flags & G_CLONE_VM) as_vfork_track_begin(&m->as);
         }
         ptimers_fork_clear();             /* POSIX timers are not inherited */
-        sig_fork_child();                 /* nor is the pending-signal set */
         /* The forking thread is the child's main thread: its personality is
          * the child's base, and nothing of it is in the broker (seeded into
          * the slot by the parent, above). */
@@ -3597,6 +3600,7 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
     memset(&g_tls.pend_exc, 0, sizeof g_tls.pend_exc);
     g_tls.clear_child_tid = 0;
     g_tls.tagged_addr_ctrl = 0;   /* flush_tagged_addr_state: execve clears it */
+    sig_spawn_hold();
     sig_reset_for_exec(m);   /* handlers -> default, host catchers removed */
     sprof_phase("as_reset");
 

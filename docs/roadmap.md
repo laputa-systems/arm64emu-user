@@ -62,7 +62,7 @@ The remaining differences:
 | namespaces that are requested but not created (known limitations) | 7 XSH |
 | Landlock unsupported by design | 1 XSH |
 | time limits on the 4-vCPU runner, listed as flaky: `uu-ln`, `seq` | 2 XSH |
-| `uu-sleep` signals the applet before it is ready, listed as flaky | 1 XSH |
+| `uu-sleep`: a signal sent as the process started was lost; fixed since (`tests/fixtures/earlysig.c`) | 1 XSH |
 
 The nine XSH and three Crabc tests that fail on both sides are workload
 failures: the pinned XSH release has no `xsh-test-helper` and no

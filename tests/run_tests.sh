@@ -3209,6 +3209,23 @@ rm -f tests/.cache/mmap_min_addr0; fx_rm tests/fixtures/personality.bin
 # main thread and on the threads de_thread killed -- the main thread carries on
 # here where the kernel renumbers, so the signals are handed over to it.
 check_fixture execsigs $'pending: USR1 USR2\nblocked: HUP INT USR1 USR2 TERM\ndone'
+# A signal sent to a process just forked, in its execve, or pending across one is
+# not lost -- a second time with the process held in the emulator's half of the
+# fork and of the execve while the signal arrives.
+check_fixture earlysig $'SEGV fork: killed by it\nSEGV exec: killed by it\nSEGV held: pending=1 code=0 from itself=1\nSEGV held by a thread: pending=1 code=-6 from itself=1\nBUS fork: killed by it\nBUS exec: killed by it\nBUS held: pending=1 code=0 from itself=1\nBUS held by a thread: pending=1 code=-6 from itself=1\nTERM fork: killed by it\nTERM exec: killed by it\nTERM held: pending=1 code=0 from itself=1\nTERM held by a thread: pending=1 code=-6 from itself=1\nRT fork: killed by it\nRT exec: killed by it\nRT held: pending=1 code=-1 from itself=1 value=77\nRT held by a thread: pending=1 code=-6 from itself=1\nSEGV from a timer: pending=0\ndone' \
+    "A64_SPAWN_DELAY=200" "held-spawn tier"
+# ...and one sent to the emulator itself before the first guest instruction.
+if [ -n "$AGCC" ] && "$AGCC" -static -O2 -o tests/fixtures/earlysig.bin \
+        tests/fixtures/earlysig.c 2>/dev/null; then
+    got=$({  for s in 11 7 15 37; do
+                 A64_SPAWN_DELAY=1000 "$EMU" / tests/fixtures/earlysig.bin wait &
+                 sleep 0.3; kill -"$s" $!; wait $!; echo "$s: $?"
+             done; } 2>/dev/null)
+    fixture_verdict "earlysig (emulator start)" $'11: 139\n7: 135\n15: 143\n37: 165' "$got"
+    fx_rm tests/fixtures/earlysig.bin
+else
+    skip_build "fixtures/earlysig (emulator start)"
+fi
 # ...and what it leaves of the dispositions: handlers back to the default,
 # ignored signals still ignored, and every one's flags and mask gone -- a
 # SIGCHLD left at its default kept SA_NOCLDSTOP (signal.c,
