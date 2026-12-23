@@ -107,6 +107,11 @@ interpreter. `DC ZVA` — glibc memset's bulk path (DCZID advertises 64-byte
 blocks) — inlines as eight zero stores through the same write probe, which
 also keeps the self-modifying-code rules intact.
 
+An access based on SP first checks that SP is 16-byte aligned (`IRO_SPCHK`, a
+test and a branch to the interpreter, which raises the fault). A block checks
+once: an adjustment of SP by a multiple of 16 keeps what is known, and any other
+write to SP, or a helper call, forgets it.
+
 A run of consecutive integer loads or stores off the same (unclobbered) base
 register with constant offsets — `LDP`/`STP`, prologue/epilogue spill runs,
 `DC ZVA`'s eight stores — **shares one D-TLB probe**. The span check folds

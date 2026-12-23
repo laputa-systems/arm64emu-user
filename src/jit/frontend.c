@@ -1639,6 +1639,7 @@ static int op_writes_flags(const IROp *o) {
 static int op_may_fault(const IROp *o) {
     switch (o->op) {
         case IRO_LD: case IRO_ST: case IRO_LDV: case IRO_STV: case IRO_ATOMIC:
+        case IRO_SPCHK:
             return 1;
         default:
             return 0;
@@ -1751,10 +1752,32 @@ int jit_mem_run_len(const IRBlock *ir, int i) {
     return k;
 }
 
+/* A load or store with SP as its base, literals aside: the encodings of a
+ * prefetch and the unallocated ones are left in. */
+static int fe_sp_based(u32 insn) {
+    return ((insn >> 25) & 5) == 4 && ((insn >> 5) & 31) == 31 &&
+           (insn & 0x3b000000u) != 0x18000000u;
+}
+
+/* Whether SP is still known to be aligned after ops[from..]. */
+static int fe_sp_aligned(const IRBlock *ir, int from, int aligned) {
+    for (int i = from; i < ir->n; i++) {
+        const IROp *o = &ir->ops[i];
+        if (o->op == IRO_CALL1) aligned = 0;
+        if (o->dst != VREG_SP) continue;
+        int by16 = o->w && !(o->imm & 15);
+        if (o->op == IRO_ANDI) aligned = by16;
+        else if (!by16 || o->a != VREG_SP || (o->op != IRO_ADDI && o->op != IRO_SUBI))
+            aligned = 0;
+    }
+    return aligned;
+}
+
 u32 jit_fe_block(CPU *c, u64 pc, IRBlock *ir, u32 max_insns) {
     ir->n = 0;
     ir->ninsns = 0;
     u32 guest_n = 0;
+    int sp_aligned = 0;
     u64 p = pc;
     if (max_insns == 0 || max_insns > JIT_MAX_BLOCK_INSNS)
         max_insns = JIT_MAX_BLOCK_INSNS;
@@ -1775,7 +1798,19 @@ u32 jit_fe_block(CPU *c, u64 pc, IRBlock *ir, u32 max_insns) {
         PDEnt ent;
         pd_fill(&ent, insn);
         if (UNLIKELY(fe_gated(ent.op))) ent.op = PD_GENERIC;
+        int first = ir->n;
+        int check = !sp_aligned && fe_sp_based(insn);
+        if (check) {
+            IROp *o = ir_put(ir, IRO_SPCHK, 1, VREG_ZERO, VREG_SP, 0, 0, insn, 0);
+            o->imm2pc = p;
+        }
         int r = fe_insn(ir, &ent, p);
+        if (check) {
+            /* The helper checks for itself, and a prefetch does not. */
+            sp_aligned = ir->n > first + 1 && ir->ops[first + 1].op != IRO_CALL1;
+            if (!sp_aligned) ir->ops[first].op = IRO_NOP;
+        }
+        sp_aligned = fe_sp_aligned(ir, first, sp_aligned);
         ir->src[guest_n] = insn;
         guest_n++;
         p += 4;

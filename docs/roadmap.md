@@ -359,8 +359,13 @@ the suite missed.
 - **Rejected:** vendoring the Python tools, and a scheduled job that fetches
   the specification. Arm's notice limits its reproduction, so neither it nor
   anything derived from it is in this repository.
-- **Open, outside the CPU core or larger:** SP alignment checks are missing;
-  many unallocated words still execute; FPCR.DN and FPCR.AHP are not modelled; SSE misses Underflow in
+- **Fixed later, from the same list:** SP alignment checks
+  (`tests/fixtures/spalign.c`), address tags in `si_addr` and in branch targets
+  (`tagaddr.c`), and x0 after `SECCOMP_RET_TRAP` (`seccomp_x0.c`). The kernel
+  reports the tag only to a handler with `SA_EXPOSE_TAGBITS`; the emulator
+  reported it to every one.
+- **Open, outside the CPU core or larger:** many unallocated words
+  still execute; FPCR.DN and FPCR.AHP are not modelled; SSE misses Underflow in
   a sliver below the smallest normal. FEAT_MOPS was not checked, because the
   runner lacks it.
 - **Trap for the next sweep:** a harness that rewrites one code page tests the
