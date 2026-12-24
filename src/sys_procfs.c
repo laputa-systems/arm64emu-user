@@ -116,8 +116,9 @@ static const char *self_tail(const char *canon) {
     return proc_self_tail(canon);
 }
 
-/* Guest fstype of the rootfs: host statfs magic -> name, "ext4" fallback. */
-static const char *rootfs_fstype(const struct Machine *m) {
+/* Guest fstype of a mounted host directory: statfs magic -> name, "ext4"
+ * fallback. (devtmpfs answers tmpfs's magic.) */
+static const char *host_fstype(const char *host) {
     static const struct { long magic; const char *name; } tab[] = {
         { 0xEF53,       "ext4"    },
         { 0x9123683E,   "btrfs"   },
@@ -127,9 +128,17 @@ static const char *rootfs_fstype(const struct Machine *m) {
         { 0x794C7630,   "overlay" },
         { 0x65735546,   "fuse"    },
         { 0x4D44,       "vfat"    },
+        { 0x01021997,   "9p"      },
+        { 0x73717368,   "squashfs" },
+        { 0x858458F6,   "ramfs"   },
+        { 0x9FA0,       "proc"    },
+        { 0x62656572,   "sysfs"   },
+        { 0x1CD1,       "devpts"  },
+        { 0x19800202,   "mqueue"  },
+        { 0x63677270,   "cgroup2" },
     };
     struct statfs sf;
-    if (statfs(m->rootfs[0] ? m->rootfs : "/", &sf) == 0)
+    if (statfs(host, &sf) == 0)
         for (size_t i = 0; i < sizeof tab / sizeof tab[0]; i++)
             if ((long)sf.f_type == tab[i].magic) return tab[i].name;
     return "ext4";
@@ -190,7 +199,7 @@ int procfs_mount_id(struct Machine *m, const char *canon) {
  * major:minor is real so tools cross-referencing stat().st_dev find it. `fmt`
  * selects the /proc/<pid>/{mounts,mountinfo,mountstats} rendering (MNT_* above). */
 static void put_mounts(int fd, struct Machine *m, int fmt) {
-    const char *fstype = rootfs_fstype(m);
+    const char *fstype = host_fstype(m->rootfs[0] ? m->rootfs : "/");
     unsigned maj = 0, min = 0;
     struct stat st;
     if (stat(m->rootfs[0] ? m->rootfs : "/", &st) == 0) {
@@ -232,7 +241,7 @@ static void put_mounts(int fd, struct Machine *m, int fmt) {
             const char *o = bro ? "ro,relatime" : "rw,relatime";
             dprintf(fd, "%zu 1 %u:%u / %s %s - %s %s %s\n",
                     np + 2 + (size_t)i, bmaj, bmin, bg, o,
-                    fstype, bh, bro ? "ro" : "rw");
+                    host_fstype(bh), bh, bro ? "ro" : "rw");
         }
     } else if (fmt == MNT_MOUNTSTATS) {
         /* mountstats: a device line per mount (no NFS per-op stats, since these
@@ -248,7 +257,7 @@ static void put_mounts(int fd, struct Machine *m, int fmt) {
             char bg[PATH_MAX], bh[PATH_MAX], bv[PATH_MAX];
             if (!bind_get(i, bg, bh, NULL)) continue;
             if (!mnt_view(m, bg, bv)) continue;
-            dprintf(fd, "device %s mounted on %s with fstype %s\n", bh, bv, fstype);
+            dprintf(fd, "device %s mounted on %s with fstype %s\n", bh, bv, host_fstype(bh));
         }
     } else {
         dprintf(fd, "/dev/root / %s rw,relatime 0 0\n", fstype);
@@ -263,7 +272,7 @@ static void put_mounts(int fd, struct Machine *m, int fmt) {
             if (!bind_get(i, bg, bh, &bro)) continue;
             if (!mnt_view(m, bg, bv)) continue;
             dprintf(fd, "%s %s %s %s 0 0\n", bh, bv,
-                    fstype, bro ? "ro,relatime" : "rw,relatime");
+                    host_fstype(bh), bro ? "ro,relatime" : "rw,relatime");
         }
     }
 }

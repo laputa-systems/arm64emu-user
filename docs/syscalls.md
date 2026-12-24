@@ -84,6 +84,10 @@ is not the oracle for most, so the expected block is a native run's):
   `SS_AUTODISARM` on top, anything else `EINVAL` (`docs/signals-and-processes.md`
   has the rest of `sigaltstack`, `SS_AUTODISARM` included;
   `tests/fixtures/altstackflags.c`).
+- `statx` answers the mount a followed `/proc/<pid>/fd/<n>` link leads to, not
+  `/proc`'s. A pipe, a socket or a memfd is on a mount of the kernel's own; its
+  ID is the host's with bit 30 set, so that it matches no row of the guest's
+  table (`tests/fixtures/mntfd.c`).
 - The rest of the path family judges its flags the same way, before the name
   is read or looked up and so before any effect: `newfstatat` takes
   `AT_SYMLINK_NOFOLLOW`/`AT_NO_AUTOMOUNT`/`AT_EMPTY_PATH` and the

@@ -4261,6 +4261,17 @@ static void mfd_statx_fixup(struct Machine *m, int fd, u8 *buf) {
     memcpy(buf + 28, &v16, 2);
 }
 
+/* Whose mount an open descriptor of ours is on, as a guest path: "" when it is
+ * on none the guest's table lists (a pipe, a socket, a memfd). */
+static void fd_mount_canon(CPU *c, int fd, char *canon) {
+    if (procfs_fd_synth(c->m, fd))
+        strcpy(canon, "/proc");   /* a memfd on the host, a proc file to the guest */
+    else if (mfd_resolve(c, fd, NULL, NULL, NULL) >= 0 ||
+             dirfd_guest_path(c->m, fd, canon) < 0 || canon[0] != '/' ||
+             !strncmp(canon, "/memfd:", 7))
+        canon[0] = 0;
+}
+
 SYSDEF(statx) {
     /* struct statx is a fixed-layout kernel ABI (same on all arches). */
     char gpath[PATH_MAX];
@@ -4285,10 +4296,8 @@ SYSDEF(statx) {
         if ((int)(s32)a0 == G_AT_FDCWD) {
             int gone = 0;
             cwd_current(c->m, mcanon, &gone);
-        } else if (procfs_fd_synth(c->m, (int)(s32)a0)) {
-            strcpy(mcanon, "/proc");   /* a memfd on the host, a proc file to the guest */
-        } else if (dirfd_guest_path(c->m, (int)(s32)a0, mcanon) < 0) {
-            mcanon[0] = 0;
+        } else {
+            fd_mount_canon(c, (int)(s32)a0, mcanon);
         }
         r = host_statx((int)(s32)a0, "", AT_EMPTY_PATH, (unsigned)a3, buf);
         if (r < 0 && errno == ENOSYS) {
@@ -4303,6 +4312,14 @@ SYSDEF(statx) {
         int rr = path_resolve(c->m, (int)(s32)a0, gpath, rf, host, canon);
         if (rr < 0) return (u64)(s64)rr;
         strcpy(mcanon, canon);
+        if (!(gf & G_AT_SYMLINK_NOFOLLOW) && proc_fd_link_path(host)) {
+            /* A /proc fd link followed is the file, on the file's mount. */
+            int own = proc_own_fd_path(host);
+            if (own >= 0)
+                fd_mount_canon(c, own, mcanon);
+            else if (path_fd_link_target(c->m, host, mcanon, NULL) != 1)
+                mcanon[0] = 0;
+        }
         PathPin pin;
         if ((rr = path_pin(c->m, canon, host, &pin)) < 0) return (u64)(s64)rr;
         int hf = (pin.pinned || (gf & G_AT_SYMLINK_NOFOLLOW)) ? AT_SYMLINK_NOFOLLOW : 0;
@@ -4337,6 +4354,15 @@ SYSDEF(statx) {
         memcpy(buf, &smask, 4);
         u64 mid = (u64)procfs_mount_id(c->m, mcanon);
         memcpy(buf + 144, &mid, 8);                       /* stx_mnt_id */
+    } else {
+        /* The host's ID of a mount the guest's table does not have, kept clear
+         * of the numbers that table gives out. */
+        u32 smask;
+        u64 mid;
+        memcpy(&smask, buf, 4);
+        memcpy(&mid, buf + 144, 8);
+        if (smask & (G_STATX_MNT_ID | G_STATX_MNT_ID_UNIQUE)) mid |= 1u << 30;
+        memcpy(buf + 144, &mid, 8);
     }
     if (c->m->fake_id) {   /* remap stx_uid (off 20), stx_gid (off 24) */
         u32 u, g;

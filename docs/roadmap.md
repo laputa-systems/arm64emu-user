@@ -195,8 +195,6 @@ personality rather than repaired in the legacy one.
   not enough for the `ifconfig` test that sets addresses, which first creates a
   dummy link in a namespace of its own; and without one the translated call would
   change the host's interface.
-- **Mount table.** Every bind reports the rootfs's file system type, so a bound
-  `/sys` reads as `ext4`. No corpus test depends on it.
 - **A native Crabc test can hang.** `signal_process` hung on arm64 in 3 of the
   15 native results checked, among them run 51304162700 and attempt 1 of run
   51373923076. Its child asserts that no signal is
