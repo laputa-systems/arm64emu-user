@@ -72,65 +72,77 @@ do not match the rootfs, and the three Crabc tests need root or
 
 ##### The full corpus
 
-Run 51445033792 (`b11633c8`) ran every test, not a sample:
+Run 51615284194 (`9fc604f`) ran every test, not a sample:
 
-| Suite | native arm64 | arm64chroot `-j` | Differ |
-|---|---|---|---|
-| XSH, 17,935 tests | 17,571 ok, 106 failed, 258 skipped | 17,389 ok, 179 failed, 2 timed out, 365 skipped | 186 |
-| Crabc, 252 binaries | 3 exit nonzero | 3 exit nonzero | 0 |
+| Suite | native arm64 | arm64chroot `-j` |
+|---|---|---|
+| XSH, 17,935 tests | 17,572 ok, 105 failed, 258 skipped | 17,420 ok, 152 failed, 4 timed out, 359 skipped |
+| Crabc, 786 tests | 778 ok, 3 failed, 5 ignored | 778 ok, 3 failed, 5 ignored |
 
-17,387 XSH tests pass on both sides, 104 fail on both and 258 skip on both. Of
-the 186 that differ, 75 fail and 2 time out where native passes, 107 skip where
-native passes, and 2 pass where native fails. The 77 that do not pass:
+Every difference has a cause in `bench/corpus/baseline-full.txt`, and a full run
+now passes or fails on it ([corpus comparison](corpus.md)). The 113 that do not
+depend on speed:
 
-| Group | Tests |
+| Cause | Tests |
 |---|---|
-| time limits on the hosted runner | 18 |
-| scheduler calls: `sched_setattr`, `sched_getattr` and the policy calls | 13 |
-| the guest's view of mounts, `/proc` and `/dev` | 12 |
-| signals, pipes and wrong results | 8 |
-| unix sockets and ioctls | 7 |
-| CPU affinity, and pid 1 | 5 |
-| errno for a path under `/dev` | 5 |
-| paths deeper than `PATH_MAX` | 4 |
-| limits, I/O priority or signals of another process | 3 |
-| memory or load | 2 |
+| namespaces, which are not created (known limitations); the tests skip | 91 |
+| Landlock, unsupported by design; the tests skip | 7 |
+| paths deeper than `PATH_MAX` | 5 |
+| `mountpoint --show` needs `statmount`, which the advertised 6.1 kernel lacks | 3 |
+| no pid 1, because a guest sees only guest processes | 2 |
+| the guest's own empty kernel log; the first process has no parent; a native test that another one's leftover user fails | 1 each |
+| `/proc/self/exe` of a removed program; `ss` on unix sockets | 1 each |
 
-The 107 skips are namespaces (91), Landlock (7) and other causes (9).
+Another 69 tests are listed as flaky, because the runner's speed decides them.
+Most start one applet, which the emulator compiles from nothing in about 5
+seconds on a hosted runner, against a limit of 1 to 5 seconds. None of them
+hangs: each passed on a faster host, in another run or with its limit raised.
 
-Fixed since, each with a fixture that a native kernel answers the same way:
-`sched_setattr` and `sched_getattr` (`schedattr`), the scheduler policy calls,
-which musl does not implement, a `who` of 0 naming the thread (`prioself`), an
-exec keeping the thread's scheduling state (`execsched`), changing another
-process's limits (`prlimitset`), `setpgid` after an execve (`setpgidexec`) and
-`ENOTDIR` below a device node (`belownode`). The last also explains the one
-test that printed a wrong result: it reads `ENOENT` as "nothing there", and the
-emulator answered that for a path below `/dev/null`. With these fixes 28 of the
-tests above pass in a local run, 25 of the 77 and 3 of the skips. The full
-corpus has not run again.
+The compare step of that run failed for five such tests that were not listed yet.
+With them the baseline accepts it, and it rejects the two full runs before it for
+one test each, both real defects fixed since (`execcloexec`, `startsig`). Each
+of the last three full runs found three to five new speed limits, so expect the
+next one to find some as well.
 
-Not fixed in those groups:
+Run 51486787109, on the merge of the previous round of fixes, had 84 tests that
+failed or timed out where native passes. 54 of them are such speed limits and 10
+are the environment. 20 were emulator defects, of which 14 are fixed. The fixes:
 
-- `taskset -p 1` finds no pid 1, because a guest sees only guest processes.
-- One `install` test expects `/dev` to refuse a new file. In the corpus rootfs
-  the guest's user owns `/dev`.
-- Paths deeper than `PATH_MAX` need a change to the path resolver, which turns
-  every directory descriptor into one guest path string of at most `PATH_MAX`.
+| Fixed | Fixture |
+|---|---|
+| a syscall that `strace` cancels to inject an error | `tests/ptrace/cancelcall.c` |
+| `VmHWM` kept the peak of the image before an `execve` | `exechwm` |
+| a fault signal sent to a process whose main thread blocks it, or while it makes a thread | `syncsigshared`, `startsig` |
+| `ioctl` on a closed descriptor, `BLKRRPART`, `FITRIM`, `SIOCETHTOOL` | `ioctldev` |
+| reads of `/proc/self/mem` | `procmem` |
+| the mount and file system type of a descriptor or a bind | `mntfd` |
+| the name of a unix socket bound to a path | `unixname` |
+| close-on-exec descriptors stayed open while the new image loaded | `execcloexec` |
+
+One more fix, for `F_DUPFD` on a closed descriptor (`fcntlcmd`), lets a test run
+that skipped. The emulated run also binds the host's `/dev` now, as the native
+run does, which fixed five tests.
+
+The syslog flood that seemed to need 2.1 GB was the `VmHWM` defect: the figure
+was the peak of the program before the `execve`. The test now gets as far as its
+rate limit, which a hosted runner is too slow to reach, so it is listed as flaky.
+
+Left open:
+
+- **Paths deeper than `PATH_MAX`** need a change to the path resolver, which
+  turns every directory descriptor into one guest path string of at most
+  `PATH_MAX`. It would have to walk from the descriptor instead.
+- **`/proc/self/exe`** is the path the program was opened by. Once that file is
+  removed or replaced, a kernel still opens the running image and the emulator
+  does not. It would have to hold the image open, and a descriptor of its own
+  would show in the guest's table, whose numbers are the host's.
+- **`ss` on unix sockets** reads `NETLINK_SOCK_DIAG`, whose replies pass through
+  with the host's name for a socket. The names have to be rewritten in each reply,
+  which changes its length, on every receive path.
 
 What counts as a defect here: a wrong result, a crash or growth without a bound,
 and anything that a fleet job needs. A skip because of a refused namespace or
-Landlock is intended ([known limitations](#known-limitations)). The checked
-baseline lists those skips only for every tenth test, so the next full run adds
-the rest to it.
-
-The two tests in the memory group have different causes. The `sort` spinlock
-test ends with status 137 because it sets `ulimit -t 7` itself and needs more
-CPU time than that on a slow runner; its memory stays under 240 MB. The syslog
-flood peaked at 2.1 GB on the hosted runner and at about 150 MB locally, which
-was not explained. Looking for it found real growth without a bound: memory
-given back by a partial `munmap`, `mremap` or `MADV_DONTNEED` stayed resident.
-That is fixed ([memory](memory.md), `tests/fixtures/giveback.c`). Whether it
-was the cause needs a hosted run.
+Landlock is intended ([known limitations](#known-limitations)).
 
 #### Throughput
 
@@ -214,8 +226,9 @@ personality rather than repaired in the legacy one.
 - **Flakes seen once:** `shared-proc: cross-invocation cmdline via broker`
   (run 50790274568) and `ptsioctl (denied tier)` in the clang job (run
   50815431914).
-- **The full corpus is not a standing gate.** It ran once, on `b11633c8` (see
-  "The full corpus" above); CI holds every tenth XSH test to native.
+- **The full corpus is not a standing gate.** It runs by hand against its own
+  baseline (see "The full corpus" above), and its compare step has not passed on
+  a hosted runner yet; CI holds every tenth XSH test to native.
 
 ### Phase 1 measurements
 
@@ -472,9 +485,9 @@ regressions; it is an oracle, not the target architecture.
   rootfs tools, test selection and resources, with declared kernel
   differences), and every difference between the results is reported by kind
   and listed with a cause.
-- Done: the full XSH functional corpus ran, and its gaps are classified under
-  "The full corpus" above. Repeat it on the pinned reference. Native ARM64 release qualification stays
-  separate.
+- Done: the full XSH functional corpus ran, its gaps are classified under "The
+  full corpus" above, and it has a baseline of its own. Repeat it on the pinned
+  reference. Native ARM64 release qualification stays separate.
 - Keep musl-host AMD64 interpreter and JIT CI, native ARM64 oracle CI,
   instruction differential tests and deterministic regressions. Use the
   existing admission control on shared hosts. Pin the repaired C reference
