@@ -68,6 +68,7 @@ SYSDEF(sched_setscheduler); SYSDEF(sched_getscheduler);
 SYSDEF(sched_getaffinity); SYSDEF(sched_setaffinity);
 SYSDEF(sched_get_priority_max); SYSDEF(sched_get_priority_min);
 SYSDEF(sched_rr_get_interval);
+SYSDEF(sched_setattr); SYSDEF(sched_getattr);
 SYSDEF(getrusage); SYSDEF(times); SYSDEF(waitid);
 SYSDEF(process_vm_readv); SYSDEF(process_vm_writev);
 
@@ -284,6 +285,8 @@ static const struct {
     { G_NR_sched_get_priority_max, sys_sched_get_priority_max, "sched_get_priority_max" },
     { G_NR_sched_get_priority_min, sys_sched_get_priority_min, "sched_get_priority_min" },
     { G_NR_sched_rr_get_interval, sys_sched_rr_get_interval, "sched_rr_get_interval" },
+    { G_NR_sched_setattr, sys_sched_setattr, "sched_setattr" },
+    { G_NR_sched_getattr, sys_sched_getattr, "sched_getattr" },
     { G_NR_getrusage, sys_getrusage, "getrusage" },
     { G_NR_times, sys_times, "times" },
 
@@ -474,7 +477,6 @@ static const struct { u16 nr; const char *name; } sysname_extra[] = {
     { G_NR_process_mrelease, "process_mrelease" },
     { G_NR_quotactl, "quotactl" }, { G_NR_reboot, "reboot" },
     { G_NR_restart_syscall, "restart_syscall" }, { G_NR_rseq, "rseq" },
-    { G_NR_sched_getattr, "sched_getattr" }, { G_NR_sched_setattr, "sched_setattr" },
     { G_NR_setdomainname, "setdomainname" }, { G_NR_set_mempolicy, "set_mempolicy" },
     { G_NR_set_mempolicy_home_node, "set_mempolicy_home_node" },
     { G_NR_statmount, "statmount" },
