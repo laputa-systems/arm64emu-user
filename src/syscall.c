@@ -619,6 +619,7 @@ static void syscall_dispatch_impl(CPU *c) {
      * number to -1 to cancel the call — before it runs. Read the register file
      * afterwards so those edits take effect. Gated on a near-always-zero int so
      * the untraced hot path is unchanged. */
+    u64 guest_nr = c->x[8];
     if (UNLIKELY(g_ptrace_syscall_armed)) {
         ptrace_report_syscall(c, 0);
         /* Left the stop because another thread's execve is dismantling this
@@ -686,6 +687,11 @@ static void syscall_dispatch_impl(CPU *c) {
         ret = (u64)scret;   /* filtered out: the call never runs */
     } else if (nr == (u64)-1) {
         ret = c->x[0];   /* tracer cancelled the syscall (nr := -1) */
+    } else if (nr == 0xffff && guest_nr != nr) {
+        /* The same, as strace's fault injection writes it: -1 cut to 16 bits,
+         * which a kernel answers as a number it does not define. The tracer
+         * chose it, so it is no call this emulator lacks. */
+        ret = (u64)(s64)-ENOSYS;
     } else if (fn) {
         /* A handler may block for a long time (read, wait4, futex), and while it
          * does this thread cannot run generated code, so its D-TLB must stop

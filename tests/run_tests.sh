@@ -535,9 +535,10 @@ fi
 # ---- abstract AF_UNIX socket isolation (self-checking; qemu has no rootfs, so
 # it can't model per-rootfs abstract-namespace tagging). By default a guest's
 # abstract name is tagged per rootfs on the host; --share-abstract-sockets
-# leaves it raw. The probe reads host /proc/net/unix in-process (no race). ----
-# The probe reads the host's /proc/net/unix itself, so a host that denies it
-# (Android) makes every answer empty -- nothing to do with the tagging.
+# leaves it raw. The guest sees its own name either way; the host's table, read
+# here while the probe holds the socket, shows the tag. ----
+# A host that denies /proc/net/unix (Android) makes every answer empty --
+# nothing to do with the tagging.
 if [ -x "$ALPINE/bin/busybox" ] && head -c1 /proc/net/unix >/dev/null 2>&1 && \
    "$AGCC" -O2 -static -o tests/fixtures/absprobe.bin tests/fixtures/absprobe.c 2>/dev/null && \
    cp tests/fixtures/absprobe.bin "$ALPINE/tmp/ci_absprobe"; then
@@ -547,7 +548,26 @@ if [ -x "$ALPINE/bin/busybox" ] && head -c1 /proc/net/unix >/dev/null 2>&1 && \
         if [ "$got" = "$expect" ]; then pass=$((pass+1)); echo "PASS absns: $label"
         else fail=$((fail+1)); echo "FAIL absns: $label (want '$expect' got '$got')"; fi
     }
-    check_abs "isolated per rootfs by default" "abstract=tag
+    abs_on_host() {   # abs_on_host <label> <expected> <emu args...>
+        local label="$1" expect="$2" fifo="$ALPINE/tmp/ci_absfifo" out="$ALPINE/tmp/ci_absout"
+        local nm= got=missing n=0; shift 2
+        rm -f "$fifo" "$out"; mkfifo "$fifo" || return
+        "$EMU" "$@" hold <"$fifo" >"$out" 2>/dev/null &
+        exec 8>"$fifo"
+        while [ -z "$nm" ] && [ $n -lt 500 ]; do
+            sleep 0.02; n=$((n+1)); nm=$(head -n1 "$out" 2>/dev/null)
+        done
+        if [ -n "$nm" ] && grep -qaF "@$nm" /proc/net/unix; then got=raw
+        elif [ -n "$nm" ] && grep -qaF "$nm" /proc/net/unix; then got=tag; fi
+        exec 8>&-; wait $!
+        rm -f "$fifo" "$out"
+        if [ "$got" = "$expect" ]; then pass=$((pass+1)); echo "PASS absns: $label"
+        else fail=$((fail+1)); echo "FAIL absns: $label (want '$expect' got '$got')"; fi
+    }
+    abs_on_host "tagged on the host by default" tag "$ALPINE" /tmp/ci_absprobe
+    abs_on_host "untagged on the host via opt-out" raw --share-abstract-sockets \
+        "$ALPINE" /tmp/ci_absprobe
+    check_abs "isolated per rootfs by default" "abstract=raw
 long=ENAMETOOLONG" "$ALPINE" /tmp/ci_absprobe
     check_abs "shared via opt-out flag"        "abstract=raw
 long=bound" --share-abstract-sockets "$ALPINE" /tmp/ci_absprobe
@@ -642,6 +662,8 @@ if [ -x "$ALPINE/bin/busybox" ]; then
     check_bind "ro write blocked"      "blocked"    --bind "$BSRC:/mnt/ro:ro" "$ALPINE" /bin/busybox sh -c 'echo x > /mnt/ro/x 2>/dev/null; test -e /mnt/ro/x && echo created || echo blocked'
     check_bind "ro mkdir blocked"      "blocked"    --bind "$BSRC:/mnt/ro:ro" "$ALPINE" /bin/busybox sh -c 'mkdir /mnt/ro/d 2>/dev/null; test -d /mnt/ro/d && echo created || echo blocked'
     check_bind "mounts row (ro)"       "ro,relatime" --bind "$BSRC:/mnt/ro:ro" "$ALPINE" /bin/busybox sh -c 'awk "\$2==\"/mnt/ro\"{print \$4}" /proc/mounts'
+    check_bind "mounts row (type)"     "proc"        --bind "/proc:/mnt/ro" "$ALPINE" /bin/busybox sh -c 'awk "\$2==\"/mnt/ro\"{print \$3}" /proc/mounts'
+    check_bind "mountinfo row (type)"  "proc"        --bind "/proc:/mnt/ro" "$ALPINE" /bin/busybox sh -c 'awk "\$5==\"/mnt/ro\"{print \$8}" /proc/self/mountinfo'
     # Virtual mount point shows up in its parent's listing (getdents synthesis).
     # The point must be a child of a *listable* directory, so bind at /hostdir
     # (child of "/") rather than the /mnt/x above (/mnt is absent in the rootfs).
@@ -2121,7 +2143,7 @@ fi
 if [ -n "$AGCC" ]; then
     if "$AGCC" -static -O2 -o tests/fixtures/fcntlcmd.bin \
             tests/fixtures/fcntlcmd.c 2>/dev/null; then
-        expect=$'unknown=EINVAL\nunknown-hi=EINVAL\nrw_hint=translated\nsetown-host=ESRCH\nsetown-self=ok\ngetown=1\nsetown_ex-host=ESRCH\nsetown_ex-self=ok\nsetown-pgrp-initial=as-expected\nsetown-pgrp-own=ok\nsetown-pgrp-guest=ok\nsetsig=ok\ngetsig=32\nsetsig0=ok\ngetsig0=0\nsetsig-bad=EINVAL\npipesz=1\ngetlease=ok\ndone'
+        expect=$'unknown=EINVAL\nunknown-hi=EINVAL\nrw_hint=translated\nsetown-host=ESRCH\nsetown-self=ok\ngetown=1\nsetown_ex-host=ESRCH\nsetown_ex-self=ok\nsetown-pgrp-initial=as-expected\nsetown-pgrp-own=ok\nsetown-pgrp-guest=ok\nsetsig=ok\ngetsig=32\nsetsig0=ok\ngetsig0=0\nsetsig-bad=EINVAL\npipesz=1\ngetlease=ok\ndupfd-closed=EBADF\ndupfd-closed-negative=EBADF\ndupfd-floor=EINVAL\ndone'
         got=$(timeout -k 5 120 "$EMU" / tests/fixtures/fcntlcmd.bin $$ 2>/dev/null)
         if [ "$got" = "$expect" ]; then pass=$((pass+1)); echo "PASS fixture: fcntlcmd"
         else
@@ -2994,6 +3016,25 @@ check_fixture execsched $'after: cpus=1 first=1 policy=3 nice=15 ioprio=2/6'
 # setpgid on a child: EACCES once it has execed, EPERM in another session,
 # EINVAL for a negative group before either.
 check_fixture setpgidexec $'fork: ready=1 into ours=0 its own=0 no such group=-1 negative=-22\nfork: leads its group=1\nfork: reaped=-3\nexec: ready=1 into ours=-13 its own=-13 no such group=-13 negative=-22\nexec: leads its group=1\nexec: reaped=-3\nsession: ready=1 into ours=-1 its own=-1 no such group=-1 negative=-22\nsession: leads its group=1\nsession: reaped=-3'
+# A close-on-exec descriptor is closed by the time a vfork parent runs again.
+check_fixture execcloexec $'no reader once vfork returned: 50 of 50\nimages run: 50 of 50'
+# The peak resident set is the image's, for a reader of another process's
+# status: an execve starts it again.
+check_fixture exechwm $'own peak covers what it touched: 1\nthe new image\'s peak is its own: 1\nreaped: 1'
+# The numbers the host's mask cannot hold, sent to a process whose main thread
+# blocks them: a thread that has one unblocked takes it (signal.c, sync_leave).
+check_fixture syncsigshared $'11: default=killed:11 handler=exit:0 late=exit:0 sigtimedwait=exit:0\n7: default=killed:7 handler=exit:0 late=exit:0 sigtimedwait=exit:0\n4: default=killed:4 handler=exit:0 late=exit:0 sigtimedwait=exit:0\n8: default=killed:8 handler=exit:0 late=exit:0 sigtimedwait=exit:0\n5: default=killed:5 handler=exit:0 late=exit:0 sigtimedwait=exit:0\n31: default=killed:31 handler=exit:0 late=exit:0 sigtimedwait=exit:0'
+# ...and one sent while a thread is starting is not lost with that thread.
+check_fixture startsig $'SIGTERM lost: 0\nSIGBUS lost: 0'
+# The descriptor is judged before the command; BLKRRPART and FITRIM reach the
+# file, SIOCETHTOOL's fixed-size commands the interface.
+check_fixture ioctldev $'SG_IO, not open: errno=9\nunknown command, not open: errno=9\nFITRIM on procfs: errno=25\nFITRIM, not open: errno=9\nBLKRRPART on a file: errno=25\nBLKRRPART on a directory: errno=25\nGLINK lo: ok 0\nGLINK lo: cmd=10 data=1\nGLINK, no such interface: errno=19\nGLINK, no such interface: data=77\nGLINK, bad pointer: errno=14\nSIOCETHTOOL, bad ifreq: errno=14\nSIOCETHTOOL on a file: errno=25\nSIOCETHTOOL, not open: errno=9'
+# /proc/self/mem, read: the guest's own memory.
+check_fixture procmem $'open: 0\nregular file of size 0: 1\nread at 0: errno=5\nread of nothing at 0: 0\npread a page: 4096\nthe page\'s bytes: 1\npread into the hole: 8092\nthe bytes before it: 1\npread of the hole: errno=5\nlseek: 1\nread: 200\nacross the page: 1\nmoved the offset: 4200\nreadv: 13\nits two halves: 1\na dup sees the memory now: 1\nwrite to a read-only one: errno=9\nbad buffer: errno=14'
+# The mount a descriptor's /proc link leads to.
+check_fixture mntfd $'pipe: same by link=1 listed=0 the link itself on /proc=1\nsocket: same by link=1 listed=0 the link itself on /proc=1\nmemfd: same by link=1 listed=0 the link itself on /proc=1\ndirectory: same by link=1 listed=1 the link itself on /proc=1\nproc file: same by link=1 listed=1 the link itself on /proc=1\ndirectory is on the root\'s: 1'
+# A socket's name, as its owner reads it back.
+check_fixture unixname $'path: bound=1 getsockname=1 table=1 dup=1 connected=1 getpeername=1 accepted=1 client=1\npath: number reused=1 its name=1 the dup\'s=1\npath: after fork and exec=1\nrelative path: bound=1 getsockname=1 table=1 dup=1 connected=1 getpeername=1 accepted=1 client=1\nrelative path: number reused=1 its name=1 the dup\'s=1\nrelative path: after fork and exec=1\nabstract: bound=1 getsockname=1 table=1 dup=1 connected=1 getpeername=1 accepted=1 client=1\nabstract: number reused=1 its name=1 the dup\'s=1\nabstract: after fork and exec=1'
 # A path below a device node is ENOTDIR from every call that takes one. The
 # rootfs here is the host's /, which has the node; the same fixture runs
 # against a rootfs with an empty /dev beside the other $ALPINE cases.

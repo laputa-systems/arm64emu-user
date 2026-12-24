@@ -59,7 +59,7 @@ cli main(
     let host: Map[Str] = {PATH: GUEST_PATH}
     let settings = collect { for {key, value} in variables { yield @["-E", f"{key}={value}"] } }
     let report = if strict { ["--strict"] } else { [] }
-    let binds = ["-b", f"{corpus}:{corpus}", "-b", "/sys:/sys"]
+    let binds = ["-b", f"{corpus}:{corpus}", "-b", "/dev:/dev", "-b", "/sys:/sys"]
     let translated = [emulator, "-j", @report, @binds, "-w", f"{cwd}", @settings, f"{rootfs}"]
     unix.exec_env(process.command_argv("prlimit", [@bounded, @translated, @command]), host)
   }

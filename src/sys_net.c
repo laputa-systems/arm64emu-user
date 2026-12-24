@@ -242,6 +242,119 @@ static void unix_path_out(CPU *c, struct sockaddr_storage *ss, socklen_t *sl) {
     *sl = (socklen_t)(poff + pl + 1);
 }
 
+/* ---- the name a pathname socket was given ----
+ *
+ * The host's name for a socket unix_path_in bound or connected is the pinned
+ * spelling, /proc/self/fd/<n>/<base>, which says nothing once <n> is closed: a
+ * guest that asked getsockname for the address it had just bound was told that.
+ * So the guest's own spelling, which is what a kernel hands back, is kept by
+ * descriptor number, as the other classes tracked by number are (sys.h,
+ * fd_track_dup / fd_track_close); the socket's inode tells a number that was
+ * reused. Under task_lock. A socket named by another process, and one received
+ * over SCM_RIGHTS, keep the host's name. */
+#define UN_PATH_MAX sizeof(((struct sockaddr_un *)0)->sun_path)
+typedef struct {
+    int fd;
+    u64 ino;
+    char name[2][UN_PATH_MAX + 1];   /* "" = none */
+} UnFd;
+enum { UN_LOCAL, UN_PEER };
+static UnFd *un_fds;
+static int un_n, un_cap;
+
+static UnFd *un_find(int fd) {   /* under task_lock */
+    for (int i = 0; i < un_n; i++) if (un_fds[i].fd == fd) return &un_fds[i];
+    return NULL;
+}
+
+void unsock_unmark_fd(int fd) {
+    if (!__atomic_load_n(&un_n, __ATOMIC_RELAXED)) return;
+    task_lock();
+    UnFd *e = un_find(fd);
+    if (e) *e = un_fds[--un_n];
+    task_unlock();
+}
+
+static void un_note(int fd, int which, const char *name) {
+    struct stat st;
+    if (!name[0] && !__atomic_load_n(&un_n, __ATOMIC_RELAXED)) return;
+    if (fstat(fd, &st) != 0) return;
+    task_lock();
+    UnFd *e = un_find(fd);
+    if (!e && name[0]) {
+        UnFd *t = fd_table_room(un_fds, un_n, &un_cap, sizeof *t);
+        if (t) {
+            un_fds = t;
+            e = &un_fds[un_n++];
+            memset(e, 0, sizeof *e);
+            e->fd = fd;
+        }
+    }
+    if (e) {
+        if (e->ino != (u64)st.st_ino) memset(e->name, 0, sizeof e->name);
+        e->ino = (u64)st.st_ino;
+        snprintf(e->name[which], sizeof e->name[which], "%s", name);
+    }
+    task_unlock();
+}
+
+static void un_name(int fd, int which, char *out) {
+    struct stat st;
+    out[0] = 0;
+    if (!__atomic_load_n(&un_n, __ATOMIC_RELAXED) || fstat(fd, &st) != 0) return;
+    task_lock();
+    const UnFd *e = un_find(fd);
+    if (e && e->ino == (u64)st.st_ino) strcpy(out, e->name[which]);
+    task_unlock();
+}
+
+int unsock_name_of(u64 ino, char *out, size_t cap) {
+    out[0] = 0;
+    task_lock();
+    for (int i = 0; i < un_n && !out[0]; i++)
+        if (un_fds[i].ino == ino) snprintf(out, cap, "%s", un_fds[i].name[UN_LOCAL]);
+    task_unlock();
+    return out[0] != 0;
+}
+
+void unsock_track_dup(int oldfd, int newfd) {
+    char name[UN_PATH_MAX + 1];
+    if (oldfd == newfd) return;
+    unsock_unmark_fd(newfd);
+    for (int w = UN_LOCAL; w <= UN_PEER; w++) {
+        un_name(oldfd, w, name);
+        if (name[0]) un_note(newfd, w, name);
+    }
+}
+
+/* The pathname in a guest's AF_UNIX address, "" for any other address. */
+static void un_guest_path(const struct sockaddr_storage *ss, socklen_t sl, char *out) {
+    const struct sockaddr_un *un = (const struct sockaddr_un *)ss;
+    const size_t poff = offsetof(struct sockaddr_un, sun_path);
+    size_t n = 0;
+    if ((size_t)sl > poff && ss->ss_family == AF_UNIX) {
+        n = strnlen(un->sun_path, (size_t)sl - poff < UN_PATH_MAX ? (size_t)sl - poff : UN_PATH_MAX);
+        memcpy(out, un->sun_path, n);
+    }
+    out[n] = 0;
+}
+
+/* Put the kept name in place of the pinned one the host reports. */
+static int un_name_out(int fd, int which, struct sockaddr_storage *ss, socklen_t *sl) {
+    struct sockaddr_un *un = (struct sockaddr_un *)ss;
+    const size_t poff = offsetof(struct sockaddr_un, sun_path);
+    char name[UN_PATH_MAX + 1];
+    if ((size_t)*sl <= poff || ss->ss_family != AF_UNIX ||
+        strncmp(un->sun_path, "/proc/self/fd/", 14))
+        return 0;
+    un_name(fd, which, name);
+    size_t n = strlen(name);
+    if (!n) return 0;
+    memcpy(un->sun_path, name, n + 1);
+    *sl = (socklen_t)(poff + n + 1);
+    return 1;
+}
+
 SYSDEF(bind) {
     /* Fake netlink socket: silent success. The stand-in is already bound to a
      * name of the emulator's own choosing (sys_netlink.c gives it one so it can
@@ -251,8 +364,11 @@ SYSDEF(bind) {
     socklen_t sl;
     int dfd, r = addr_in(c, a1, (u32)a2, &ss, &sl);
     if (r < 0) return (u64)(s64)r;
+    char name[UN_PATH_MAX + 1];
+    un_guest_path(&ss, sl, name);
     if ((r = unix_path_in(c, &ss, &sl, 0, &dfd)) < 0) return (u64)(s64)r;
     u64 ret = bind((int)a0, (struct sockaddr *)&ss, sl) < 0 ? host_err() : 0;
+    if (!ret && dfd >= 0) un_note((int)a0, UN_LOCAL, name);
     fdheld_close(dfd);   /* the pin's parent (unix_path_in) */
     return ret;
 }
@@ -266,8 +382,11 @@ SYSDEF(connect) {
     socklen_t sl;
     int dfd, r = addr_in(c, a1, (u32)a2, &ss, &sl);
     if (r < 0) return (u64)(s64)r;
+    char name[UN_PATH_MAX + 1];
+    un_guest_path(&ss, sl, name);
     if ((r = unix_path_in(c, &ss, &sl, 1, &dfd)) < 0) return (u64)(s64)r;
     u64 ret = connect((int)a0, (struct sockaddr *)&ss, sl) < 0 ? host_err() : 0;
+    if (!ret) un_note((int)a0, UN_PEER, dfd >= 0 ? name : "");
     fdheld_close(dfd);   /* the pin's parent (unix_path_in) */
     return ret;
 }
@@ -323,6 +442,13 @@ static u64 addr_out(CPU *c, u64 addr_va, u64 len_va, struct sockaddr_storage *ss
     return (u64)(s64)sock_addr_out(c, addr_va, len_va, ss, sl, addr_optional);
 }
 
+/* An accepted socket has its listener's name (unix_stream_connect). */
+static void un_accepted(int listener, int fd) {
+    char name[UN_PATH_MAX + 1];
+    un_name(listener, UN_LOCAL, name);
+    un_note(fd, UN_LOCAL, name);
+}
+
 SYSDEF(accept) {
     struct sockaddr_storage ss;
     socklen_t sl = sizeof ss;
@@ -331,6 +457,7 @@ SYSDEF(accept) {
     if (!fd_within_limit(c, fd)) return (u64)(s64)-EMFILE;
     u64 e = addr_out(c, a1, a2, &ss, sl, 1);
     if ((s64)e < 0) { close(fd); return e; }
+    un_accepted((int)a0, fd);
     return (u64)fd;
 }
 
@@ -342,6 +469,7 @@ SYSDEF(accept4) {
     if (!fd_within_limit(c, fd)) return (u64)(s64)-EMFILE;
     u64 e = addr_out(c, a1, a2, &ss, sl, 1);
     if ((s64)e < 0) { close(fd); return e; }
+    un_accepted((int)a0, fd);
     return (u64)fd;
 }
 
@@ -350,6 +478,8 @@ SYSDEF(getsockname) {
     struct sockaddr_storage ss;
     socklen_t sl = sizeof ss;
     if (getsockname((int)a0, (struct sockaddr *)&ss, &sl) < 0) return host_err();
+    if (un_name_out((int)a0, UN_LOCAL, &ss, &sl))
+        return (u64)(s64)sock_addr_out(c, a1, a2, &ss, sl, 0);
     return addr_out(c, a1, a2, &ss, sl, 0);
 }
 
@@ -358,6 +488,8 @@ SYSDEF(getpeername) {
     struct sockaddr_storage ss;
     socklen_t sl = sizeof ss;
     if (getpeername((int)a0, (struct sockaddr *)&ss, &sl) < 0) return host_err();
+    if (un_name_out((int)a0, UN_PEER, &ss, &sl))
+        return (u64)(s64)sock_addr_out(c, a1, a2, &ss, sl, 0);
     return addr_out(c, a1, a2, &ss, sl, 0);
 }
 

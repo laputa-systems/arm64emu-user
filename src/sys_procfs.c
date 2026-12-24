@@ -65,7 +65,8 @@ enum {
     PF_LOADAVG, PF_UPTIME, PF_VERSION, PF_STAT,
     PF_ENVIRON, PF_MOUNTSTATS, PF_AUXV,
     PF_OVERFLOWID, PF_STATUS, PF_LIMITS, PF_STATM, PF_PIDSTAT, PF_CPUINFO,
-    PF_LOCKS, PF_PERS, PF_SYSCALL,
+    PF_LOCKS, PF_NETUNIX, PF_PERS, PF_SYSCALL,
+    PF_MEM,        /* read by sys_file.c's procmem_read; the memfd is its offset */
     PF_SNAPSHOT,   /* an open-time snapshot with no refresh of its own */
 };
 
@@ -115,8 +116,9 @@ static const char *self_tail(const char *canon) {
     return proc_self_tail(canon);
 }
 
-/* Guest fstype of the rootfs: host statfs magic -> name, "ext4" fallback. */
-static const char *rootfs_fstype(const struct Machine *m) {
+/* Guest fstype of a mounted host directory: statfs magic -> name, "ext4"
+ * fallback. (devtmpfs answers tmpfs's magic.) */
+static const char *host_fstype(const char *host) {
     static const struct { long magic; const char *name; } tab[] = {
         { 0xEF53,       "ext4"    },
         { 0x9123683E,   "btrfs"   },
@@ -126,9 +128,17 @@ static const char *rootfs_fstype(const struct Machine *m) {
         { 0x794C7630,   "overlay" },
         { 0x65735546,   "fuse"    },
         { 0x4D44,       "vfat"    },
+        { 0x01021997,   "9p"      },
+        { 0x73717368,   "squashfs" },
+        { 0x858458F6,   "ramfs"   },
+        { 0x9FA0,       "proc"    },
+        { 0x62656572,   "sysfs"   },
+        { 0x1CD1,       "devpts"  },
+        { 0x19800202,   "mqueue"  },
+        { 0x63677270,   "cgroup2" },
     };
     struct statfs sf;
-    if (statfs(m->rootfs[0] ? m->rootfs : "/", &sf) == 0)
+    if (statfs(host, &sf) == 0)
         for (size_t i = 0; i < sizeof tab / sizeof tab[0]; i++)
             if ((long)sf.f_type == tab[i].magic) return tab[i].name;
     return "ext4";
@@ -189,7 +199,7 @@ int procfs_mount_id(struct Machine *m, const char *canon) {
  * major:minor is real so tools cross-referencing stat().st_dev find it. `fmt`
  * selects the /proc/<pid>/{mounts,mountinfo,mountstats} rendering (MNT_* above). */
 static void put_mounts(int fd, struct Machine *m, int fmt) {
-    const char *fstype = rootfs_fstype(m);
+    const char *fstype = host_fstype(m->rootfs[0] ? m->rootfs : "/");
     unsigned maj = 0, min = 0;
     struct stat st;
     if (stat(m->rootfs[0] ? m->rootfs : "/", &st) == 0) {
@@ -231,7 +241,7 @@ static void put_mounts(int fd, struct Machine *m, int fmt) {
             const char *o = bro ? "ro,relatime" : "rw,relatime";
             dprintf(fd, "%zu 1 %u:%u / %s %s - %s %s %s\n",
                     np + 2 + (size_t)i, bmaj, bmin, bg, o,
-                    fstype, bh, bro ? "ro" : "rw");
+                    host_fstype(bh), bh, bro ? "ro" : "rw");
         }
     } else if (fmt == MNT_MOUNTSTATS) {
         /* mountstats: a device line per mount (no NFS per-op stats, since these
@@ -247,7 +257,7 @@ static void put_mounts(int fd, struct Machine *m, int fmt) {
             char bg[PATH_MAX], bh[PATH_MAX], bv[PATH_MAX];
             if (!bind_get(i, bg, bh, NULL)) continue;
             if (!mnt_view(m, bg, bv)) continue;
-            dprintf(fd, "device %s mounted on %s with fstype %s\n", bh, bv, fstype);
+            dprintf(fd, "device %s mounted on %s with fstype %s\n", bh, bv, host_fstype(bh));
         }
     } else {
         dprintf(fd, "/dev/root / %s rw,relatime 0 0\n", fstype);
@@ -262,7 +272,7 @@ static void put_mounts(int fd, struct Machine *m, int fmt) {
             if (!bind_get(i, bg, bh, &bro)) continue;
             if (!mnt_view(m, bg, bv)) continue;
             dprintf(fd, "%s %s %s %s 0 0\n", bh, bv,
-                    fstype, bro ? "ro,relatime" : "rw,relatime");
+                    host_fstype(bh), bro ? "ro,relatime" : "rw,relatime");
         }
     }
 }
@@ -462,21 +472,11 @@ static int put_locks_line(int fd, const char *ln, size_t len, int *hidden) {
     return 1;
 }
 
-/* /proc/locks. The host's file lists every record lock on the machine with
- * its holder's host pid, and passed through it named host processes the guest
- * is shown nowhere else -- kill(2), /proc and F_GETLK all hide them. What a
- * kernel shows a caller in a pid namespace is the rule (locks_show,
- * lock_get_status): a lock whose owner the caller cannot see is left out
- * together with the requests queued behind it, a queued request whose owner
- * the caller cannot see is shown with pid 0, and the numbering keeps its
- * gaps, since the iterator counts the hidden entries too. Each line keeps its
- * own bytes apart from the pid field, so the fixed-width layout that
- * lslocks(8) and its kind parse survives. Returns 0, or -1 when the host's
- * file cannot be opened (the caller lets the host answer that itself: nothing
- * is disclosed by an open the host refuses). */
-static int put_locks(int fd) {
+/* A host /proc table, whole: malloc'd, its length in *len. -1 when the host
+ * refuses the open; 0 with *out NULL when out of memory. */
+static int host_table(const char *path, char **out, size_t *len) {
     fdwin_enter();   /* the host file's fd is ours, briefly (machine.h) */
-    int hfd = open("/proc/locks", O_RDONLY | O_CLOEXEC);
+    int hfd = open(path, O_RDONLY | O_CLOEXEC);
     if (hfd < 0) { fdwin_leave(); return -1; }
     size_t cap = 16384, n = 0;
     char *buf = malloc(cap);
@@ -493,6 +493,63 @@ static int put_locks(int fd) {
     }
     close(hfd);
     fdwin_leave();
+    *out = buf;
+    *len = n;
+    return 0;
+}
+
+/* /proc/net/unix, the host's, with the guest's sockets under the names the
+ * guest gave them: an abstract one without the rootfs tag, one bound to a path
+ * without the pinned spelling (sys_net.c). */
+static int put_net_unix(int fd, struct Machine *m) {
+    char *buf;
+    size_t n;
+    if (host_table("/proc/net/unix", &buf, &n) < 0) return -1;
+    if (!buf) return 0;                    /* out of memory: an empty view */
+    for (size_t i = 0; i < n; ) {
+        char *ln = buf + i, *nl = memchr(ln, '\n', n - i);
+        size_t len = nl ? (size_t)(nl - ln) : n - i, at = 0;
+        i += len + 1;
+        u64 ino = 0;
+        /* Num RefCount Protocol Flags Type St Inode Path */
+        for (int f = 0; f < 7; f++) {
+            while (at < len && ln[at] == ' ') at++;
+            if (f == 6) ino = strtoull(ln + at, NULL, 10);
+            while (at < len && ln[at] != ' ') at++;
+        }
+        size_t name = at + 1, T = m->abs_tag_len;
+        char own[128];
+        if (name < len && ln[name] == '@' && !m->share_abstract && T &&
+            len - name > T && !memcmp(ln + name + 1, m->abs_tag, T))
+            dprintf(fd, "%.*s", (int)(name + 1), ln), at = name + 1 + T;
+        else if (name < len && ln[name] == '/' && unsock_name_of(ino, own, sizeof own))
+            dprintf(fd, "%.*s%s", (int)name, ln, own), at = len;
+        else
+            at = 0;
+        ssize_t w = write(fd, ln + at, len - at);
+        w = write(fd, "\n", 1);
+        (void)w;
+    }
+    free(buf);
+    return 0;
+}
+
+/* /proc/locks. The host's file lists every record lock on the machine with
+ * its holder's host pid, and passed through it named host processes the guest
+ * is shown nowhere else -- kill(2), /proc and F_GETLK all hide them. What a
+ * kernel shows a caller in a pid namespace is the rule (locks_show,
+ * lock_get_status): a lock whose owner the caller cannot see is left out
+ * together with the requests queued behind it, a queued request whose owner
+ * the caller cannot see is shown with pid 0, and the numbering keeps its
+ * gaps, since the iterator counts the hidden entries too. Each line keeps its
+ * own bytes apart from the pid field, so the fixed-width layout that
+ * lslocks(8) and its kind parse survives. Returns 0, or -1 when the host's
+ * file cannot be opened (the caller lets the host answer that itself: nothing
+ * is disclosed by an open the host refuses). */
+static int put_locks(int fd) {
+    char *buf;
+    size_t n;
+    if (host_table("/proc/locks", &buf, &n) < 0) return -1;
     if (!buf) return 0;                    /* out of memory: an empty view */
     int hidden = 0;
     for (size_t i = 0; i < n; ) {
@@ -836,7 +893,7 @@ static int pf_hand(struct Machine *m, int fd, int kind, s32 pid, int self,
 static int pf_refreshes(int kind) {
     switch (kind) {
     case PF_LOADAVG: case PF_UPTIME: case PF_STAT: case PF_LIMITS: case PF_LOCKS:
-    case PF_STATUS: case PF_STATM: case PF_PIDSTAT: case PF_PERS: case PF_SYSCALL:
+    case PF_NETUNIX: case PF_STATUS: case PF_STATM: case PF_PIDSTAT: case PF_PERS: case PF_SYSCALL:
         return 1;
     default:
         return 0;
@@ -868,6 +925,16 @@ int procfs_fd_synth(struct Machine *m, int fd) {
     return i >= 0;
 }
 
+int procfs_mem_fd(struct Machine *m, int fd, s32 *owner) {
+    if (!m->pf_fds_count) return 0;   /* unlocked fast path; benign race */
+    EMU_LOCK(&pf_lock, EMU_LK_PF);
+    int i = pf_find_locked(m, fd);
+    int hit = i >= 0 && m->pf_fds[i].kind == PF_MEM;
+    if (hit) *owner = m->pf_fds[i].pid;
+    EMU_UNLOCK(&pf_lock, EMU_LK_PF);
+    return hit;
+}
+
 int procfs_mmap_denied(struct Machine *m, int fd, int shared, int prot_write) {
     if (!m->pf_fds_count) return 0;   /* unlocked fast path; benign race */
     int e = 0;
@@ -878,7 +945,7 @@ int procfs_mmap_denied(struct Machine *m, int fd, int shared, int prot_write) {
             e = EACCES;   /* the mode, before the file is asked anything */
         else switch (m->pf_fds[i].kind) {
         case PF_LOADAVG: case PF_UPTIME: case PF_VERSION: case PF_CPUINFO:
-        case PF_STAT: case PF_OVERFLOWID: case PF_LOCKS:
+        case PF_STAT: case PF_OVERFLOWID: case PF_LOCKS: case PF_NETUNIX:
             e = EIO;      /* proc_create'd: proc_reg_mmap with no proc_mmap */
             break;
         default:
@@ -1081,6 +1148,7 @@ int procfs_pre_read(CPU *c, int fd, s64 off, s64 *ret) {
         break;
     }
     case PF_LOCKS:   put_locks(fd);     break;   /* locks come and go */
+    case PF_NETUNIX: put_net_unix(fd, m); break;
     /* The rewritten lines (TracerPid, Seccomp, the signal masks) change over a
      * process's life, so a re-read must go back to the host file. The tid the
      * open resolved names it directly -- /proc/<tid> works for a non-leader
@@ -2108,16 +2176,16 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret) {
         /* This process's; another guest's is answered above, from what it
          * published in the registry. */
         else if (!strcmp(tail, "limits"))     kind = PF_LIMITS;
+        else if (!strcmp(tail, "mem"))        kind = PF_MEM;
+        else if (!strcmp(tail, "net/unix"))   kind = PF_NETUNIX;
         /* The address-space files of THIS process. The deny above covered only
          * another guest's, and everything under /proc that is not synthesized
-         * passes through -- so open("/proc/self/mem") handed the guest a
-         * read-write descriptor onto the emulator's own host address space, and
-         * /proc/self/map_files/ handed out host descriptors for everything the
-         * emulator has mapped. Neither is a leak of information the emulator
-         * could have answered differently: there is no guest answer at all for
-         * them, which is exactly why the same refusal is right here. "maps" is
-         * on that list too and never reaches this line -- it is synthesized
-         * above, from the guest address space, which is the whole point. */
+         * passes through -- so /proc/self/map_files/ handed out host descriptors
+         * for everything the emulator has mapped. That is no leak of
+         * information the emulator could have answered differently: there is no
+         * guest answer at all for them, which is exactly why the same refusal
+         * is right here. "maps" and "mem" are on that list too and never reach
+         * this line -- they are served from the guest address space. */
         else if (proc_addrspace_leaf(tail)) { *ret = -EACCES; return 1; }
         else return 0;
     } else if (!strcmp(canon, "/proc/mounts")) {
@@ -2140,8 +2208,15 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret) {
         kind = PF_OVERFLOWID;
     } else if (!strcmp(canon, "/proc/locks")) {
         kind = PF_LOCKS;   /* the host's, minus the holders the guest cannot see */
+    } else if (!strcmp(canon, "/proc/net/unix")) {
+        kind = PF_NETUNIX;
     } else {
         return 0;
+    }
+    if (kind == PF_MEM && (gflags & O_ACCMODE) != O_RDONLY) {
+        *ret = (s64)emu_unsupported(c, "open for writing of /proc/self/mem, flags",
+                                    (u64)(unsigned)gflags, NULL, -EACCES);
+        return 1;
     }
     if ((gflags & O_ACCMODE) != O_RDONLY) { *ret = -EACCES; return 1; }
     if (gflags & G_O_DIRECTORY)           { *ret = -ENOTDIR; return 1; }
@@ -2189,6 +2264,9 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret) {
          * refuses is left to the host, which discloses nothing that way. */
         if (put_locks(fd) < 0) { fdheld_close(fd); return 0; }
         break;
+    case PF_NETUNIX:
+        if (put_net_unix(fd, m) < 0) { fdheld_close(fd); return 0; }
+        break;
     case PF_LIMITS: {
         GRlimit tab[G_RLIM_NLIMITS];
         limits_table(m, 0, 1, tab);
@@ -2199,7 +2277,7 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret) {
     (void)wr;   /* memfd write: no short/failed writes short of ENOMEM */
     /* Time-varying (refreshed on a rewind) or a snapshot: tracked alike, to be
      * kept read-only. */
-    return pf_hand(m, fd, kind, 0, 1, gflags, ret);
+    return pf_hand(m, fd, kind, kind == PF_MEM ? (s32)getpid() : 0, 1, gflags, ret);
 }
 
 /* ---- stat / statx / access of a synthesized name ----
@@ -2224,6 +2302,8 @@ static mode_t synth_mode(int kind) {
     switch (kind) {
     case PF_ENVIRON: case PF_AUXV: case PF_PERS: case PF_MOUNTSTATS: case PF_SYSCALL:
         return 0400;
+    case PF_MEM:
+        return 0600;
     case PF_OVERFLOWID:
         return 0644;
     default:
@@ -2236,7 +2316,7 @@ static mode_t synth_mode(int kind) {
 static int synth_global(int kind, const char *canon) {
     switch (kind) {
     case PF_LOADAVG: case PF_UPTIME: case PF_VERSION: case PF_STAT:
-    case PF_CPUINFO: case PF_OVERFLOWID: case PF_LOCKS:
+    case PF_CPUINFO: case PF_OVERFLOWID: case PF_LOCKS: case PF_NETUNIX:
         return 1;
     case PF_MOUNTS:
         return !strcmp(canon, "/proc/mounts");   /* the link, not self/mounts */

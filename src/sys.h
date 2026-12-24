@@ -390,6 +390,11 @@ int a64_mfdfile(int cloexec);
  * never what it does -- but it is keyed by number and goes the same routes. */
 int  fd_track_dup(struct Machine *m, int oldfd, int newfd);
 void fd_track_close(struct Machine *m, int fd);
+/* The names the guest gave its pathname sockets, by descriptor (sys_net.c), and
+ * by socket inode: 1 with `out` filled when this process knows one. */
+void unsock_track_dup(int oldfd, int newfd);
+void unsock_unmark_fd(int fd);
+int  unsock_name_of(u64 ino, char *out, size_t cap);
 
 /* Room for one more entry in one of those tables -- malloc'd arrays of `esz`-
  * byte entries that fork copies with the heap -- doubling it when full.
@@ -656,6 +661,9 @@ int  procfs_track_dup(struct Machine *m, int oldfd, int newfd);
  * copy_file_range -- is EBADF, as the kernel checks FMODE_WRITE before anything
  * about the file; the memfd behind it would take them. */
 int procfs_fd_synth(struct Machine *m, int fd);
+/* Is fd this process's /proc/self/mem? *owner is the pid that opened it, whose
+ * memory a descriptor inherited through fork still names. */
+int procfs_mem_fd(struct Machine *m, int fd, s32 *owner);
 /* The guest's children's usage (sys_proc.c): RUSAGE_CHILDREN as the guest's
  * own children account for it -- the host's figure less what the emulator's
  * own reaped helpers charged (proctab.c), and the RSS high-water mark tracked

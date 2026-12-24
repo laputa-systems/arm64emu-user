@@ -136,6 +136,9 @@ handing back whatever it grew into. What is sent to the child itself is its own
 from the instant it exists, and a queue emptied after the fork could not tell it
 from the parent's: so the host `fork` runs with every signal blocked
 (`sig_fork_block`), and the child lets them in once the inherited queue is gone.
+A new guest thread starts the same way, and opens its own mask once it is set up:
+one that caught a signal before then could not queue it or give it back, and a
+`SIGBUS` sent as a program made a thread was lost (`tests/fixtures/startsig.c`).
 
 An `execve` keeps the queue, as a kernel keeps what is pending: a signal caught
 since the last boundary, or held there because its number is never blocked on
@@ -715,6 +718,18 @@ again behind the ring's — a real-time signal's instances arrive in the order
 they were sent, and a standard signal keeps the first siginfo, as the kernel's
 coalescing does (`c/sigqdepth`'s flood is what showed a naive hand-back
 reordering them).
+
+The numbers held out of the mirror cannot go back that way: the host sees them
+unblocked in every thread and gives one sent to the process to the main thread,
+whatever the guest blocks there. For the five fault numbers and `SIGSYS` the
+process's pending set is therefore kept in the emulator (`sync_held`, one
+instance of each, as standard signals coalesce). A thread that caught one it
+blocks leaves it there and calls the other threads out to their run-loop
+boundary, invisibly; the first with the number unblocked takes it, as does a
+thread that unblocks it or waits for it in `rt_sigtimedwait`. Left in the main
+thread's ring, a `kill -SEGV` never ended a program whose main thread blocks
+everything while a worker runs (`tests/fixtures/syncsigshared.c`).
+
 The kernel lets a process queue itself an arbitrary siginfo only from its main
 thread; from any other, an `si_code >= 0` (`SI_USER`, a child's `CLD_*`) is
 `EPERM`. So what goes back is an `SI_QUEUE` carrying a token (our pid, a slot of

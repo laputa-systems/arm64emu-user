@@ -1,6 +1,6 @@
 # Corpus comparison
 
-The `corpus` workflow runs the pinned XSH sample and the Crabc tests twice:
+The `corpus` workflow runs the pinned XSH tests and the Crabc tests twice:
 natively on `ubuntu-24.04-arm`, and under `arm64chroot -j` on x86_64. It then
 compares the two runs in two steps, and each step fails the workflow:
 
@@ -23,6 +23,14 @@ instead of contributing a partial log.
 A green workflow means that every known difference is written down with a
 reason, not merely that the jobs ran.
 
+A pull request and a push to `main` run a sample, every tenth XSH test. A run
+that somebody starts by hand can run every test, which takes about 100 minutes:
+
+```sh
+gh workflow run corpus.yml -R laputa-systems/arm64emu-user --ref BRANCH \
+    -f xsh_stride=1
+```
+
 ## One environment
 
 The native job builds everything that both sides use, and the emulated job
@@ -37,8 +45,10 @@ downloads it:
 `bench/corpus/run.xsh` starts every suite through `bench/corpus/enter.xsh`,
 which sets the host name, user, groups, limits, signals, variables and working
 directory. Natively it then pivots into the rootfs; otherwise it starts
-arm64chroot on the same rootfs with the same bind mounts. The invoking user
-needs `sudo` on both sides.
+arm64chroot on the same rootfs with the same bind mounts, the host's `/dev` and
+`/sys` among them. Both sides also start with an empty `.work/tmp` in the XSH
+checkout: some tests skip without it and others make it, so what skipped used to
+depend on the order. The invoking user needs `sudo` on both sides.
 
 `run.xsh environment` runs a probe inside each environment and records what it
 sees: the kernel, identity, limits, signals, capabilities, variables, mounts,
@@ -61,9 +71,11 @@ sh bench/corpus/rootfs.sh unpack "$INPUTS" "$CORPUS" "$ROOTFS"
 
 ## What the result comparison enforces
 
-`bench/corpus/compare.sh NATIVE CHROOT [BASELINE]` reads both runs and
-`bench/corpus/baseline.txt` (or `CORPUS_BASELINE`), prints the Markdown summary
-and exits nonzero when:
+`bench/corpus/compare.sh NATIVE CHROOT [BASELINE]` reads both runs and a
+baseline, prints the Markdown summary and exits nonzero on a difference that the
+baseline does not explain. The baseline is `bench/corpus/baseline-full.txt` when
+`XSH_STRIDE` is 1 and `bench/corpus/baseline.txt`, the sample's, otherwise;
+`CORPUS_BASELINE` names another. It fails when:
 
 - a test's two results differ and the baseline does not list it. The summary
   names the kind: `native pass, emulated fail`; `native fail, emulated pass`,
@@ -88,7 +100,11 @@ emulation, the summary lists it under `known flaky tests that flipped` and the
 comparison does not fail for it. Any other difference in a flaky test still
 fails. No script retries a test. A test whose result depends on the runner's
 speed belongs here, not in the baseline sections, where a faster runner would
-trip the ratchet.
+trip the ratchet. The full baseline lists more of them than the sample's: about
+one XSH test in 260 has a limit of its own, often 5 seconds for one applet, that
+a native run meets easily and the emulator on a hosted runner may not. Before
+listing one, show that it is slow and not stuck: it has to pass on a faster host
+or with its limit raised.
 
 Two tests that fail on both sides for different reasons still count as equal.
 Only the results are compared, not the messages.
@@ -100,7 +116,7 @@ job.
 
 ## Baseline file format
 
-`bench/corpus/baseline.txt` is one file with separate XSH and Crabc sections:
+Each baseline is one file with separate XSH and Crabc sections:
 
 - header metadata lines pin the XSH selection and native oracle:
   `# selection-xsh tests=N stride=S ids-sha256=H`,
@@ -159,5 +175,10 @@ job.
    `compare.sh` must exit 0 and print the summary; the offline fixture tests
    must pass. Update the pinned native sections only when the native oracle
    itself legitimately changes (for example a kernel or runner difference), and
-   say why in the commit. A different XSH stride needs its own matching
-   baseline selection; do not silently reuse the stride-10 baseline.
+   say why in the commit.
+
+The same steps update the full baseline from a run of every test: set
+`XSH_STRIDE=1` for all three scripts and use `baseline-full.txt` in place of
+`baseline.txt`. The two files stay separate, and any other stride needs a
+baseline of its own: `compare.sh` refuses a run whose selection is not the one
+its baseline pins.

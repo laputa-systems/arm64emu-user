@@ -8,6 +8,7 @@
  * same code is correct on ILP32 hosts. */
 #include <dirent.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <poll.h>
 #include <sched.h>
 #include <sys/epoll.h>
@@ -1165,6 +1166,7 @@ int fd_track_dup(struct Machine *m, int oldfd, int newfd) {
     }
     mfd_track_dup(oldfd, newfd);
     fdname_dup(oldfd, newfd);   /* opened under the same path (path.c) */
+    unsock_track_dup(oldfd, newfd);
     return 0;
 }
 
@@ -1174,11 +1176,43 @@ void fd_track_close(struct Machine *m, int fd) {
     sigfd_unmark_fd(m, fd);
     mfd_track_close(fd);
     fdname_drop(fd);
+    unsock_unmark_fd(fd);
 }
 
 SYSDEF(close) {
     fd_track_close(c->m, (int)a0);   /* whatever bookkeeping this number carried */
     return close((int)a0) < 0 ? host_err() : 0;
+}
+
+/* A read of /proc/self/mem (mem_rw), into the segments of a vector one after
+ * another (do_loop_readv_writev): a page at a time from the guest's own memory,
+ * EIO where nothing is mapped, short where the mapping ends. `off` is the
+ * pread family's offset, or -1 for the descriptor's own, which then moves. */
+static u64 procmem_read(CPU *c, int fd, s32 owner, const GIovec *g, int cnt,
+                        const XferCut *cut, s64 off) {
+    if (off < -1) return (u64)(s64)-EINVAL;
+    if (cut->denied) return (u64)(s64)-EFAULT;
+    if (owner != (s32)getpid())
+        return emu_unsupported(c, "read of /proc/<pid>/mem inherited from pid",
+                               (u64)owner, NULL, -EIO);
+    int own = off == -1;
+    u64 at = (u64)(own ? lseek(fd, 0, SEEK_CUR) : off), done = 0;
+    s64 err = 0;
+    for (int i = 0; i < cnt && !err; i++) {
+        u64 left = g[i].iov_len + (i == cnt - 1 ? cut->seg : 0), to = g[i].iov_base, got = 0;
+        while (left && !err) {
+            u8 page[GUEST_PAGE_SIZE];
+            size_t want = left < sizeof page ? (size_t)left : sizeof page;
+            size_t n = copy_from_guest_forced(c, page, at, want);
+            if (!n) { if (!got) err = -EIO; break; }
+            if (copy_to_guest(c, to, page, n) < 0) { err = -EFAULT; break; }
+            at += n; to += n; got += n; left -= n;
+        }
+        if (!err) done += got;
+        if (left) break;
+    }
+    if (own) lseek(fd, (off_t)at, SEEK_SET);
+    return done ? done : (u64)err;
 }
 
 SYSDEF(read) {
@@ -1211,6 +1245,9 @@ SYSDEF(read) {
     size_t room = len ? rw_room(c, a1, len, ACC_WRITE) : 0;
     GIovec g = { a1, room };
     XferCut cut = { len - room, 0, denied };
+    s32 owner;
+    if (procfs_mem_fd(c->m, (int)a0, &owner))
+        return procmem_read(c, (int)a0, owner, &g, 1, &cut, -1);
     /* A signalfd's records are translated on the way out (sys_sig.c). */
     if (sigfd_tracked(c->m, (int)a0)) return sigfd_read_guest(c, (int)a0, &g, 1, len);
     GuestXfer x;
@@ -1256,6 +1293,9 @@ SYSDEF(readv) {
     XferCut cut;
     int cnt = iov_import(c, a1, (unsigned)a2, g, 1, &cut);
     if (cnt < 0) return (u64)(s64)cnt;
+    s32 owner;
+    if (procfs_mem_fd(c->m, (int)a0, &owner))
+        return procmem_read(c, (int)a0, owner, g, cnt, &cut, -1);
     if (sigfd_tracked(c->m, (int)a0)) {   /* signalfd: records translated */
         size_t tot = cut.seg + cut.after;
         for (int i = 0; i < cnt; i++) tot += (size_t)g[i].iov_len;
@@ -1297,6 +1337,10 @@ SYSDEF(pread64) {
     size_t room = len ? rw_room(c, a1, len, ACC_WRITE) : 0;
     GIovec g = { a1, room };
     XferCut cut = { len - room, 0, !guest_access_ok(a1, a2) };
+    s32 owner;
+    if (procfs_mem_fd(c->m, (int)a0, &owner))
+        return (s64)a3 < 0 ? (u64)(s64)-EINVAL
+                           : procmem_read(c, (int)a0, owner, &g, 1, &cut, (s64)a3);
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, &g, 1, 1, 0, &cut, NULL, &x);
     if (r < 0) return (u64)(s64)r;
@@ -1334,6 +1378,9 @@ SYSDEF(preadv2) {
     XferCut cut;
     int cnt = iov_import(c, a1, (unsigned)a2, g, 1, &cut);
     if (cnt < 0) return (u64)(s64)cnt;
+    s32 owner;
+    if (procfs_mem_fd(c->m, (int)a0, &owner))
+        return procmem_read(c, (int)a0, owner, g, cnt, &cut, (s64)a3);
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, g, cnt, 1, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
@@ -1370,6 +1417,10 @@ SYSDEF(preadv) {
     XferCut cut;
     int cnt = iov_import(c, a1, (unsigned)a2, g, 1, &cut);
     if (cnt < 0) return (u64)(s64)cnt;
+    s32 owner;
+    if (procfs_mem_fd(c->m, (int)a0, &owner))
+        return (s64)a3 < 0 ? (u64)(s64)-EINVAL
+                           : procmem_read(c, (int)a0, owner, g, cnt, &cut, (s64)a3);
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, g, cnt, 1, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
@@ -2094,6 +2145,7 @@ typedef struct { u32 cmd; u16 size; u8 dir; u8 kind; } IoctlEnt;   /* dir: 0 non
 #define IOK_TTY  1          /* a terminal's: ENOTTY from anything that is none */
 #define IOK_FD   2          /* the descriptor's own close-on-exec flag */
 #define IOK_OUTQ 3          /* a terminal's, and a socket's (SIOCOUTQ): TIOCOUTQ */
+#define IOK_DEV  4          /* a block device's or a filesystem's: the file answers */
 #define IOC_TERMIOS_SZ 36   /* kernel struct termios: 4 u32 + c_line + c_cc[19] */
 static const IoctlEnt ioctl_tab[] = {
     { 0x5401 /*TCGETS*/,     IOC_TERMIOS_SZ, 1, IOK_TTY },
@@ -2130,6 +2182,8 @@ static const IoctlEnt ioctl_tab[] = {
     { 0x40045431 /*TIOCSPTLCK*/, 4, 2, IOK_TTY },
     { 0x5603 /*VT_GETSTATE*/, 6, 1, IOK_TTY },   /* struct vt_stat: 3 u16, out */
     { 0x4b33 /*KDGKBTYPE*/,   1, 1, IOK_TTY },   /* char keyboard type, out; ENOTTY off a real VT */
+    { 0x125f /*BLKRRPART*/,   0, 0, IOK_DEV },   /* reread the partition table: partprobe */
+    { 0xc0185879 /*FITRIM*/, 24, 3, IOK_DEV },   /* struct fstrim_range, 3 u64: fstrim */
 };
 
 /* ---- A policy that refuses an ioctl ahead of the file it is for ----
@@ -2220,6 +2274,47 @@ static int ioctl_host(int fd, u32 cmd, unsigned long arg, int kind) {
 }
 
 static int pts_refused(int fd, u32 cmd, unsigned long arg, u64 *ret);
+
+/* SIOCETHTOOL: a struct ifreq whose data pointer is a second buffer, whose
+ * first word is the ethtool command and whose size only the command gives. The
+ * pointer has to be the host's, so the commands known here are the ones with a
+ * struct of one size; 0 means any other. */
+#define G_SIOCETHTOOL 0x8946u
+#define G_IFREQ_SZ    40
+#define G_IFREQ_DATA  16
+#define ETHTOOL_BUF   196
+static size_t ethtool_size(u32 ecmd) {
+    switch (ecmd) {
+    case 0x01: return 44;            /* ETHTOOL_GSET: struct ethtool_cmd */
+    case 0x03: return ETHTOOL_BUF;   /* ETHTOOL_GDRVINFO: struct ethtool_drvinfo */
+    case 0x0a: return 8;             /* ETHTOOL_GLINK: struct ethtool_value */
+    }
+    return 0;
+}
+
+static u64 ioctl_ethtool(CPU *c, int fd, u64 arg) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return host_err();
+    if (!S_ISSOCK(st.st_mode)) return (u64)(s64)-ENOTTY;
+    u8 req[G_IFREQ_SZ];
+    u32 ecmd;
+    u64 data;
+    if (copy_from_guest(c, req, arg, sizeof req) < 0) return (u64)(s64)-EFAULT;
+    memcpy(&data, req + G_IFREQ_DATA, sizeof data);
+    if (copy_from_guest(c, &ecmd, data, sizeof ecmd) < 0) return (u64)(s64)-EFAULT;
+    size_t size = ethtool_size(ecmd);
+    if (!size) return emu_unsupported(c, "ethtool command", ecmd, NULL, -EOPNOTSUPP);
+    u8 buf[ETHTOOL_BUF];
+    if (copy_from_guest(c, buf, data, size) < 0) return (u64)(s64)-EFAULT;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof ifr);
+    memcpy(ifr.ifr_name, req, sizeof ifr.ifr_name);
+    ifr.ifr_data = (void *)buf;
+    int r = ioctl(fd, G_SIOCETHTOOL, &ifr);
+    if (r < 0) return host_err();
+    if (copy_to_guest(c, data, buf, size) < 0) return (u64)(s64)-EFAULT;
+    return (u64)r;
+}
 
 /* What the host's refusal (errno) of `cmd` with `arg` -- the very argument the
  * host was handed -- is to the guest: see above. */
@@ -2806,9 +2901,16 @@ SYSDEF(ioctl) {
         int r = ioctl((int)a0, 0x5441, (unsigned long)(unsigned)oflags_g2h((int)a2));
         return r < 0 ? host_err() : (u64)r;
     }
+    if (cmd == G_SIOCETHTOOL) return ioctl_ethtool(c, (int)a0, a2);
     const IoctlEnt *e = NULL;
     for (size_t i = 0; i < sizeof ioctl_tab / sizeof ioctl_tab[0]; i++)
         if (ioctl_tab[i].cmd == cmd) { e = &ioctl_tab[i]; break; }
+    /* The descriptor is looked up before the command (ksys_ioctl's fdget,
+     * which an O_PATH one fails too). */
+    if (!e) {
+        int fl = fcntl((int)a0, F_GETFL);
+        if (fl < 0 || (fl & O_PATH)) return (u64)(s64)-EBADF;
+    }
     if (!e) return emu_unsupported(c, "ioctl", cmd, NULL, -ENOTTY);
     if (e->size == 0) {
         /* The argument is the guest's 64-bit word, and a 32-bit host takes 32.
@@ -2905,7 +3007,9 @@ SYSDEF(fcntl) {
             /* The argument is a FLOOR the guest names, and the kernel refuses
              * one at or above the soft limit with EINVAL before it looks for a
              * free descriptor; the descriptor it then finds is subject to the
-             * limit like any other (dup(2) above). */
+             * limit like any other (dup(2) above). A closed fd is EBADF
+             * before any of that. */
+            if (fcntl(fd, F_GETFD) < 0) return host_err();
             if ((s32)a2 < 0 || (s32)a2 >= fd_nofile_cap(c->m))
                 return (u64)(s64)-EINVAL;
             int r = fcntl(fd, cmd, (int)a2);
@@ -3997,6 +4101,8 @@ SYSDEF(sync_file_range) {
 SYSDEF(sendfile) {
     if (procfs_fd_synth(c->m, (int)a0)) return (u64)(s64)-EBADF;   /* out_fd */
     if (mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;   /* out_fd */
+    s32 owner;
+    if (procfs_mem_fd(c->m, (int)a1, &owner)) return (u64)(s64)-EINVAL;   /* no splice_read */
     off_t off, *offp = NULL;
     if (a2) {
         s64 g;
@@ -4159,6 +4265,17 @@ static void mfd_statx_fixup(struct Machine *m, int fd, u8 *buf) {
     memcpy(buf + 28, &v16, 2);
 }
 
+/* Whose mount an open descriptor of ours is on, as a guest path: "" when it is
+ * on none the guest's table lists (a pipe, a socket, a memfd). */
+static void fd_mount_canon(CPU *c, int fd, char *canon) {
+    if (procfs_fd_synth(c->m, fd))
+        strcpy(canon, "/proc");   /* a memfd on the host, a proc file to the guest */
+    else if (mfd_resolve(c, fd, NULL, NULL, NULL) >= 0 ||
+             dirfd_guest_path(c->m, fd, canon) < 0 || canon[0] != '/' ||
+             !strncmp(canon, "/memfd:", 7))
+        canon[0] = 0;
+}
+
 SYSDEF(statx) {
     /* struct statx is a fixed-layout kernel ABI (same on all arches). */
     char gpath[PATH_MAX];
@@ -4183,10 +4300,8 @@ SYSDEF(statx) {
         if ((int)(s32)a0 == G_AT_FDCWD) {
             int gone = 0;
             cwd_current(c->m, mcanon, &gone);
-        } else if (procfs_fd_synth(c->m, (int)(s32)a0)) {
-            strcpy(mcanon, "/proc");   /* a memfd on the host, a proc file to the guest */
-        } else if (dirfd_guest_path(c->m, (int)(s32)a0, mcanon) < 0) {
-            mcanon[0] = 0;
+        } else {
+            fd_mount_canon(c, (int)(s32)a0, mcanon);
         }
         r = host_statx((int)(s32)a0, "", AT_EMPTY_PATH, (unsigned)a3, buf);
         if (r < 0 && errno == ENOSYS) {
@@ -4201,6 +4316,14 @@ SYSDEF(statx) {
         int rr = path_resolve(c->m, (int)(s32)a0, gpath, rf, host, canon);
         if (rr < 0) return (u64)(s64)rr;
         strcpy(mcanon, canon);
+        if (!(gf & G_AT_SYMLINK_NOFOLLOW) && proc_fd_link_path(host)) {
+            /* A /proc fd link followed is the file, on the file's mount. */
+            int own = proc_own_fd_path(host);
+            if (own >= 0)
+                fd_mount_canon(c, own, mcanon);
+            else if (path_fd_link_target(c->m, host, mcanon, NULL) != 1)
+                mcanon[0] = 0;
+        }
         PathPin pin;
         if ((rr = path_pin(c->m, canon, host, &pin)) < 0) return (u64)(s64)rr;
         int hf = (pin.pinned || (gf & G_AT_SYMLINK_NOFOLLOW)) ? AT_SYMLINK_NOFOLLOW : 0;
@@ -4235,6 +4358,15 @@ SYSDEF(statx) {
         memcpy(buf, &smask, 4);
         u64 mid = (u64)procfs_mount_id(c->m, mcanon);
         memcpy(buf + 144, &mid, 8);                       /* stx_mnt_id */
+    } else {
+        /* The host's ID of a mount the guest's table does not have, kept clear
+         * of the numbers that table gives out. */
+        u32 smask;
+        u64 mid;
+        memcpy(&smask, buf, 4);
+        memcpy(&mid, buf + 144, 8);
+        if (smask & (G_STATX_MNT_ID | G_STATX_MNT_ID_UNIQUE)) mid |= 1u << 30;
+        memcpy(buf + 144, &mid, 8);
     }
     if (c->m->fake_id) {   /* remap stx_uid (off 20), stx_gid (off 24) */
         u32 u, g;
@@ -4557,7 +4689,9 @@ SYSDEF(splice) {
      * I/O error ("(standard input): Function not implemented") -- so we forward
      * to the host rather than stub. */
     loff_t in_off, out_off, *inp = NULL, *outp = NULL;
+    s32 owner;
     if (procfs_fd_synth(c->m, (int)a2)) return (u64)(s64)-EBADF;   /* fd_out */
+    if (procfs_mem_fd(c->m, (int)a0, &owner)) return (u64)(s64)-EINVAL;   /* no splice_read */
     if (mfd_write_denied(c, (int)a2)) return (u64)(s64)-EPERM;   /* fd_out */
     if (a1) { s64 g; if (copy_from_guest(c, &g, a1, 8) < 0) return (u64)(s64)-EFAULT; in_off  = (loff_t)g; inp  = &in_off; }
     if (a3) { s64 g; if (copy_from_guest(c, &g, a3, 8) < 0) return (u64)(s64)-EFAULT; out_off = (loff_t)g; outp = &out_off; }
@@ -4649,6 +4783,8 @@ SYSDEF(vmsplice) {
 }
 
 SYSDEF(copy_file_range) {
+    s32 owner;
+    if (procfs_mem_fd(c->m, (int)a0, &owner)) return (u64)(s64)-EINVAL;   /* no splice_read */
     /* copy_file_range(fd_in, off_in*, fd_out, off_out*, len, flags). Same offset
      * marshalling as splice; forwarded so callers that don't fall back on ENOSYS
      * (like splice's grep case) keep working. */

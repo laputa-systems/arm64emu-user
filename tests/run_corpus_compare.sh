@@ -1,7 +1,7 @@
 #!/bin/sh
 # run_corpus_compare.sh: offline tests for bench/corpus/compare.sh over small
-# fixture logs. Set CORPUS_RUN_DIR to a native/chroot artifact pair to also
-# check the committed baseline against it.
+# fixture logs. Set CORPUS_RUN_DIR to a native/chroot artifact pair, and
+# XSH_STRIDE=1 for a full run, to also check the committed baseline against it.
 set -eu
 here=$(cd "$(dirname "$0")/.." && pwd)
 compare=$here/bench/corpus/compare.sh
@@ -293,9 +293,30 @@ run_compare 10
 fail_case "known flaky test that never reports" \
     "xsh logs have 5 native / 4 emulated tests"
 
+# The stride picks the committed baseline: a full run has its own.
+mkdir -p "$tmp/pins"
+cp "$compare" "$here/bench/corpus/crabc-results.awk" "$tmp/pins/"
+cp "$fixture/baseline.txt" "$tmp/pins/baseline.txt"
+run_pinned() { # stride
+    set +e
+    CORPUS_BASELINE='' XSH_STRIDE="$1" \
+        sh "$tmp/pins/compare.sh" "$work/native" "$work/chroot" > "$tmp/out" 2>&1
+    rc=$?
+    set -e
+}
+fresh
+run_pinned 10
+pass_case "a sample uses baseline.txt"
+run_pinned 1
+fail_case "a full run does not fall back to the sample's baseline" \
+    "baseline missing or empty: $tmp/pins/baseline-full.txt"
+sed 's/ stride=10 / stride=1 /' "$fixture/baseline.txt" > "$tmp/pins/baseline-full.txt"
+run_pinned 1
+pass_case "a full run uses baseline-full.txt"
+
 if [ -n "${CORPUS_RUN_DIR:-}" ]; then
     set +e
-    CORPUS_BASELINE="$here/bench/corpus/baseline.txt" XSH_STRIDE=10 \
+    CORPUS_BASELINE='' XSH_STRIDE="${XSH_STRIDE:-10}" \
         sh "$compare" "$CORPUS_RUN_DIR/native" "$CORPUS_RUN_DIR/chroot" \
         > "$tmp/out" 2>&1
     rc=$?

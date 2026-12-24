@@ -267,6 +267,27 @@ void task_locks_reinit(void) { pthread_mutex_init(&task_lock_, NULL); }
 static s64 g_cmaxrss;
 static s64 g_cut_us, g_cst_us, g_creaped;
 
+/* The peak resident set belongs to the image (mm->hiwater_rss) and an execve
+ * starts the next one from nothing, while getrusage(RUSAGE_SELF) keeps the
+ * highest of them all (signal->maxrss, folded in by exec_mmap). This process
+ * execs in place, so the host is told to start its mark again -- "5" to
+ * clear_refs -- and the old image's peak is kept here. A host whose kernel has
+ * no clear_refs keeps the old mark, as every host did. A parent waiting for
+ * this process reads the host's ru_maxrss, which then holds the last image's
+ * peak alone. */
+static s64 g_exec_maxrss;
+
+static void exec_reset_peak(void) {
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0 && (s64)ru.ru_maxrss > g_exec_maxrss)
+        g_exec_maxrss = (s64)ru.ru_maxrss;
+    int fd = open("/proc/self/clear_refs", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t n = write(fd, "5", 1);
+    (void)n;
+    close(fd);
+}
+
 static void children_reaped(s64 maxrss, s64 ut_us, s64 st_us) {
     s64 cur = __atomic_load_n(&g_cmaxrss, __ATOMIC_RELAXED);
     while (maxrss > cur &&
@@ -2075,7 +2096,13 @@ SYSDEF(clone) {
          * is drained only while this address space has one thread, so the
          * count must never lag behind reality. */
         as_thread_enter(&m->as);
+        /* Everything blocked until the thread has set itself up and opens its
+         * own mask (thread_entry): a signal of the process's caught by a
+         * thread with no tid yet has nowhere to go (sig_pass_on), and only the
+         * main thread may queue one to the process again as it was sent. */
+        u64 hmask = sig_fork_block();
         int e = pthread_create(&t->host, &at, thread_entry, t);
+        sig_fork_unblock(hmask);
         pthread_attr_destroy(&at);
         if (e) { as_thread_enter_undo(&m->as); free(t); return (u64)(s64)-EAGAIN; }
         s32 tid;
@@ -2289,6 +2316,7 @@ SYSDEF(clone) {
         m->leader_parked = 0;
         m->group_exit_code = 0;
         g_cmaxrss = 0;                    /* a new process has reaped nothing */
+        g_exec_maxrss = 0;                /* ...and has exec'd nothing */
         g_cut_us = g_cst_us = g_creaped = 0;
         jit_fork_child();                 /* fork discipline for the JIT state */
         /* What the parent asked fork to leave out of this child, or to hand it
@@ -2702,7 +2730,8 @@ void guest_fd_close_inherited(void) {
     for (int fd = 3; fd < hi; fd++) close(fd);   /* matches the walks above */
 }
 
-static void exec_close_cloexec(struct Machine *m) {
+/* imgfd and ifd are the image's own descriptors, still to be loaded from. */
+static void exec_close_cloexec(struct Machine *m, int imgfd, int ifd) {
     int stack[64], *cl = stack;
     size_t n = 0, cap = sizeof stack / sizeof stack[0];
     DIR *d = opendir("/proc/self/fd");
@@ -2720,6 +2749,7 @@ static void exec_close_cloexec(struct Machine *m) {
             fd = probe++;
         }
         if (fd >= g_fd_ceiling) continue;   /* not reachable by the guest */
+        if (fd == imgfd || fd == ifd) continue;
         int fl = fcntl(fd, F_GETFD);
         if (fl < 0 || !(fl & FD_CLOEXEC)) continue;
         if (n == cap) {
@@ -2947,6 +2977,8 @@ static void dethread_kick_all(s32 self) {
         if (thr_tab[i].tid != self) dethread_kick(thr_tab[i].tid);
     EMU_UNLOCK(&thr_lock, EMU_LK_THR);
 }
+
+void thr_callout_others(void) { dethread_kick_all(g_tls.tid); }
 
 void thr_kick_all(s32 self) {
     EMU_LOCK(&thr_lock, EMU_LK_THR);
@@ -3587,6 +3619,14 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
         m->dethread_personality = np;   /* for the main thread, if it is not us */
     }
     robust_list_exit_self(c);   /* exec_mm_release: this thread's robust futexes */
+    fdheld_exec_clear();     /* the descriptors de_thread's dead siblings held
+                              * go to the CLOEXEC walk below; forget them, or
+                              * a fork child of the new image would close
+                              * whatever reused their numbers */
+    /* Here, and not after the load, which takes long enough for another
+     * process to see a pipe held open; and ahead of the vfork parent's
+     * release, which must not find one. */
+    exec_close_cloexec(m, imgfd, ifd);
     vfork_child_flush(c);       /* ...and a vfork child's writes to its parent,
                                  * released here as exec_mmap releases it */
     if (raise_uid || raise_gid) {
@@ -3599,10 +3639,6 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
     }
     shm_detach_all(m);       /* System V shm attaches do not survive execve;
                               * SEM_UNDO lists and m->sem_undo_used do */
-    fdheld_exec_clear();     /* the descriptors de_thread's dead siblings held
-                              * go to the CLOEXEC walk below; forget them, or
-                              * a fork child of the new image would close
-                              * whatever reused their numbers */
     ptimers_exec_clear();    /* POSIX timers do not survive execve */
     /* Reload the address space in place, leaving as.nthreads untouched: the
      * threads de_thread left alive go on sharing this one (as_init's fresh
@@ -3616,6 +3652,7 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
     sprof_exec_boundary();
     as_destroy(&m->as);
     as_reinit_live(&m->as);
+    exec_reset_peak();
     memset(&g_tls.pend_exc, 0, sizeof g_tls.pend_exc);
     g_tls.clear_child_tid = 0;
     g_tls.tagged_addr_ctrl = 0;   /* flush_tagged_addr_state: execve clears it */
@@ -3647,7 +3684,6 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
         guest_terminate_by_signal(c, SIGSEGV);
     }
     sprof_image_ready(canon);
-    exec_close_cloexec(m);   /* CLOEXEC fds die here, as on a real execve */
     /* A new image generation, and the counter the run loop watches moves with
      * it: any thread still holding the old one is now out of date and leaves. */
     u32 img = __atomic_add_fetch(&m->image_gen, 1, __ATOMIC_ACQ_REL);
@@ -5234,6 +5270,8 @@ SYSDEF(getrusage) {
         children_rusage(&ru);
     } else if (getrusage((int)(s32)a0, &ru) < 0) {
         return host_err();
+    } else if ((s64)ru.ru_maxrss < g_exec_maxrss) {
+        ru.ru_maxrss = (long)g_exec_maxrss;
     }
     GRusage g;
     rusage_out(&g, &ru);

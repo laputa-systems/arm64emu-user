@@ -86,6 +86,8 @@ proc xsh_suite(target: Target, out: Path, stride: Int, shards: Int, shard: Int) 
   if shards > 1 {
     write_manifest(out, stride, shards, shard, selected.len())
   }
+  # Some tests skip without the checkout's scratch directory, which others make.
+  fp"{source}/.work/tmp".mkdir()
   let jobs = run.text nproc
   let log = fp"{out}/xsh.log"
   let command = [f"{target.corpus}/xsh-bin/aarch64/xsht", "test", "--jobs", jobs.trim(), "--timeout", XSH_TEST_TIMEOUT, "--exact-ids-file", f"{ids}"]

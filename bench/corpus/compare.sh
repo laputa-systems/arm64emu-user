@@ -1,6 +1,7 @@
 #!/bin/sh
 # compare.sh NATIVE CHROOT [BASELINE]: validate a corpus run against the
-# committed baseline (or CORPUS_BASELINE), print the Markdown summary, and
+# committed baseline (or CORPUS_BASELINE), which is baseline-full.txt when
+# XSH_STRIDE=1 and baseline.txt otherwise, print the Markdown summary, and
 # exit nonzero when any test differs from native in either direction without a
 # baseline entry, a baseline entry no longer differs, logs are empty/truncated/unparsable, the selection changed,
 # or the native oracle moved. See docs/corpus.md for the baseline format and
@@ -10,7 +11,11 @@ LC_ALL=C
 export LC_ALL
 nat=$1 emu=$2
 here=$(cd "$(dirname "$0")" && pwd)
-base=${3:-${CORPUS_BASELINE:-$here/baseline.txt}}
+case ${XSH_STRIDE:-} in
+1) pinned=$here/baseline-full.txt ;;
+*) pinned=$here/baseline.txt ;;
+esac
+base=${3:-${CORPUS_BASELINE:-$pinned}}
 
 crabc() { # dir -> "binary::test<TAB>result" lines
     find "$1/crabc" -name '*.txt' -exec awk -f "$here/crabc-results.awk" {} +
@@ -291,7 +296,8 @@ native_check crabc
 
 emu_check() { # suite
     s=$1
-    awk -F '\t' -v flakyfile="$tmp/flaky-flips" -v difffile="$tmp/$s.diffs" -v suite="$s" '
+    awk -F '\t' -v flakyfile="$tmp/flaky-flips" -v difffile="$tmp/$s.diffs" -v suite="$s" \
+        -v basefile="${base##*/}" '
         function norm(r) {
             if (r == "FAILED") return "failed"
             if (r == "ignored") return "skipped"
@@ -319,7 +325,7 @@ emu_check() { # suite
                 if (ns != es) print kind(ns, es) "\t" id "\t" ns "\t" es >> difffile
                 if (id in bn) {
                     if (ns == es) {
-                        print "expected difference no longer differs: " id " (both " ns "; remove it from baseline.txt)"
+                        print "expected difference no longer differs: " id " (both " ns "; remove it from " basefile ")"
                     } else if (ns != bn[id] || es != be[id]) {
                         print "expected difference changed: " id " expected native " bn[id] ", emulated " be[id] "; got native " ns ", emulated " es
                     }

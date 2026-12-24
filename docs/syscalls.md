@@ -84,6 +84,10 @@ is not the oracle for most, so the expected block is a native run's):
   `SS_AUTODISARM` on top, anything else `EINVAL` (`docs/signals-and-processes.md`
   has the rest of `sigaltstack`, `SS_AUTODISARM` included;
   `tests/fixtures/altstackflags.c`).
+- `statx` answers the mount a followed `/proc/<pid>/fd/<n>` link leads to, not
+  `/proc`'s. A pipe, a socket or a memfd is on a mount of the kernel's own; its
+  ID is the host's with bit 30 set, so that it matches no row of the guest's
+  table (`tests/fixtures/mntfd.c`).
 - The rest of the path family judges its flags the same way, before the name
   is read or looked up and so before any effect: `newfstatat` takes
   `AT_SYMLINK_NOFOLLOW`/`AT_NO_AUTOMOUNT`/`AT_EMPTY_PATH` and the
@@ -227,6 +231,16 @@ is not the oracle for most, so the expected block is a native run's):
   file's own `ENOTTY`, and says `EFAULT` itself where it does read it
   (`tests/fixtures/ioctlorder.c`; `qemu-user` locks the argument first, hence
   its `ioctl-ptr-late` gate).
+- An ioctl command this table lacks is judged after its descriptor: one that is
+  not open, or is `O_PATH`, is `EBADF` with no report. `BLKRRPART` and `FITRIM`
+  go to the host's file, which answers `ENOTTY` when it is no disk or
+  filesystem of the kind. `SIOCETHTOOL`'s argument holds a second pointer, so
+  only the commands with a struct of one size are translated (`GSET`,
+  `GDRVINFO`, `GLINK`); any other is reported as unsupported and answered
+  `EOPNOTSUPP` (`tests/fixtures/ioctldev.c`).
+- A tracer that cancels a syscall by writing the number 0xffff — strace's fault
+  injection — gets the kernel's `ENOSYS` with no report: the guest made no call
+  the emulator lacks (`tests/ptrace/cancelcall.c`).
 - `mremap(MREMAP_DONTUNMAP)` is served (`docs/memory.md`).
 
 ## Struct marshalling: always convert
@@ -1217,9 +1231,16 @@ path past the 108-byte `sun_path`
 limit, `bind`/`connect`/`sendto`/`sendmsg` fall back to opening the parent
 directory and operating relative to it via `/proc/self/fd/<fd>/<basename>`, so
 only the socket basename must fit (the residual limit is a basename ≳90 bytes).
-A socket bound through the fallback reports that `/proc/self/fd` path from
-`getsockname` rather than its guest path (cosmetic; real software reads back the
-bound pathname only rarely).
+Every pathname is in fact bound and connected that way, so that no rename can
+redirect it, and the host then knows the socket by that spelling. The guest's own
+is kept by descriptor (`un_fds`, through `dup`, `accept`, fork and exec) and is
+what `getsockname` and `getpeername` answer. `/proc/net/unix` is the host's
+table with those names put back and the abstract tag taken out
+(`tests/fixtures/unixname.c`). A socket that another process named still shows
+the `/proc/self/fd` spelling: as the address a datagram came from, as an
+accepted client's bound name, on a descriptor received over `SCM_RIGHTS`, and in
+a `NETLINK_SOCK_DIAG` reply (`ss -x`), which passes through as the host sent
+it.
 
 **Writing back into the guest is part of the call.** A socket call's results
 land in guest memory through `copy_to_guest`, which can fail — and a failure
@@ -1843,16 +1864,19 @@ pipelines two dumps reads only the second; a real netlink socket queues both.
   `maps`/`smaps`/`numa_maps`, zero sizes, `smaps_rollup` `ESRCH`), `environ`
   and `auxv` root's alone, `mounts` `EINVAL`, its `exe`/`cwd`/`root` `ENOENT`
   (`proctab_zombie`). **This process's own are
-  refused the same way**, `maps` and `syscall` excepted: `maps` is
+  refused the same way**, `maps`, `syscall` and `mem` excepted: `maps` is
   synthesized from the guest address space, and each thread's `syscall` from
   the record the run loop keeps of the guest syscall that thread is in (the
   number, six arguments, stack pointer and return address, or `running`;
   generated when a read starts, so the reader's own file shows its own read;
-  `tests/fixtures/tasksyscall.c`). The rest have no guest answer either, so passing them
-  through handed the guest `/proc/self/mem` — not a description of the
-  emulator's address space but that address space itself, opened read-write by
-  name — and `/proc/self/map_files/`, whose symlinks reopen whatever the
-  emulator has mapped, rootfs or not. The `map_files` links are refused during
+  `tests/fixtures/tasksyscall.c`). `mem` opens for reading and answers the read
+  calls from the guest's own memory, whatever the pages' protection, with `EIO`
+  where nothing is mapped (`procmem_read`, `tests/fixtures/procmem.c`); an open
+  for writing, and a read by a fork child of its parent's, are reported as
+  unsupported. The host's file is the emulator's address space itself. The rest
+  have no guest answer, so passing them through handed the guest
+  `/proc/self/map_files/`, whose symlinks reopen whatever the emulator has
+  mapped, rootfs or not. The `map_files` links are refused during
   path resolution (`path_proc_magic`), so `readlink` cannot report the host
   target either. The **parent** is held to the view too (`proc_ppid_view`):
   `getppid`, the `PPid:` line of `status` and field 4 of `stat` answer 0
@@ -2164,8 +2188,11 @@ guest).
 
 `do_execve` (`src/sys_proc.c`) resolves the target through `path.c`, checks that
 the guest may **execute** it, handles a `#!` shebang loop (depth 4, rebuilding
-argv), and for an ELF64/AArch64 file performs an **in-process reload**: tear down
-the address space, close CLOEXEC fds, reset signal handlers, and `load_elf`.
+argv), and for an ELF64/AArch64 file performs an **in-process reload**: close the
+CLOEXEC fds, tear down the address space, reset signal handlers, and `load_elf`.
+The descriptors go first, before a `vfork` parent is released, because the load
+takes long enough for another process to notice one that is still open
+(`tests/fixtures/execcloexec.c`).
 
 The `#!` line is read the way `load_script` (binfmt_script.c, 5.1+) reads it,
 out of a 256-byte zero-padded buffer that is never NUL-terminated by itself. A
