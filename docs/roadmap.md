@@ -70,6 +70,62 @@ failures: the pinned XSH release has no `xsh-test-helper` and no
 do not match the rootfs, and the three Crabc tests need root or
 `CAP_SETGID`.
 
+##### The full corpus
+
+Run 51445033792 (`b11633c8`) ran every test, not a sample:
+
+| Suite | native arm64 | arm64chroot `-j` | Differ |
+|---|---|---|---|
+| XSH, 17,935 tests | 17,571 ok, 106 failed, 258 skipped | 17,389 ok, 179 failed, 2 timed out, 365 skipped | 186 |
+| Crabc, 252 binaries | 3 exit nonzero | 3 exit nonzero | 0 |
+
+17,387 XSH tests pass on both sides, 104 fail on both and 258 skip on both. Of
+the 186 that differ, 75 fail and 2 time out where native passes, 107 skip where
+native passes, and 2 pass where native fails. The 77 that do not pass:
+
+| Group | Tests |
+|---|---|
+| time limits on the hosted runner | 18 |
+| scheduler calls: `sched_setattr`, `sched_getattr` and the policy calls | 13 |
+| the guest's view of mounts, `/proc` and `/dev` | 12 |
+| signals, pipes and wrong results | 8 |
+| unix sockets and ioctls | 7 |
+| CPU affinity, and pid 1 | 5 |
+| errno for a path under `/dev` | 5 |
+| paths deeper than `PATH_MAX` | 4 |
+| limits, I/O priority or signals of another process | 3 |
+| memory or load | 2 |
+
+The 107 skips are namespaces (91), Landlock (7) and other causes (9).
+
+Fixed since, each with a fixture that a native kernel answers the same way:
+`sched_setattr` and `sched_getattr` (`schedattr`), the scheduler policy calls,
+which musl does not implement, a `who` of 0 naming the thread (`prioself`), an
+exec keeping the thread's scheduling state (`execsched`), changing another
+process's limits (`prlimitset`), `setpgid` after an execve (`setpgidexec`) and
+`ENOTDIR` below a device node (`belownode`). The last also explains the one
+test that printed a wrong result: it reads `ENOENT` as "nothing there", and the
+emulator answered that for a path below `/dev/null`. With these fixes 28 of the
+tests above pass in a local run, 25 of the 77 and 3 of the skips. The full
+corpus has not run again.
+
+Not fixed in those groups:
+
+- `taskset -p 1` finds no pid 1, because a guest sees only guest processes.
+- One `install` test expects `/dev` to refuse a new file. In the corpus rootfs
+  the guest's user owns `/dev`.
+- Paths deeper than `PATH_MAX` need a change to the path resolver, which turns
+  every directory descriptor into one guest path string of at most `PATH_MAX`.
+
+The two tests in the memory group have different causes. The `sort` spinlock
+test ends with status 137 because it sets `ulimit -t 7` itself and needs more
+CPU time than that on a slow runner; its memory stays under 240 MB. The syslog
+flood peaked at 2.1 GB on the hosted runner and at about 150 MB locally, which
+was not explained. Looking for it found real growth without a bound: memory
+given back by a partial `munmap`, `mremap` or `MADV_DONTNEED` stayed resident.
+That is fixed ([memory](memory.md), `tests/fixtures/giveback.c`). Whether it
+was the cause needs a hosted run.
+
 #### Throughput
 
 The XSH sample (every tenth of the 1,794 test ids, the `sync` tests
@@ -135,15 +191,16 @@ personality rather than repaired in the legacy one.
   change the host's interface.
 - **Mount table.** Every bind reports the rootfs's file system type, so a bound
   `/sys` reads as `ext4`. No corpus test depends on it.
-- **A native Crabc test can hang.** `signal_process` hung on arm64 in run
-  51304162700 and in attempt 1 of run 51373923076, and passed in the other 9 of
-  11 native results checked on 2026-12-23. Its child asserts that no signal is
+- **A native Crabc test can hang.** `signal_process` hung on arm64 in 3 of the
+  15 native results checked, among them run 51304162700 and attempt 1 of run
+  51373923076. Its child asserts that no signal is
   pending after it has told the parent to send one; if the signal arrives first,
   the child dies and the parent waits on a pipe it holds open itself. That
   reading comes from the source at `4162c56`; the hung child was not captured.
   The comparison reports it as a changed native result, which fails the gate;
-  rerun the failed jobs once. The fix belongs in crabc-rs
-  (https://github.com/joshuarli/crabc/pull/68 files the ticket).
+  rerun the failed jobs once. The fix is merged in crabc-rs
+  (https://github.com/joshuarli/crabc/pull/69), and the corpus pin still
+  predates it.
 - **`tests/ptrace/attachwait.c` and `ignoredwait.c` assume a pre-7.3
   kernel.** On Linux 7.3 a `sigtimedwait` interrupted by a ptrace stop is
   restarted, and it returns EAGAIN when its timeout expires instead of EINTR.
@@ -153,9 +210,8 @@ personality rather than repaired in the legacy one.
 - **Flakes seen once:** `shared-proc: cross-invocation cmdline via broker`
   (run 50790274568) and `ptsioctl (denied tier)` in the clang job (run
   50815431914).
-- **Only the stride sample was measured.** The full XSH and Crabc corpora
-  have not run under emulation with an equalized environment; that remains
-  the closeout's open gate.
+- **The full corpus is not a standing gate.** It ran once, on `b11633c8` (see
+  "The full corpus" above); CI holds every tenth XSH test to native.
 
 ### Phase 1 measurements
 
@@ -412,8 +468,8 @@ regressions; it is an oracle, not the target architecture.
   rootfs tools, test selection and resources, with declared kernel
   differences), and every difference between the results is reported by kind
   and listed with a cause.
-- Run the full XSH functional corpus, not just the stride sample; any gaps
-  remain explicitly classified. Native ARM64 release qualification stays
+- Done: the full XSH functional corpus ran, and its gaps are classified under
+  "The full corpus" above. Repeat it on the pinned reference. Native ARM64 release qualification stays
   separate.
 - Keep musl-host AMD64 interpreter and JIT CI, native ARM64 oracle CI,
   instruction differential tests and deterministic regressions. Use the
