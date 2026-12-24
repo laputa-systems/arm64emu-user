@@ -227,6 +227,13 @@ is not the oracle for most, so the expected block is a native run's):
   file's own `ENOTTY`, and says `EFAULT` itself where it does read it
   (`tests/fixtures/ioctlorder.c`; `qemu-user` locks the argument first, hence
   its `ioctl-ptr-late` gate).
+- An ioctl command this table lacks is judged after its descriptor: one that is
+  not open, or is `O_PATH`, is `EBADF` with no report. `BLKRRPART` and `FITRIM`
+  go to the host's file, which answers `ENOTTY` when it is no disk or
+  filesystem of the kind. `SIOCETHTOOL`'s argument holds a second pointer, so
+  only the commands with a struct of one size are translated (`GSET`,
+  `GDRVINFO`, `GLINK`); any other is reported as unsupported and answered
+  `EOPNOTSUPP` (`tests/fixtures/ioctldev.c`).
 - A tracer that cancels a syscall by writing the number 0xffff — strace's fault
   injection — gets the kernel's `ENOSYS` with no report: the guest made no call
   the emulator lacks (`tests/ptrace/cancelcall.c`).

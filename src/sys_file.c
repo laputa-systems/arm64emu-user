@@ -8,6 +8,7 @@
  * same code is correct on ILP32 hosts. */
 #include <dirent.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <poll.h>
 #include <sched.h>
 #include <sys/epoll.h>
@@ -2094,6 +2095,7 @@ typedef struct { u32 cmd; u16 size; u8 dir; u8 kind; } IoctlEnt;   /* dir: 0 non
 #define IOK_TTY  1          /* a terminal's: ENOTTY from anything that is none */
 #define IOK_FD   2          /* the descriptor's own close-on-exec flag */
 #define IOK_OUTQ 3          /* a terminal's, and a socket's (SIOCOUTQ): TIOCOUTQ */
+#define IOK_DEV  4          /* a block device's or a filesystem's: the file answers */
 #define IOC_TERMIOS_SZ 36   /* kernel struct termios: 4 u32 + c_line + c_cc[19] */
 static const IoctlEnt ioctl_tab[] = {
     { 0x5401 /*TCGETS*/,     IOC_TERMIOS_SZ, 1, IOK_TTY },
@@ -2130,6 +2132,8 @@ static const IoctlEnt ioctl_tab[] = {
     { 0x40045431 /*TIOCSPTLCK*/, 4, 2, IOK_TTY },
     { 0x5603 /*VT_GETSTATE*/, 6, 1, IOK_TTY },   /* struct vt_stat: 3 u16, out */
     { 0x4b33 /*KDGKBTYPE*/,   1, 1, IOK_TTY },   /* char keyboard type, out; ENOTTY off a real VT */
+    { 0x125f /*BLKRRPART*/,   0, 0, IOK_DEV },   /* reread the partition table: partprobe */
+    { 0xc0185879 /*FITRIM*/, 24, 3, IOK_DEV },   /* struct fstrim_range, 3 u64: fstrim */
 };
 
 /* ---- A policy that refuses an ioctl ahead of the file it is for ----
@@ -2220,6 +2224,47 @@ static int ioctl_host(int fd, u32 cmd, unsigned long arg, int kind) {
 }
 
 static int pts_refused(int fd, u32 cmd, unsigned long arg, u64 *ret);
+
+/* SIOCETHTOOL: a struct ifreq whose data pointer is a second buffer, whose
+ * first word is the ethtool command and whose size only the command gives. The
+ * pointer has to be the host's, so the commands known here are the ones with a
+ * struct of one size; 0 means any other. */
+#define G_SIOCETHTOOL 0x8946u
+#define G_IFREQ_SZ    40
+#define G_IFREQ_DATA  16
+#define ETHTOOL_BUF   196
+static size_t ethtool_size(u32 ecmd) {
+    switch (ecmd) {
+    case 0x01: return 44;            /* ETHTOOL_GSET: struct ethtool_cmd */
+    case 0x03: return ETHTOOL_BUF;   /* ETHTOOL_GDRVINFO: struct ethtool_drvinfo */
+    case 0x0a: return 8;             /* ETHTOOL_GLINK: struct ethtool_value */
+    }
+    return 0;
+}
+
+static u64 ioctl_ethtool(CPU *c, int fd, u64 arg) {
+    struct stat st;
+    if (fstat(fd, &st) != 0) return host_err();
+    if (!S_ISSOCK(st.st_mode)) return (u64)(s64)-ENOTTY;
+    u8 req[G_IFREQ_SZ];
+    u32 ecmd;
+    u64 data;
+    if (copy_from_guest(c, req, arg, sizeof req) < 0) return (u64)(s64)-EFAULT;
+    memcpy(&data, req + G_IFREQ_DATA, sizeof data);
+    if (copy_from_guest(c, &ecmd, data, sizeof ecmd) < 0) return (u64)(s64)-EFAULT;
+    size_t size = ethtool_size(ecmd);
+    if (!size) return emu_unsupported(c, "ethtool command", ecmd, NULL, -EOPNOTSUPP);
+    u8 buf[ETHTOOL_BUF];
+    if (copy_from_guest(c, buf, data, size) < 0) return (u64)(s64)-EFAULT;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof ifr);
+    memcpy(ifr.ifr_name, req, sizeof ifr.ifr_name);
+    ifr.ifr_data = (void *)buf;
+    int r = ioctl(fd, G_SIOCETHTOOL, &ifr);
+    if (r < 0) return host_err();
+    if (copy_to_guest(c, data, buf, size) < 0) return (u64)(s64)-EFAULT;
+    return (u64)r;
+}
 
 /* What the host's refusal (errno) of `cmd` with `arg` -- the very argument the
  * host was handed -- is to the guest: see above. */
@@ -2806,9 +2851,16 @@ SYSDEF(ioctl) {
         int r = ioctl((int)a0, 0x5441, (unsigned long)(unsigned)oflags_g2h((int)a2));
         return r < 0 ? host_err() : (u64)r;
     }
+    if (cmd == G_SIOCETHTOOL) return ioctl_ethtool(c, (int)a0, a2);
     const IoctlEnt *e = NULL;
     for (size_t i = 0; i < sizeof ioctl_tab / sizeof ioctl_tab[0]; i++)
         if (ioctl_tab[i].cmd == cmd) { e = &ioctl_tab[i]; break; }
+    /* The descriptor is looked up before the command (ksys_ioctl's fdget,
+     * which an O_PATH one fails too). */
+    if (!e) {
+        int fl = fcntl((int)a0, F_GETFL);
+        if (fl < 0 || (fl & O_PATH)) return (u64)(s64)-EBADF;
+    }
     if (!e) return emu_unsupported(c, "ioctl", cmd, NULL, -ENOTTY);
     if (e->size == 0) {
         /* The argument is the guest's 64-bit word, and a 32-bit host takes 32.

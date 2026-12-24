@@ -3000,6 +3000,9 @@ check_fixture exechwm $'own peak covers what it touched: 1\nthe new image\'s pea
 # The numbers the host's mask cannot hold, sent to a process whose main thread
 # blocks them: a thread that has one unblocked takes it (signal.c, sync_leave).
 check_fixture syncsigshared $'11: default=killed:11 handler=exit:0 late=exit:0 sigtimedwait=exit:0\n7: default=killed:7 handler=exit:0 late=exit:0 sigtimedwait=exit:0\n4: default=killed:4 handler=exit:0 late=exit:0 sigtimedwait=exit:0\n8: default=killed:8 handler=exit:0 late=exit:0 sigtimedwait=exit:0\n5: default=killed:5 handler=exit:0 late=exit:0 sigtimedwait=exit:0\n31: default=killed:31 handler=exit:0 late=exit:0 sigtimedwait=exit:0'
+# The descriptor is judged before the command; BLKRRPART and FITRIM reach the
+# file, SIOCETHTOOL's fixed-size commands the interface.
+check_fixture ioctldev $'SG_IO, not open: errno=9\nunknown command, not open: errno=9\nFITRIM on procfs: errno=25\nFITRIM, not open: errno=9\nBLKRRPART on a file: errno=25\nBLKRRPART on a directory: errno=25\nGLINK lo: ok 0\nGLINK lo: cmd=10 data=1\nGLINK, no such interface: errno=19\nGLINK, no such interface: data=77\nGLINK, bad pointer: errno=14\nSIOCETHTOOL, bad ifreq: errno=14\nSIOCETHTOOL on a file: errno=25\nSIOCETHTOOL, not open: errno=9'
 # A path below a device node is ENOTDIR from every call that takes one. The
 # rootfs here is the host's /, which has the node; the same fixture runs
 # against a rootfs with an empty /dev beside the other $ALPINE cases.
