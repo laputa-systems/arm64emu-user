@@ -80,14 +80,13 @@ Run 51615284194 (`9fc604f`) ran every test, not a sample:
 | Crabc, 786 tests | 778 ok, 3 failed, 5 ignored | 778 ok, 3 failed, 5 ignored |
 
 Every difference has a cause in `bench/corpus/baseline-full.txt`, and a full run
-now passes or fails on it ([corpus comparison](corpus.md)). The 113 that do not
+now passes or fails on it ([corpus comparison](corpus.md)). The 108 that do not
 depend on speed:
 
 | Cause | Tests |
 |---|---|
 | namespaces, which are not created (known limitations); the tests skip | 91 |
 | Landlock, unsupported by design; the tests skip | 7 |
-| paths deeper than `PATH_MAX` | 5 |
 | `mountpoint --show` needs `statmount`, which the advertised 6.1 kernel lacks | 3 |
 | no pid 1, because a guest sees only guest processes | 2 |
 | the guest's own empty kernel log; the first process has no parent; a native test that another one's leftover user fails | 1 each |
@@ -118,6 +117,7 @@ are the environment. 20 were emulator defects, of which 14 are fixed. The fixes:
 | the mount and file system type of a descriptor or a bind | `mntfd` |
 | the name of a unix socket bound to a path | `unixname` |
 | close-on-exec descriptors stayed open while the new image loaded | `execcloexec` |
+| lookups below a directory whose path is longer than `PATH_MAX`, five tests, after that run | `deeppath`, `deepcontain` |
 
 One more fix, for `F_DUPFD` on a closed descriptor (`fcntlcmd`), lets a test run
 that skipped. The emulated run also binds the host's `/dev` now, as the native
@@ -129,9 +129,6 @@ rate limit, which a hosted runner is too slow to reach, so it is listed as flaky
 
 Left open:
 
-- **Paths deeper than `PATH_MAX`** need a change to the path resolver, which
-  turns every directory descriptor into one guest path string of at most
-  `PATH_MAX`. It would have to walk from the descriptor instead.
 - **`/proc/self/exe`** is the path the program was opened by. Once that file is
   removed or replaced, a kernel still opens the running image and the emulator
   does not. It would have to hold the image open, and a descriptor of its own

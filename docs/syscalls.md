@@ -644,6 +644,56 @@ tree, since the two walks run at different instants and a guest racing its own
 mounts (`tests/fixtures/bindrace.c`) makes them differ for a reason that is not
 a bug; the suite runs one such check over a deliberately quiescent workload.
 
+### Below `PATH_MAX`
+
+A kernel's walk holds a directory, not a name, so a descriptor or a cwd goes on
+working where the path to it is longer than `PATH_MAX`. That is how a program
+removes or lists such a tree: with relative names from descriptors. The host has
+no name to give for such a directory (`/proc/self/fd/N` and `getcwd` answer
+`ENAMETOOLONG`), so the walk above has no string to start from, and it hands over
+to `path_deep` (`src/path.c`). It also does so when a path fits but its canonical
+form does not. `path_deep` is the same fold with the canonical path kept
+relative to a directory descriptor: links are read below that directory, `..`
+cancels a component, and the same no-symlink pin certifies the result. It costs
+the common route nothing, because it starts only where that route used to answer
+`EBADF` or `ENAMETOOLONG`.
+
+Containment holds for the same reasons, stated for a descriptor:
+
+- The host never follows a link for it. A relative link is spliced into the
+  walk, and an absolute one goes back to the string walk, which re-roots it at
+  the guest's root.
+- The one step the host takes is `..` out of the starting directory, and only
+  while that directory has no name. The rootfs and every bind source have one, so
+  a directory without a name lies strictly below one of them, and its parent is
+  still inside wherever a concurrent rename has moved it. As soon as the
+  directory has a name the string walk takes over, with its clamps.
+- Every deep walk first climbs to the nearest ancestor that has a name
+  (`deep_anchor`) and requires it to be in the rootfs, under a bind or in a
+  passthrough zone. The climb doubles its steps up to 1,024, and an answer
+  is reused for a second or two, because a program that walks a tree asks about
+  one directory after its neighbour. The same ancestor decides whether a read-only bind covers the target.
+
+A link the walk cannot read is the other way in. Below `/proc/self/fd/N` of a
+directory without a name the walk used to take the link for an ordinary entry and
+let the host resolve the rest, symlinks against the host's own root. It now walks
+from the directory, and any other unreadable `/proc` link in the middle of a
+path is an error.
+
+`PathPin.host` and the canonical path of such a target end in a component longer
+than `NAME_MAX` (`path_is_deep`): prefix tests still say which mount and zone it
+is in, and using it as a name fails. Callers that would keep the name refuse with
+`ENAMETOOLONG`: `execve` and `execveat` of a program down there, `chroot`, and
+both operands of a mount. Two answers differ from a kernel's. `getcwd` is
+`ENAMETOOLONG` as soon as the *host* path is too long, which is the length of the
+rootfs prefix earlier; and a lookup is `EACCES` when an ancestor between the
+directory and the first name may not be searched, where a kernel does not look at
+the ancestors of a descriptor.
+
+`tests/c/deeppath.c` compares the calls with the oracle, and
+`tests/fixtures/deepcontain.c` tries to leave the rootfs from down there, holds a
+read-only bind and checks the `RESOLVE_*` rules.
+
 ### The guest's `openat2`
 
 A guest `openat2` is the same walk with its `RESOLVE_*` rules applied while

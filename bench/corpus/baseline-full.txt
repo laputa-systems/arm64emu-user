@@ -37,7 +37,6 @@ core/tests/test-dhcp-world.xsh::test_a_support_replaced_under_the_same_job_name_
 core/tests/test-dhcp-world.xsh::test_supports_do_not_outlive_a_driver_killed_mid_scenario	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
 core/tests/test-dhcp-world.xsh::test_the_veth_peer_is_created_with_the_requested_name_in_the_server_namespace	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
 core/tests/test-dmesg.xsh::test_dmesg_reports_a_denied_kernel_buffer_as_a_diagnostic	ok	skipped	environment	syslog(2) answers from an empty log of the guest's own, as an unrestricted kernel does; the native runner refuses it, so the test skips
-core/tests/test-du.xsh::test_du_walks_long_paths_from_unreadable_cwd	ok	failed	emulator defect	a path deeper than PATH_MAX: the resolver turns a directory descriptor into one guest path of at most PATH_MAX (docs/roadmap.md, The full corpus)
 core/tests/test-ethtool.xsh::test_channels_are_read_and_changed_on_a_veth_pair	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
 core/tests/test-ethtool.xsh::test_command_line_forms_and_json	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
 core/tests/test-ethtool.xsh::test_driver_information_matches_the_reference_layout	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
@@ -49,8 +48,6 @@ core/tests/test-ethtool.xsh::test_settings_report_matches_the_reference_layout	o
 core/tests/test-ethtool.xsh::test_statistics_names_and_values_come_from_the_driver	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
 core/tests/test-ethtool.xsh::test_unsupported_operations_report_the_kernel_reason	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
 core/tests/test-fdu-scan.xsh::test_fdu_scan_excludes_mounted_filesystems_and_bind_mounts	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
-core/tests/test-gnu-du.xsh::test_gnu_du_long_from_unreadable_log	ok	failed	emulator defect	a path deeper than PATH_MAX: the resolver turns a directory descriptor into one guest path of at most PATH_MAX (docs/roadmap.md, The full corpus)
-core/tests/test-gnu-rm.xsh::test_gnu_rm_deep_2_log	ok	failed	emulator defect	a path deeper than PATH_MAX: the resolver turns a directory descriptor into one guest path of at most PATH_MAX (docs/roadmap.md, The full corpus)
 core/tests/test-ifconfig.xsh::test_ifconfig_adds_and_deletes_ipv6_addresses_and_renames	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
 core/tests/test-ifconfig.xsh::test_ifconfig_default_listing_hides_down_interfaces	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
 core/tests/test-ifconfig.xsh::test_ifconfig_lists_interfaces_addresses_and_aliases_from_the_kernel	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
@@ -83,7 +80,6 @@ core/tests/test-nsenter.xsh::test_nsenter_resets_credentials_when_entering_a_use
 core/tests/test-nsenter.xsh::test_nsenter_sets_the_root_and_working_directories	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
 core/tests/test-nsenter.xsh::test_nsenter_takes_namespace_files_by_name	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
 core/tests/test-nsenter.xsh::test_nsenter_without_a_pid_or_time_namespace_does_not_fork	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
-core/tests/test-rm.xsh::test_rm_recursive_removes_hierarchy_deeper_than_path_max	ok	failed	emulator defect	a path deeper than PATH_MAX: the resolver turns a directory descriptor into one guest path of at most PATH_MAX (docs/roadmap.md, The full corpus)
 core/tests/test-route.xsh::test_route_adds_and_deletes_ipv6_routes	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
 core/tests/test-route.xsh::test_route_adds_routes_and_lists_them_in_the_reference_layout	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
 core/tests/test-route.xsh::test_route_deletes_by_destination_and_wildcard_metric	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
@@ -105,7 +101,6 @@ core/tests/test-unshare.xsh::test_unshare_runs_the_login_shell_without_a_command
 core/tests/test-unshare.xsh::test_unshare_user_namespace_without_a_map_has_the_overflow_uid	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
 core/tests/test-util-linux-storage-regressions.xsh::test_util_linux_lsns_selects_and_releases_a_live_user_namespace	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
 core/tests/test-uu-cat.xsh::test_uu_cat_write_fast_fallthrough_uses_flush	ok	failed	environment	a guest sees no process outside it, so there is no pid 1
-core/tests/test-uu-rm.xsh::test_uu_rm_rm_recursive_very_deep_hierarchy	ok	skipped	emulator defect	a path deeper than PATH_MAX: the resolver turns a directory descriptor into one guest path of at most PATH_MAX (docs/roadmap.md, The full corpus)
 core/tests/test-uu-support.xsh::test_uu_support_applets_cannot_set_the_system_clock_as_namespace_root	ok	skipped	environment	namespaces are refused with EPERM by design (docs/syscalls.md, Namespaces), so the test skips
 dev/tests/test-gates.xsh::test_bounded_gate_timeout_consumes_leader_and_descendant_cleanup	ok	skipped	environment	the first guest process has no parent inside the guest (getppid is 0), so the test skips
 dev/tests/test-gates.xsh::test_product_observer_can_run_after_cargo_relinks_the_driver	ok	failed	emulator defect	/proc/self/exe names the path the program was opened by, so it is gone once that file is removed (docs/roadmap.md, The full corpus)

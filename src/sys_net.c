@@ -182,11 +182,9 @@ static int unix_path_in(CPU *c, struct sockaddr_storage *ss, socklen_t *sl,
     }
     gpath[i] = 0;
     PathPin pin;
-    char canon[PATH_MAX];
-    int r = path_resolve(c->m, G_AT_FDCWD, gpath,
-                         follow ? 0 : PATH_NOFOLLOW_LAST, pin.host, canon);
+    int r = path_resolve_pin(c->m, G_AT_FDCWD, gpath,
+                             follow ? 0 : PATH_NOFOLLOW_LAST, &pin, NULL);
     if (r < 0) return r;
-    if ((r = path_pin(c->m, canon, pin.host, &pin)) < 0) return r;
     if (!pin.pinned) {                         /* nothing to pin (the /proc zone) */
         size_t hl = strlen(pin.host);
         if (hl + 1 > sizeof un->sun_path) { path_unpin(&pin); return -ENAMETOOLONG; }
