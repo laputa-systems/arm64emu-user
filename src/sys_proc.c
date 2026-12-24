@@ -2096,7 +2096,13 @@ SYSDEF(clone) {
          * is drained only while this address space has one thread, so the
          * count must never lag behind reality. */
         as_thread_enter(&m->as);
+        /* Everything blocked until the thread has set itself up and opens its
+         * own mask (thread_entry): a signal of the process's caught by a
+         * thread with no tid yet has nowhere to go (sig_pass_on), and only the
+         * main thread may queue one to the process again as it was sent. */
+        u64 hmask = sig_fork_block();
         int e = pthread_create(&t->host, &at, thread_entry, t);
+        sig_fork_unblock(hmask);
         pthread_attr_destroy(&at);
         if (e) { as_thread_enter_undo(&m->as); free(t); return (u64)(s64)-EAGAIN; }
         s32 tid;

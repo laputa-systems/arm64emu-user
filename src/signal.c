@@ -323,9 +323,9 @@ static void sigq_gate(void *uctx) {
 }
 
 /* A signal that reached a thread with no guest in it: one of the emulator's
- * own (or a guest's, in the instant before it is one). They start with
- * everything blocked, but musl opens 33 and 34 in every thread it starts. The
- * process gets it back, for a guest thread to take. */
+ * own, or a guest's before it is set up (sys_proc.c, thread_entry). They start
+ * with everything blocked, but musl opens 33 and 34 in every thread it starts.
+ * The process gets it back, for a guest thread to take. */
 static int sig_pass_on(int sig, siginfo_t *si, void *uctx) {
     if (g_tls.tid) return 0;
     frame_block(uctx, 1ULL << (sig - 1));

@@ -136,6 +136,9 @@ handing back whatever it grew into. What is sent to the child itself is its own
 from the instant it exists, and a queue emptied after the fork could not tell it
 from the parent's: so the host `fork` runs with every signal blocked
 (`sig_fork_block`), and the child lets them in once the inherited queue is gone.
+A new guest thread starts the same way, and opens its own mask once it is set up:
+one that caught a signal before then could not queue it or give it back, and a
+`SIGBUS` sent as a program made a thread was lost (`tests/fixtures/startsig.c`).
 
 An `execve` keeps the queue, as a kernel keeps what is pending: a signal caught
 since the last boundary, or held there because its number is never blocked on
