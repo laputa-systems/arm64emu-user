@@ -671,8 +671,9 @@ Containment holds for the same reasons, stated for a descriptor:
 - Every deep walk first climbs to the nearest ancestor that has a name
   (`deep_anchor`) and requires it to be in the rootfs, under a bind or in a
   passthrough zone. The climb doubles its steps up to 1,024, and an answer
-  is reused for a second or two, because a program that walks a tree asks about
-  one directory after its neighbour. The same ancestor decides whether a read-only bind covers the target.
+  is reused for a second or two, for the directory and the first few above it,
+  because a program that walks a tree asks about one directory after its
+  neighbour. The same ancestor decides whether a read-only bind covers the target.
 
 A link the walk cannot read is the other way in. Below `/proc/self/fd/N` of a
 directory without a name the walk used to take the link for an ordinary entry and

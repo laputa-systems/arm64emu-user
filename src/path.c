@@ -2055,11 +2055,12 @@ static int deep_anchor(struct Machine *m, int fd, char *out) {
     int r = fd_host_name(fd, out), at = fd, step = 1, down = 0;
     int deep = r == -ENAMETOOLONG;
     u32 when = 0;
-    struct stat self, st;
+    struct stat seen[8];       /* `fd` and the first directories on the way up */
+    int nseen = 1;
     if (deep) {
         when = deep_clock();
-        if (fstat(fd, &self) != 0) return -errno;
-        if (deep_recall(&self, out, &when)) r = 0;
+        if (fstat(fd, &seen[0]) != 0) return -errno;
+        if (deep_recall(&seen[0], out, &when)) r = 0;
     }
     while (r == -ENAMETOOLONG) {
         int up = open_up(at, step);
@@ -2068,7 +2069,11 @@ static int deep_anchor(struct Machine *m, int fd, char *out) {
         if (r == -ENAMETOOLONG) {
             if (at != fd) close(at);
             at = up;
-            if (fstat(at, &st) == 0 && deep_recall(&st, out, &when)) { r = 0; break; }
+            struct stat st;
+            if (fstat(at, &st) == 0) {
+                if (deep_recall(&st, out, &when)) { r = 0; break; }
+                if (nseen < 8) seen[nseen++] = st;
+            }
             if (!down && step < MAX_STEP) step *= 2;
         } else {
             close(up);
@@ -2085,7 +2090,7 @@ static int deep_anchor(struct Machine *m, int fd, char *out) {
     if (bind_of_host(m, out, NULL) >= 0 ||
         (!strncmp(out, m->rootfs, rl) && (out[rl] == '/' || out[rl] == 0)) ||
         (special_host_path(m, out, zone) && !strcmp(zone, out))) {
-        if (deep) deep_remember(&self, out, when);
+        while (deep && nseen > 0) deep_remember(&seen[--nseen], out, when);
         return 0;
     }
     return -ENOENT;
@@ -2524,15 +2529,19 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
              * through and the host performs the kernel's own reopen of that fd,
              * which is what keeps O_TMPFILE publishing working and is the only
              * thing that can open an anonymous target (pipe:[N], socket:[N]).
-             * With a remainder still to walk, splice the guest view instead, so
-             * the rest of the path stays under containment. */
+             * With a remainder still to walk, go on from the guest view instead,
+             * so the rest of the path stays under containment. The kernel gave
+             * that name for the object itself, so like a dirfd's it has no
+             * symlink left to read, and the pin asks again. */
             if (proc_zone_path(hostbuf)) {
                 if (last || tgt[0] != '/') continue;
-                char gview[PATH_MAX];
-                if (host_fd_guest_path(m, tgt, gview, NULL) < 0) return -ENAMETOOLONG;
-                if (strlen(gview) + 1 > sizeof tgt) return -ENAMETOOLONG;
-                strcpy(tgt, gview);
-                tn = (ssize_t)strlen(tgt);
+                if (++nlinks > 40) return -ELOOP;
+                if (host_fd_guest_path(m, tgt, canon, NULL) < 0) return -ENAMETOOLONG;
+                depth = canon_depth(canon, croot);
+                trusted = 0;              /* a file, or removed: ".." asks */
+                if ((flags & PATH_NO_XDEV) && (r = path_mount_step(m, canon, &here)) < 0)
+                    return r;
+                continue;
             }
         }
         if (++nlinks > 40) return -ELOOP;
