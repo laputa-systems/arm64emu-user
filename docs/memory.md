@@ -809,7 +809,13 @@ The resident set is sampled with `mincore(2)` over the host backing, since that
 backing **is** the guest's memory and what the guest has touched is the host
 kernel's business — nothing here is told about a fault. `VmHWM` is therefore a
 high-water mark over the samples actually taken: a guest watching its own
-footprint reads repeatedly and misses nothing between its own reads. A host
+footprint reads repeatedly and misses nothing between its own reads. Another
+guest process's is the host's own mark, bounded; an `execve` starts it again
+through `/proc/self/clear_refs`, because the new image runs in the same host
+process and a kernel gives it a new address space with a mark of its own
+(`exec_reset_peak`, `tests/fixtures/exechwm.c`). `getrusage(RUSAGE_SELF)` keeps
+the highest of all images, as a kernel does, but the `ru_maxrss` that a parent's
+`wait4` returns covers the last image alone. A host
 that cannot answer `mincore` — a sandbox or a seccomp policy between the
 emulator and the kernel — falls back to the host file's own figures, bounded
 as below; `A64_MINCORE_FORCE_FAIL=1` selects that tier anywhere, and the suite

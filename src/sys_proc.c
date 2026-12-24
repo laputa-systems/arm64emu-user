@@ -267,6 +267,27 @@ void task_locks_reinit(void) { pthread_mutex_init(&task_lock_, NULL); }
 static s64 g_cmaxrss;
 static s64 g_cut_us, g_cst_us, g_creaped;
 
+/* The peak resident set belongs to the image (mm->hiwater_rss) and an execve
+ * starts the next one from nothing, while getrusage(RUSAGE_SELF) keeps the
+ * highest of them all (signal->maxrss, folded in by exec_mmap). This process
+ * execs in place, so the host is told to start its mark again -- "5" to
+ * clear_refs -- and the old image's peak is kept here. A host whose kernel has
+ * no clear_refs keeps the old mark, as every host did. A parent waiting for
+ * this process reads the host's ru_maxrss, which then holds the last image's
+ * peak alone. */
+static s64 g_exec_maxrss;
+
+static void exec_reset_peak(void) {
+    struct rusage ru;
+    if (getrusage(RUSAGE_SELF, &ru) == 0 && (s64)ru.ru_maxrss > g_exec_maxrss)
+        g_exec_maxrss = (s64)ru.ru_maxrss;
+    int fd = open("/proc/self/clear_refs", O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t n = write(fd, "5", 1);
+    (void)n;
+    close(fd);
+}
+
 static void children_reaped(s64 maxrss, s64 ut_us, s64 st_us) {
     s64 cur = __atomic_load_n(&g_cmaxrss, __ATOMIC_RELAXED);
     while (maxrss > cur &&
@@ -2289,6 +2310,7 @@ SYSDEF(clone) {
         m->leader_parked = 0;
         m->group_exit_code = 0;
         g_cmaxrss = 0;                    /* a new process has reaped nothing */
+        g_exec_maxrss = 0;                /* ...and has exec'd nothing */
         g_cut_us = g_cst_us = g_creaped = 0;
         jit_fork_child();                 /* fork discipline for the JIT state */
         /* What the parent asked fork to leave out of this child, or to hand it
@@ -3616,6 +3638,7 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
     sprof_exec_boundary();
     as_destroy(&m->as);
     as_reinit_live(&m->as);
+    exec_reset_peak();
     memset(&g_tls.pend_exc, 0, sizeof g_tls.pend_exc);
     g_tls.clear_child_tid = 0;
     g_tls.tagged_addr_ctrl = 0;   /* flush_tagged_addr_state: execve clears it */
@@ -5234,6 +5257,8 @@ SYSDEF(getrusage) {
         children_rusage(&ru);
     } else if (getrusage((int)(s32)a0, &ru) < 0) {
         return host_err();
+    } else if ((s64)ru.ru_maxrss < g_exec_maxrss) {
+        ru.ru_maxrss = (long)g_exec_maxrss;
     }
     GRusage g;
     rusage_out(&g, &ru);

@@ -2994,6 +2994,9 @@ check_fixture execsched $'after: cpus=1 first=1 policy=3 nice=15 ioprio=2/6'
 # setpgid on a child: EACCES once it has execed, EPERM in another session,
 # EINVAL for a negative group before either.
 check_fixture setpgidexec $'fork: ready=1 into ours=0 its own=0 no such group=-1 negative=-22\nfork: leads its group=1\nfork: reaped=-3\nexec: ready=1 into ours=-13 its own=-13 no such group=-13 negative=-22\nexec: leads its group=1\nexec: reaped=-3\nsession: ready=1 into ours=-1 its own=-1 no such group=-1 negative=-22\nsession: leads its group=1\nsession: reaped=-3'
+# The peak resident set is the image's, for a reader of another process's
+# status: an execve starts it again.
+check_fixture exechwm $'own peak covers what it touched: 1\nthe new image\'s peak is its own: 1\nreaped: 1'
 # A path below a device node is ENOTDIR from every call that takes one. The
 # rootfs here is the host's /, which has the node; the same fixture runs
 # against a rootfs with an empty /dev beside the other $ALPINE cases.
