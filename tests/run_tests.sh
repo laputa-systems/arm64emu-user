@@ -3018,6 +3018,7 @@ check_fixture execsched $'after: cpus=1 first=1 policy=3 nice=15 ioprio=2/6'
 check_fixture setpgidexec $'fork: ready=1 into ours=0 its own=0 no such group=-1 negative=-22\nfork: leads its group=1\nfork: reaped=-3\nexec: ready=1 into ours=-13 its own=-13 no such group=-13 negative=-22\nexec: leads its group=1\nexec: reaped=-3\nsession: ready=1 into ours=-1 its own=-1 no such group=-1 negative=-22\nsession: leads its group=1\nsession: reaped=-3'
 # The peak resident set is the image's, for a reader of another process's
 # status: an execve starts it again.
+check_fixture execcloexec $'no reader once vfork returned: 50 of 50\nimages run: 50 of 50'
 check_fixture exechwm $'own peak covers what it touched: 1\nthe new image\'s peak is its own: 1\nreaped: 1'
 # The numbers the host's mask cannot hold, sent to a process whose main thread
 # blocks them: a thread that has one unblocked takes it (signal.c, sync_leave).

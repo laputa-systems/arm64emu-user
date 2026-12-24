@@ -2188,8 +2188,11 @@ guest).
 
 `do_execve` (`src/sys_proc.c`) resolves the target through `path.c`, checks that
 the guest may **execute** it, handles a `#!` shebang loop (depth 4, rebuilding
-argv), and for an ELF64/AArch64 file performs an **in-process reload**: tear down
-the address space, close CLOEXEC fds, reset signal handlers, and `load_elf`.
+argv), and for an ELF64/AArch64 file performs an **in-process reload**: close the
+CLOEXEC fds, tear down the address space, reset signal handlers, and `load_elf`.
+The descriptors go first, before a `vfork` parent is released, because the load
+takes long enough for another process to notice one that is still open
+(`tests/fixtures/execcloexec.c`).
 
 The `#!` line is read the way `load_script` (binfmt_script.c, 5.1+) reads it,
 out of a 256-byte zero-padded buffer that is never NUL-terminated by itself. A

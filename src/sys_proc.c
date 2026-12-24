@@ -2724,7 +2724,8 @@ void guest_fd_close_inherited(void) {
     for (int fd = 3; fd < hi; fd++) close(fd);   /* matches the walks above */
 }
 
-static void exec_close_cloexec(struct Machine *m) {
+/* imgfd and ifd are the image's own descriptors, still to be loaded from. */
+static void exec_close_cloexec(struct Machine *m, int imgfd, int ifd) {
     int stack[64], *cl = stack;
     size_t n = 0, cap = sizeof stack / sizeof stack[0];
     DIR *d = opendir("/proc/self/fd");
@@ -2742,6 +2743,7 @@ static void exec_close_cloexec(struct Machine *m) {
             fd = probe++;
         }
         if (fd >= g_fd_ceiling) continue;   /* not reachable by the guest */
+        if (fd == imgfd || fd == ifd) continue;
         int fl = fcntl(fd, F_GETFD);
         if (fl < 0 || !(fl & FD_CLOEXEC)) continue;
         if (n == cap) {
@@ -3611,6 +3613,14 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
         m->dethread_personality = np;   /* for the main thread, if it is not us */
     }
     robust_list_exit_self(c);   /* exec_mm_release: this thread's robust futexes */
+    fdheld_exec_clear();     /* the descriptors de_thread's dead siblings held
+                              * go to the CLOEXEC walk below; forget them, or
+                              * a fork child of the new image would close
+                              * whatever reused their numbers */
+    /* Here, and not after the load, which takes long enough for another
+     * process to see a pipe held open; and ahead of the vfork parent's
+     * release, which must not find one. */
+    exec_close_cloexec(m, imgfd, ifd);
     vfork_child_flush(c);       /* ...and a vfork child's writes to its parent,
                                  * released here as exec_mmap releases it */
     if (raise_uid || raise_gid) {
@@ -3623,10 +3633,6 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
     }
     shm_detach_all(m);       /* System V shm attaches do not survive execve;
                               * SEM_UNDO lists and m->sem_undo_used do */
-    fdheld_exec_clear();     /* the descriptors de_thread's dead siblings held
-                              * go to the CLOEXEC walk below; forget them, or
-                              * a fork child of the new image would close
-                              * whatever reused their numbers */
     ptimers_exec_clear();    /* POSIX timers do not survive execve */
     /* Reload the address space in place, leaving as.nthreads untouched: the
      * threads de_thread left alive go on sharing this one (as_init's fresh
@@ -3672,7 +3678,6 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
         guest_terminate_by_signal(c, SIGSEGV);
     }
     sprof_image_ready(canon);
-    exec_close_cloexec(m);   /* CLOEXEC fds die here, as on a real execve */
     /* A new image generation, and the counter the run loop watches moves with
      * it: any thread still holding the old one is now out of date and leaves. */
     u32 img = __atomic_add_fetch(&m->image_gen, 1, __ATOMIC_ACQ_REL);
