@@ -3135,6 +3135,24 @@ int guest_stop_pending(struct Machine *m) {
 }
 
 
+/* execve keeps the exec'ing thread's scheduling state (the kernel keeps the
+ * task): its CPUs, policy, nice value and I/O priority. The image lands on the
+ * main host thread, so they are put on that one -- by the exec'ing thread,
+ * which these calls let name another. Best effort: an unprivileged host does
+ * not lower a nice value the main thread had raised. */
+static void sched_hand_over(s32 leader) {
+    unsigned long mask[4096 / sizeof(unsigned long)];
+    long n = syscall(SYS_sched_getaffinity, 0, sizeof mask, mask);
+    if (n > 0) syscall(SYS_sched_setaffinity, leader, (size_t)n, mask);
+    u64 mine[16] = { 0 }, its[16] = { 0 };
+    if (syscall(SYS_sched_getattr, 0, mine, sizeof mine, 0) == 0 &&
+        syscall(SYS_sched_getattr, leader, its, sizeof its, 0) == 0 &&
+        memcmp(mine, its, sizeof mine))
+        syscall(SYS_sched_setattr, leader, mine, 0);
+    long io = syscall(SYS_ioprio_get, 1, 0);
+    if (io >= 0) syscall(SYS_ioprio_set, 1, leader, (int)io);
+}
+
 /* Bring the thread group down to this thread plus the main thread, so the
  * address space can be replaced under nobody. Returns 0 with *carrier_is_me
  * saying whether the caller keeps the new image or hands it over, or -errno
@@ -3228,7 +3246,10 @@ static int dethread_begin(CPU *c, const char *gpath, int *carrier_is_me) {
     for (u64 ms = 0;; ms++) {
         if (__atomic_load_n(&m->as.nthreads, __ATOMIC_ACQUIRE) <= want) {
             int tasks = host_task_count();
-            if (tasks < 0 || tasks <= want || ms >= DT_TASKS_MS) return 0;
+            if (tasks < 0 || tasks <= want || ms >= DT_TASKS_MS) {
+                if (!*carrier_is_me) sched_hand_over(leader);
+                return 0;
+            }
         }
         dethread_die_if_fatal(c);
         dt_nap(1000);
@@ -4369,7 +4390,14 @@ static int pid_visible(s32 pid) { return pid == 0 || proctab_has_task(pid); }
 
 SYSDEF(setpgid) {
     s32 pid = (s32)a0, pgid = (s32)a1;
+    if (pgid < 0) return (u64)(s64)-EINVAL;
     if (!pid_visible(pid)) return (u64)(s64)-ESRCH;
+    /* A child of ours, in our session, that has run an execve stays where it
+     * is (PF_FORKNOEXEC). The host process under it never execs, so the host
+     * would move it. */
+    if (pid && pid != (s32)getpid() && proctab_child_execed(pid) &&
+        getsid((pid_t)pid) == getsid(0))
+        return (u64)(s64)-EACCES;
     /* The group joined is a set the guest becomes signalable as part of (see
      * owner_allowed in sys_file.c for the same rule): only one a guest process
      * leads, so it holds guest processes and nothing else. 0 is "the target's
@@ -4884,8 +4912,8 @@ enum { G_PRIO_PROCESS = 0, G_PRIO_PGRP = 1, G_PRIO_USER = 2 };
 static int prio_target(CPU *c, int which, u32 who, s32 *one) {
     switch (which) {
     case G_PRIO_PROCESS:
-        *one = who ? (s32)who : (s32)getpid();
-        if (!proctab_has_task(*one)) return -ESRCH;
+        *one = who ? (s32)who : g_tls.tid;   /* 0: the calling thread */
+        if (who && !proctab_has_task(*one)) return -ESRCH;
         return 0;
     case G_PRIO_PGRP:
         return 1;
@@ -5020,7 +5048,9 @@ SYSDEF(sched_yield) { (void)c;(void)a0;(void)a1;(void)a2;(void)a3;(void)a4;(void
 
 /* The scheduler family names its target task by tid, and 0 means "me". Guest
  * tids are host tids, so the same containment the signal syscalls apply is
- * needed here: a host task outside the guest is not one it may read or steer. */
+ * needed here: a host task outside the guest is not one it may read or steer.
+ * The four policy calls are made raw, since musl's wrappers only answer
+ * ENOSYS. */
 static int sched_target(s32 tid) {
     /* 0 is "me". A negative one addresses nothing at all and every one of
      * these syscalls answers the kernel's EINVAL for it, which containment
@@ -5037,7 +5067,7 @@ SYSDEF(sched_getparam) {
     if (!a1) return (u64)(s64)-EINVAL;
     if (!sched_target((s32)a0)) return (u64)(s64)-ESRCH;
     struct sched_param sp;
-    if (sched_getparam((pid_t)(s32)a0, &sp) < 0) return host_err();
+    if (syscall(SYS_sched_getparam, (pid_t)(s32)a0, &sp) < 0) return host_err();
     s32 prio = sp.sched_priority;
     if (copy_to_guest(c, a1, &prio, sizeof prio) < 0) return (u64)(s64)-EFAULT;
     return 0;
@@ -5052,7 +5082,7 @@ SYSDEF(sched_setparam) {
     s32 prio;
     if (copy_from_guest(c, &prio, a1, sizeof prio) < 0) return (u64)(s64)-EFAULT;
     struct sched_param sp = { .sched_priority = prio };
-    return sched_setparam((pid_t)(s32)a0, &sp) < 0 ? host_err() : 0;
+    return syscall(SYS_sched_setparam, (pid_t)(s32)a0, &sp) < 0 ? host_err() : 0;
 }
 
 SYSDEF(sched_setscheduler) {
@@ -5063,13 +5093,13 @@ SYSDEF(sched_setscheduler) {
     s32 prio;
     if (copy_from_guest(c, &prio, a2, sizeof prio) < 0) return (u64)(s64)-EFAULT;
     struct sched_param sp = { .sched_priority = prio };
-    return sched_setscheduler((pid_t)(s32)a0, (int)(s32)a1, &sp) < 0
+    return syscall(SYS_sched_setscheduler, (pid_t)(s32)a0, (int)(s32)a1, &sp) < 0
                ? host_err() : 0;
 }
 
 SYSDEF(sched_getscheduler) {
     if (!sched_target((s32)a0)) return (u64)(s64)-ESRCH;
-    int r = sched_getscheduler((pid_t)(s32)a0);
+    long r = syscall(SYS_sched_getscheduler, (pid_t)(s32)a0);
     return r < 0 ? host_err() : (u64)r;
 }
 
@@ -5146,6 +5176,45 @@ SYSDEF(sched_rr_get_interval) {
         return host_err();
     GTimespec g = { (s64)ts.tv_sec, (s64)ts.tv_nsec };
     return copy_to_guest(c, a1, &g, sizeof g) < 0 ? (u64)(s64)-EFAULT : 0;
+}
+
+/* sched_setattr and sched_getattr. struct sched_attr has one layout on every
+ * architecture and carries its own size, so the host reads and fills the
+ * guest's bytes and negotiates that size itself: E2BIG, with the size it knows
+ * written back, for a structure shorter than the first version or with bits
+ * set past what it knows. Its other refusals come before the task lookup, so a
+ * tid that is not the guest's is passed on as one that no task can have. */
+#define SCHED_ATTR_VER0 48
+#define SCHED_ATTR_MAX  4096       /* the kernel's PAGE_SIZE bound */
+#define NO_SUCH_TID     0x7fffffff /* above any pid_max */
+
+SYSDEF(sched_setattr) {
+    s32 tid = (s32)a0;
+    if (!a1 || tid < 0 || (u32)a2) return (u64)(s64)-EINVAL;
+    u64 buf[SCHED_ATTR_MAX / sizeof(u64)] = { 0 };
+    u32 size;
+    if (copy_from_guest(c, &size, a1, sizeof size) < 0) return (u64)(s64)-EFAULT;
+    u32 n = size ? size : SCHED_ATTR_VER0;
+    if (n >= SCHED_ATTR_VER0 && n <= SCHED_ATTR_MAX &&
+        copy_from_guest(c, buf, a1, n) < 0)
+        return (u64)(s64)-EFAULT;
+    memcpy(buf, &size, sizeof size);
+    if (syscall(SYS_sched_setattr, sched_target(tid) ? tid : NO_SUCH_TID, buf, 0) == 0)
+        return 0;
+    u64 e = host_err();
+    if (e == (u64)(s64)-E2BIG) copy_to_guest(c, a1, buf, sizeof size);
+    return e;
+}
+
+SYSDEF(sched_getattr) {
+    s32 tid = (s32)a0;
+    u32 size = (u32)a2;
+    if (!a1 || tid < 0 || size < SCHED_ATTR_VER0 || size > SCHED_ATTR_MAX || (u32)a3)
+        return (u64)(s64)-EINVAL;
+    u64 buf[SCHED_ATTR_MAX / sizeof(u64)] = { 0 };
+    if (!sched_target(tid)) return (u64)(s64)-ESRCH;
+    if (syscall(SYS_sched_getattr, tid, buf, size, 0) < 0) return host_err();
+    return copy_to_guest(c, a1, buf, size) < 0 ? (u64)(s64)-EFAULT : 0;
 }
 
 /* RUSAGE_CHILDREN as the guest's own children account for it: the host's

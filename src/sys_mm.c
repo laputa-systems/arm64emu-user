@@ -896,7 +896,7 @@ SYSDEF(madvise) {
                  * host backing of an anonymous region is always writable
                  * (guest_map_anon), which is what the software-enforced guest
                  * protection is layered on top of. */
-                memset(r->host + (va - r->start), 0, (size_t)(stop - va));
+                host_zero_backing(r->host + (va - r->start), (size_t)(stop - va));
             }
         }
         va = stop;

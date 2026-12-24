@@ -718,8 +718,16 @@ static int special_host_path(struct Machine *m, const char *canon, char *host_ou
             "/dev/null", "/dev/zero", "/dev/full", "/dev/random",
             "/dev/urandom", "/dev/tty", "/dev/ptmx",
         };
-        for (size_t i = 0; i < sizeof devok / sizeof devok[0]; i++)
-            if (!strcmp(canon, devok[i])) { strcpy(host_out, canon); return 1; }
+        /* A name below one of them goes to the host too, whose answer is the
+         * kernel's ENOTDIR; the rootfs, which has no such node, said ENOENT
+         * (tests/fixtures/belownode.c). */
+        for (size_t i = 0; i < sizeof devok / sizeof devok[0]; i++) {
+            size_t dl = strlen(devok[i]);
+            if (!strncmp(canon, devok[i], dl) && (canon[dl] == 0 || canon[dl] == '/')) {
+                strcpy(host_out, canon);
+                return 1;
+            }
+        }
         if (!strcmp(canon, "/dev/console")) { strcpy(host_out, "/dev/tty"); return 1; }
         if (!strncmp(canon, "/dev/pts", 8) &&
             (canon[8] == 0 || canon[8] == '/')) { strcpy(host_out, canon); return 1; }

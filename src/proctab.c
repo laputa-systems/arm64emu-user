@@ -144,10 +144,17 @@ struct ProcEnt {
      * for another process's prlimit64 and /proc/<pid>/limits: the host's
      * describe the emulator, whose NOFILE runs at its hard limit and whose
      * AS, DATA and STACK are never the guest's. A block read as one, under
-     * its own seqlock (rl_seq, 0 = never published); owner-written on every
-     * change, and seeded into a fork child's reservation by its parent. */
+     * its own seqlock (rl_seq, 0 = never published), and seeded into a fork
+     * child's reservation by its parent. Once published this is the table the
+     * owner itself reads, since another process's prlimit64 writes it too;
+     * every writer holds rl_lock, which is the holder's pid. */
     u32 rl_seq;
+    s32 rl_lock;
     GRlimit rlim[G_RLIM_NLIMITS];
+
+    /* The owner has run an execve: the kernel's PF_FORKNOEXEC cleared, which
+     * its parent's setpgid asks about. */
+    u8  execed;
 
     /* Whose signals the owner sends (proctab_ident): its real uid as the
      * guest knows it -- the fake one under --fake-id, which a setuid moves --
@@ -234,6 +241,13 @@ static void carry_clear(struct ProcEnt *e) {
         __atomic_store_n(&e->carry[i].idle_word, 0, __ATOMIC_RELAXED);
         __atomic_store_n(&e->carry[i].word, 0, __ATOMIC_RELAXED);
     }
+}
+
+/* A new process's: no limits published, no execve run. */
+static void rlim_exec_clear(struct ProcEnt *e) {
+    __atomic_store_n(&e->rl_seq, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->rl_lock, 0, __ATOMIC_RELAXED);
+    __atomic_store_n(&e->execed, 0, __ATOMIC_RELAXED);
 }
 
 /* Store a process's non-guest host tasks into its entry: tids first, count
@@ -2745,6 +2759,7 @@ int proctab_reserve(void) {
         __atomic_store_n(&e->pers_npub, 0, __ATOMIC_RELAXED);
         jc_clear(e);
         carry_clear(e);
+        rlim_exec_clear(e);
         slot_used(i);
         return i;
     }
@@ -2870,7 +2885,9 @@ void proctab_register_at(int rsv, s32 pid, const char *cmd, u32 len,
     if (claimed || (!reserved && e->start != start)) {
         carry_clear(e);
         jc_clear(e);
+        rlim_exec_clear(e);
     }
+    if (pid == (s32)getpid()) __atomic_store_n(&e->execed, 1, __ATOMIC_RELEASE);
     /* fetch_add, not load+store: two threads of one guest process can reach a
      * writer at once (a concurrent chdir via proctab_set_cwd), and a lost
      * update there would invert the parity the same way. Two adds per writer
@@ -3494,6 +3511,12 @@ static s32 host_ppid(s32 pid) {
     return (s32)pp;
 }
 
+int proctab_child_execed(s32 pid) {
+    struct ProcEnt *e = g_tab && pid > 0 ? entry_of(pid) : NULL;
+    return e && __atomic_load_n(&e->execed, __ATOMIC_ACQUIRE) &&
+           host_ppid(pid) == (s32)getpid();
+}
+
 int proctab_jc_take(int seltype, s32 selid, int stops, int conts, int keep,
                     s32 *pid, int *kind, int *code) {
     if (!g_tab || !proctab_jc_any()) return 0;
@@ -3601,9 +3624,69 @@ static void rlim_store(struct ProcEnt *e, const GRlimit *tab) {
     __atomic_store_n(&e->rl_seq, s + 2, __ATOMIC_RELEASE);
 }
 
+/* The table's writers: a few stores each, so a holder that is gone, or has held
+ * it for RL_LOCK_TRIES naps (stopped in the middle), is taken over from. */
+#define RL_LOCK_TRIES 2000
+
+static void rlim_lock(struct ProcEnt *e) {
+    s32 me = (s32)getpid();
+    for (int i = 0;; i++) {
+        s32 h = 0;
+        if (__atomic_compare_exchange_n(&e->rl_lock, &h, me, false,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED))
+            return;
+        if (((h != me && kill((pid_t)h, 0) < 0 && errno == ESRCH) || i >= RL_LOCK_TRIES) &&
+            __atomic_compare_exchange_n(&e->rl_lock, &h, me, false,
+                                        __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            u32 s = __atomic_load_n(&e->rl_seq, __ATOMIC_RELAXED);
+            if (s & 1) __atomic_store_n(&e->rl_seq, s + 1, __ATOMIC_RELEASE);
+            return;
+        }
+        struct timespec ts = { 0, 50 * 1000 };
+        nanosleep(&ts, NULL);
+    }
+}
+
+static void rlim_unlock(struct ProcEnt *e) {
+    __atomic_store_n(&e->rl_lock, 0, __ATOMIC_RELEASE);
+}
+
+/* The owner's first publication; what is there already stands. */
 void proctab_rlim_publish(const GRlimit *tab) {
     struct ProcEnt *e = own_entry();
-    if (e) rlim_store(e, tab);
+    if (!e) return;
+    rlim_lock(e);
+    if (!__atomic_load_n(&e->rl_seq, __ATOMIC_RELAXED)) rlim_store(e, tab);
+    rlim_unlock(e);
+}
+
+const GRlimit *proctab_rlim_own(void) {
+    struct ProcEnt *e = g_mem_ent;
+    if (!e) {
+        if (!g_tab || !(e = own_entry())) return NULL;
+        g_mem_ent = e;
+    }
+    return __atomic_load_n(&e->rl_seq, __ATOMIC_ACQUIRE) ? e->rlim : NULL;
+}
+
+int proctab_rlim_change(s32 pid, int res, const GRlimit *set, GRlimit *old) {
+    struct ProcEnt *e = g_tab ? resolve_entry(pid) : NULL;
+    if (!e) return -ESRCH;
+    rlim_lock(e);
+    u32 s = __atomic_load_n(&e->rl_seq, __ATOMIC_RELAXED);
+    int r = !s ? -ESRCH : set && set->rlim_max > e->rlim[res].rlim_max ? -EPERM : 0;
+    if (r == 0) {
+        if (old) *old = e->rlim[res];
+        if (set) {
+            __atomic_store_n(&e->rl_seq, s + 1, __ATOMIC_RELAXED);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            __atomic_store_n(&e->rlim[res].rlim_cur, set->rlim_cur, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->rlim[res].rlim_max, set->rlim_max, __ATOMIC_RELAXED);
+            __atomic_store_n(&e->rl_seq, s + 2, __ATOMIC_RELEASE);
+        }
+    }
+    rlim_unlock(e);
+    return r;
 }
 
 void proctab_rlim_seed(int slot, const GRlimit *tab) {

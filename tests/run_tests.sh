@@ -451,6 +451,12 @@ if [ -x "$ALPINE/bin/busybox" ]; then
 vfork child=1 waited=1 exited=1 status=0
 fork done rc=0" "$ALPINE" /tmp/ci_vfork
     rm -f "$ALPINE/tmp/ci_vfork"; fx_rm tests/fixtures/vfork.bin
+    # A path below a whitelisted device node: the rootfs has no such node, so
+    # resolving it there said ENOENT where every kernel says ENOTDIR.
+    "$AGCC" -O1 -static -o tests/fixtures/belownode.bin tests/fixtures/belownode.c 2>/dev/null &&
+        cp tests/fixtures/belownode.bin "$ALPINE/tmp/ci_belownode" &&
+        check_fakeid "path below a device node" $'/dev/null/x: errno=20\n/dev/zero/x: errno=20\n/dev/full/x: errno=20\n/dev/urandom/x: errno=20\n/dev/null/x/y: errno=20\n/dev/null/: errno=20\nlstat: errno=20\nopen: errno=20\ncreat: errno=20\naccess: errno=20\nreadlink: errno=20\nmkdir: errno=20\nunlink: errno=20\nchdir: errno=20\nlistxattr: errno=20\nllistxattr: errno=20\ngetxattr: errno=20\nmissing node: errno=2\nthe node itself: ok 0' "$ALPINE" /tmp/ci_belownode
+    rm -f "$ALPINE/tmp/ci_belownode"; fx_rm tests/fixtures/belownode.bin
     # access(2) has to answer from the GUEST's credentials against the file's
     # REMAPPED ownership. It used to answer from the host's, with a bypass for
     # fake root bolted on after: a guest that dropped to a non-root fake uid was
@@ -1380,6 +1386,29 @@ EOF
             fi
         else
             skip=$((skip+1)); echo "SKIP fixture: vachurn unaccounted (no rusage from the host)"
+        fi
+        # Pieces of a mapping given back -- a partial munmap, a mapping put over
+        # one, MADV_DONTNEED, a shrinking mremap -- give the host's pages back
+        # too, although the backing they are cut from lives on. 900 extra rounds
+        # discard 1 MB apiece and used to keep all of it.
+        if "$AGCC" -static -O2 -o tests/fixtures/giveback.bin \
+                tests/fixtures/giveback.c $A64_TESTLIBS 2>/dev/null; then
+            lo=$(rss_min 3 tests/fixtures/giveback.bin 100)
+            hi=$(rss_min 3 tests/fixtures/giveback.bin 1000)
+            "$EMU" / tests/fixtures/giveback.bin 100 >/dev/null 2>&1; rc=$?
+            if [ "$rc" != 0 ]; then
+                fail=$((fail+1)); echo "FAIL fixture: giveback (rc $rc)"
+            elif [ -z "$lo" ] || [ -z "$hi" ]; then
+                skip=$((skip+1)); echo "SKIP fixture: giveback (no rusage from the host)"
+            elif [ $((hi - lo)) -lt 65536 ]; then
+                pass=$((pass+1)); echo "PASS fixture: giveback ($((hi - lo)) kB over 900 rounds)"
+            else
+                fail=$((fail+1))
+                echo "FAIL fixture: giveback (peak RSS grew $((hi - lo)) kB over 900 rounds: ${lo} -> ${hi})"
+            fi
+            fx_rm tests/fixtures/giveback.bin
+        else
+            skip_build "fixtures/giveback"
         fi
         rm -f tests/maxrss.bin
         fx_rm tests/fixtures/vachurn.bin
@@ -2949,6 +2978,26 @@ check_fixture procsigdisp $'forked: ign=0000000000001000 cgt=0000000000004000\ni
 # child's emulator's own open-file limit. The expected block is a real
 # kernel's, taken natively.
 check_fixture prlimitchild $'nofile: cur=77 max=set\nstack: cur=3145728 max=inf\nas: cur=1099511627776 max=inf\ncore: cur=0 max=inf\nown nofile differs=1\nbad resource: -22\nlimits Max open files: soft=77\nlimits Max stack size: soft=3145728\nlimits Max core file size: soft=0\nzombie nofile: cur=77 max=set\nreaped nofile: -3\nno such pid: -3\ndone'
+# Setting another process's limits, the four the emulator keeps for the guest
+# (NOFILE, STACK, AS, DATA) as well as one of the host's, and what the target
+# and a child it forks then live under. It used to answer EPERM.
+check_fixture prlimitset $'nofile: 0\nold is ours: 1\nnofile again: 0 old=20 40\nstack: 0\nas: 0\ndata: 0\ncore: 0\nsoft above hard: -22\nraise hard: -1\nno such pid: -3\nown untouched: 1\nchild nofile: 20 35\nchild stack: 1048576 4194304\nchild as: 549755813888 549755813888\nchild data: 274877906944 274877906944\nchild core: 0 0\nchild opens up to 19, errno=24\nchild maps past its limit: refused\nchild lowers its own: 0\nchild\'s own change seen: 15 30\nbefore its fork: 0\ngrandchild inherits: 14 28'
+# sched_setattr and sched_getattr: the size negotiation, each policy, and the
+# refusals in the order a kernel makes them. Both used to be ENOSYS.
+check_fixture schedattr $'child: 0 size=48 policy=0 reset=0 nice=10 prio=0\nbatch: 0\nchild: 0 size=48 policy=3 reset=0 nice=13 prio=0\nsize 0: 0\nchild: 0 size=48 policy=3 reset=0 nice=14 prio=0\nidle, reset on fork: 0\nchild: 0 size=48 policy=5 reset=1 nice=14 prio=0\nself untouched: 0 size=48 policy=0 reset=0 nice=10 prio=0\nlong, zero tail: 0\nlong, set tail: -7 known=1\nshort: -7 known=1\nno such policy: -22\npriority for other: -22\ndeadline too short: -22\nset flags: -22\nset negative pid: -22\nset no such pid: -3\nset null: -22\nset unreadable: -14\nset bad policy, no such pid: -22\nget flags: -22\nget short: -22\nget huge: -22\nget negative pid: -22\nget no such pid: -3\nget null: -22\nget unwritable: -14'
+# who == 0 of setpriority and ioprio_set is the calling thread, not its
+# process, and what a thread's child then inherits.
+check_fixture prioself $'thread: nice=15 ioprio=2/5\nits child: nice=15 ioprio=2/5\nmain: nice=12 ioprio=2/1'
+# An exec from a thread other than the leader keeps that thread's affinity,
+# policy, nice and I/O priority.
+check_fixture execsched $'after: cpus=1 first=1 policy=3 nice=15 ioprio=2/6'
+# setpgid on a child: EACCES once it has execed, EPERM in another session,
+# EINVAL for a negative group before either.
+check_fixture setpgidexec $'fork: ready=1 into ours=0 its own=0 no such group=-1 negative=-22\nfork: leads its group=1\nfork: reaped=-3\nexec: ready=1 into ours=-13 its own=-13 no such group=-13 negative=-22\nexec: leads its group=1\nexec: reaped=-3\nsession: ready=1 into ours=-1 its own=-1 no such group=-1 negative=-22\nsession: leads its group=1\nsession: reaped=-3'
+# A path below a device node is ENOTDIR from every call that takes one. The
+# rootfs here is the host's /, which has the node; the same fixture runs
+# against a rootfs with an empty /dev beside the other $ALPINE cases.
+check_fixture belownode $'/dev/null/x: errno=20\n/dev/zero/x: errno=20\n/dev/full/x: errno=20\n/dev/urandom/x: errno=20\n/dev/null/x/y: errno=20\n/dev/null/: errno=20\nlstat: errno=20\nopen: errno=20\ncreat: errno=20\naccess: errno=20\nreadlink: errno=20\nmkdir: errno=20\nunlink: errno=20\nchdir: errno=20\nlistxattr: errno=20\nllistxattr: errno=20\ngetxattr: errno=20\nmissing node: errno=2\nthe node itself: ok 0'
 # A stack grows down to meet a fault in the hole below it (mem.c,
 # as_stack_grow): the main stack from the kernel's initial size to whatever
 # RLIMIT_STACK is at the fault, and a MAP_GROWSDOWN mapping within the guard

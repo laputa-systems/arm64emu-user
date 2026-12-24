@@ -334,8 +334,8 @@ size_t gvec_put(CPU *c, const GIovec *seg, int nseg, const void *in, size_t len)
 
 /* The guest's soft RLIMIT_NOFILE as an fd number: the first one it may not
  * have. INT_MAX when it has no limit worth enforcing. */
-static inline int fd_nofile_cap(const struct Machine *m) {
-    u64 n = m->rlim[G_RLIMIT_NOFILE].rlim_cur;
+static inline int fd_nofile_cap(struct Machine *m) {
+    u64 n = rlim_cur(m, G_RLIMIT_NOFILE);
     return (n == G_RLIM_INFINITY || n > (u64)INT_MAX) ? INT_MAX : (int)n;
 }
 

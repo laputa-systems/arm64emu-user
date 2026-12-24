@@ -272,6 +272,8 @@ static const struct { u16 nr; u8 t[6]; u8 rt; } argdefs[] = {
     { G_NR_sched_get_priority_max, { AT_INT }, 0 },
     { G_NR_sched_get_priority_min, { AT_INT }, 0 },
     { G_NR_sched_rr_get_interval,  { AT_INT, AT_TIMESPEC_O }, 0 },
+    { G_NR_sched_setattr, { AT_INT, AT_PTR, AT_HEX }, 0 },
+    { G_NR_sched_getattr, { AT_INT, AT_PTR, AT_UINT, AT_HEX }, 0 },
     { G_NR_getrusage, { AT_INT, AT_PTR }, 0 },
     { G_NR_times,     { AT_PTR }, 0 },
     { G_NR_set_robust_list, { AT_PTR, AT_UINT }, 0 },

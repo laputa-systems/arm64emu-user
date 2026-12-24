@@ -451,6 +451,8 @@ void as_vfork_note_write(AddrSpace *as, u64 va, size_t len);   /* before a host-
 /* Empty and publish this thread's D-TLB epoch, releasing its hold on the
  * retired-backing quarantine. Called at the run-loop safepoint. */
 void as_tlb_quiesce_self(void);
+/* Zero private anonymous host backing by giving its pages back. */
+void host_zero_backing(u8 *p, size_t len);
 /* Bracket a stretch where this thread cannot run guest code (the syscall
  * dispatch): while blocked it stops holding retired backing back. */
 void as_tlb_block_begin(void);

@@ -683,14 +683,16 @@ its own errno: `dup3` above the limit is `EBADF`, `fcntl(F_DUPFD)` is `EINVAL`.
 
 `prlimit64` on another guest process reads the four limits the guest keeps
 (`NOFILE`, `AS`, `DATA`, `STACK`) from the registry, where each process
-publishes its table at every exec and every change (`proctab_rlim_publish`,
-seeded into a fork child's reservation by its parent). The rest are the host's
+publishes its table at its first exec (`proctab_rlim_publish`) and a fork
+child's reservation is seeded by its parent. The rest are the host's
 in every process, read from it and applied to it. Another process's are its
 host process's, which the host reads, changes and refuses by the kernel's own
 rule (`check_prlimit_permission`). Every read of one of the four first asks
 the host for the same limit, so the host's refusal applies to them too.
-Changing one of the four in another process is refused with `EPERM`: it lives
-in that process's own table, which is not shared. `/proc/<pid>/limits` of
+Changing one of the four writes the same entry (`proctab_rlim_change`), which
+is also where its owner reads them, so the change binds the target at once and
+its later children inherit it (`tests/fixtures/prlimitset.c`).
+`/proc/<pid>/limits` of
 another guest process is served the same way, where the host file showed that
 process's emulator, whose open-file limit runs at its hard limit
 (`tests/fixtures/prlimitchild.c`).

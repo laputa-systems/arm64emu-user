@@ -1362,6 +1362,28 @@ static void region_punch(AddrSpace *as, u64 addr, u64 end) {
     }
 }
 
+/* Give the host back the pages under the part of [addr, end) that region_punch
+ * is about to cut out of private anonymous memory whose allocation outlives the
+ * cut. The slice stays mapped, as HostMap needs, and reads as zeroes: a pointer
+ * another thread translated before the unmap is as harmless as it was. Kept
+ * until the last fragment went, a guest that trims what it maps -- every
+ * allocator does -- held all it had ever mapped (tests/fixtures/giveback.c).
+ * Not for a slice whose backing moves on to another address (mremap). */
+static void region_give_back(AddrSpace *as, u64 addr, u64 end) {
+    if (!g_host_pagesz) g_host_pagesz = sysconf(_SC_PAGESIZE);
+    uintptr_t hmask = (uintptr_t)g_host_pagesz - 1;
+    for (int i = 0; i < as->nregions; i++) {
+        const Region *r = &as->regions[i];
+        if (r->end <= addr || r->start >= end || r->file || r->shared) continue;
+        u64 lo = addr > r->start ? addr : r->start, hi = end < r->end ? end : r->end;
+        if (r->hmap->pins || (r->hmap->refs == 1 && lo == r->start && hi == r->end))
+            continue;   /* lent to a host syscall, or about to be retired whole */
+        uintptr_t a = ((uintptr_t)(r->host + (lo - r->start)) + hmask) & ~hmask;
+        uintptr_t b = (uintptr_t)(r->host + (hi - r->start)) & ~hmask;
+        if (b > a) madvise((void *)a, b - a, MADV_DONTNEED);
+    }
+}
+
 /* ---- public mapping API ---- */
 
 int guest_map_anon_impl(AddrSpace *as, u64 addr, u64 len, u32 prot) {
@@ -1372,6 +1394,7 @@ int guest_map_anon_impl(AddrSpace *as, u64 addr, u64 len, u32 prot) {
      * emulator itself must always be able to read/write the backing. */
     u8 *host = host_alloc(len, PROT_READ | PROT_WRITE);   /* host_len_ok inside */
     if (!host) return -ENOMEM;
+    region_give_back(as, addr, addr + len);
     region_punch(as, addr, addr + len);
     Region r = { .start = addr, .end = addr + len, .prot = prot,
                  .shared = 0, .wr_ok = 1, .host = host,
@@ -1522,6 +1545,7 @@ int guest_map_file_impl(AddrSpace *as, u64 addr, u64 len, u32 prot, int host_fd,
             host = (u8 *)p + pad;
         } else host = p;
     }
+    region_give_back(as, addr, addr + len);
     region_punch(as, addr, addr + len);
     /* Only a MAP_SHARED mapping keeps the file's own access restrictions: the
      * private cases get RW host backing regardless (the emulator must be able
@@ -1722,7 +1746,8 @@ int guest_remap_move_impl(AddrSpace *as, u64 addr, u64 len, u64 dst) {
     if (!range_ok(addr, len) || !range_ok(dst, len)) return -EINVAL;
     if (dst < addr + len && addr < dst + len) return -EINVAL;
 
-    region_punch(as, dst, dst + len);          /* whatever was there is gone */
+    region_give_back(as, dst, dst + len);      /* whatever was there is gone */
+    region_punch(as, dst, dst + len);
     pte_set_range(as, dst, len, NULL, 0);
 
     /* Copy every source slice across. The region array is re-sorted (and may
@@ -1842,7 +1867,6 @@ int guest_remap_dup_impl(AddrSpace *as, u64 addr, u64 len, u64 dst) {
  *
  * The guest used to be told EINVAL for the flag itself, as a kernel before
  * 5.7 was. */
-static void host_zero_backing(u8 *p, size_t len);
 int guest_remap_dontunmap_impl(AddrSpace *as, u64 addr, u64 len, u64 dst) {
     if (!g_host_pagesz) g_host_pagesz = sysconf(_SC_PAGESIZE);
     if ((addr | len | dst) & GUEST_PAGE_MASK || !len) return -EINVAL;
@@ -2004,6 +2028,7 @@ void as_file_resized(AddrSpace *as, u64 dev, u64 ino, u64 newsize) {
 int guest_unmap_impl(AddrSpace *as, u64 addr, u64 len) {
     if ((addr | len) & GUEST_PAGE_MASK || !len || !range_ok(addr, len))
         return -EINVAL;
+    region_give_back(as, addr, addr + len);
     region_punch(as, addr, addr + len);
     pte_set_range(as, addr, len, NULL, 0);
     return 0;
@@ -2238,7 +2263,7 @@ int guest_fork_advise(AddrSpace *as, u64 addr, u64 len, u32 set, u32 clear,
  * memset of the whole range would break copy-on-write on every page of it in
  * the child, which for a large wiped region is the copy fork is meant to
  * avoid. */
-static void host_zero_backing(u8 *p, size_t len) {
+void host_zero_backing(u8 *p, size_t len) {
     if (!g_host_pagesz) g_host_pagesz = sysconf(_SC_PAGESIZE);
     uintptr_t hp = (uintptr_t)g_host_pagesz;
     uintptr_t lo = ((uintptr_t)p + hp - 1) & ~(hp - 1);
