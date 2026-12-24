@@ -117,6 +117,12 @@ Not fixed in those groups:
 - Paths deeper than `PATH_MAX` need a change to the path resolver, which turns
   every directory descriptor into one guest path string of at most `PATH_MAX`.
 
+What counts as a defect here: a wrong result, a crash or growth without a bound,
+and anything that a fleet job needs. A skip because of a refused namespace or
+Landlock is intended ([known limitations](#known-limitations)). The checked
+baseline lists those skips only for every tenth test, so the next full run adds
+the rest to it.
+
 The two tests in the memory group have different causes. The `sort` spinlock
 test ends with status 137 because it sets `ulimit -t 7` itself and needs more
 CPU time than that on a slow runner; its memory stays under 240 MB. The syslog
@@ -604,6 +610,126 @@ path depend on their success.
   blocks for 185 thousand distinct ones (repeated code-cache flushes; raising
   `JIT_MAX_BLOCKS` alone does not change it, so part of the speedup is not
   startup).
+
+#### Forge as a second tier, 2026-12-23
+
+**Verdict: stop with Forge as the backend; keep the trace tier as an idea.** The
+rule had two parts, both on top of `A64_PCACHE`, the only setting in which
+processes could share compiled regions. A second tier must cut total user cycles
+by at least 15% on one real workload, compile cost included: it does, narrowly
+(-17.6%, or -16.2% after correcting for the control). Forge itself must be needed
+for that: this is not shown. Most of the gain is there without its optimizer, and
+the alternative, a small allocator for traces, was not built.
+
+The prototype is `research/forge-dbt` with two compile-time defines,
+`A64_TIERPROF` and `A64_TIER2`; the shipped emulator is unchanged. It joins hot
+blocks into a trace (at most 16 blocks or 128 instructions, loops back to the
+head only), keeps guest registers and flags in SSA values across it, shares
+D-TLB probes and lowers the result to one Forge function. A miss or fault leaves
+the region at the start of that instruction and interprets it. Forge ed91e31
+needed no change.
+
+*Correctness, measured.* 2,493 regions from Crabc, 100 random states each,
+showed no difference from the interpreter in registers, flags, memory, PC or
+fault position at any of five optimization levels (249,300 runs a level, 141,700
+of them ending in a fault). The 300 hottest, as traces and as single blocks, also
+ran 2,000 states each with none (1.2 million runs). The existing emitter,
+checked the same way on single blocks, showed none either.
+
+*Coverage, measured.* All but about 0.4% of the guest instructions executed in
+the XSH and Crabc profiles are in the lowered subset. The rest (atomics, helper
+calls, `ADC`/`SBC`, most vector and floating-point operations) end a region.
+
+*Compile cost and code, measured on the Crabc regions.*
+
+| | Compile | Host bytes per guest instruction |
+| --- | --- | --- |
+| Existing emitter, per block | 0.7 to 1.6 us | 112 to 117 |
+| Forge, no optimizer, fast codegen, per trace of 30 instructions | 83 us | 68 to 73 |
+| Forge, chosen pass list, per trace | 274 us | 68 to 73 |
+| Forge `-O2`, per trace | 417 us | 68 to 73 |
+
+On single Crabc blocks, weighted by entries, Forge's code runs 26 to 29% fewer
+instructions than the emitter's. Paying for a block's compile takes about 30,000
+entries with the fast mode and 146,000 with the pass list; cycles in that run
+were noisy.
+
+*XSH test files with `A64_PCACHE` on both sides, measured; the deciding run.* The
+299 ids in 8 chunks, baseline and candidate at the same time, 48,962 regions
+compiled beforehand and one cache directory per side (bounded at 8 GiB):
+
+| | Cycles | With compile cost |
+| --- | --- | --- |
+| Caches warm | -20.2% (chunks -17.1% to -21.5%), 3,758 to 2,999 G | **-17.6%** |
+| Caches being filled | -16.6% (chunks +10.4% to -22.8%) | -14.1% |
+
+Compile cost is 96.4 G user cycles, measured in a separate run that formed and
+compiled every region, and charged once to one run of the 299 ids. Three warm
+control pairs of identical builds put the candidate's side 1.8% lower (0.7% to
+2.9%), a bias in its favour: correcting for it leaves -16.2%, or -15.2% at the
+worst pair. Pass, fail and skip counts were the same on both sides in all 16
+pairs.
+
+*XSH test files without the cache, measured.* User mode, the same regions,
+**compile time not in these figures**. Baseline and candidate ran at the same
+time; pairs of identical builds differed by a median 0.3% (-1.8% to +1.0%). Both
+sides had the same pass, fail and skip counts.
+
+| Sample | Cycles | Instructions |
+| --- | --- | --- |
+| 299 ids in 8 chunks, the ids that were profiled | -21.1% (chunks -15.9% to -23.7%) | -36.1% |
+| 74 ids that were not profiled | -22.4% | -37.5% |
+
+*Other settings net of compile time, estimated* from compile time per
+instruction and profile counts at 4.5 GHz, not run:
+
+- Regions compiled in every process: about -8%, or -9% with the fast mode. This
+  fails the rule.
+- Crabc: generated code is 20.4% of its user cycles, so 15% is practically out
+  of reach.
+
+*Where the gain comes from.* On a 37-id sample (instructions, unpaired runs)
+16,384 traces saved 33.5% with the pass list, 33.6% with `-O2` and 30.8% with no
+optimizer; the same number of single blocks saved 16.0%. Traces and the state kept
+across them matter most; Forge's optimizer adds about 3 points.
+
+*What a tier without Forge would have to own.* Trace selection, lazy flags,
+probe sharing, exits and invalidation are the same work either way: about 1,300
+lines of the prototype (`region.rs`, `lower.rs`), none of it from Forge. Without
+Forge the emulator would also need:
+
+- a register allocator that works across blocks, loops and exits, with spills
+  and parallel moves at joins. The current emitter maps registers within one
+  block and has none of this;
+- instruction selection and an encoder that take allocated registers, including
+  addressing modes, compare-and-branch fusion and the vector subset;
+- short and long branch layout, and relocations for its exits;
+- value numbering and dead-code removal, if it wants the last 3 points.
+
+Forge supplies all four, tested by its own suite, for 83 us or more per trace
+and a Rust dependency. It has no pinned registers or custom calling convention,
+so each region entry pays moves and callee-saved pushes, and each exit one more
+jump. A small register allocator across blocks in the current emitter might give
+most of the gain without Forge. That is an untested idea and is not scheduled.
+
+*Tooling, on the branch `research/forge-dbt` only.* The block profile is the
+`A64_TIERPROF` code in `src/jit/jit.c`, read by
+`research/forge-dbt/src/profile.rs`. The differential check is `src/check.rs`
+there, with `src/emu.rs` and `shim.c` around the emulator.
+
+*Not measured:* the counters a real first tier needs to find hot blocks, which
+would come out of a margin of 1 to 3 points, Forge's fast mode with the cache on,
+invalidation of a region through any page but its first block's, signals and
+self-modifying code inside a region, bus-fault fixups, floating point and arm64
+hosts.
+
+To reproduce: run an emulator built with `-DA64_TIERPROF` and
+`A64_TIERPROF=DIR`; then `forge-dbt check DIR 2500 traces trace 100`,
+`forge-dbt cost DIR 2500 traces`, `forge-dbt plan DIR` and
+`forge-dbt build DIR 49152 traces trace FILE`; then run one built with
+`-DA64_TIER2` and `A64_TIER2=FILE`, and without the variable for the baseline.
+For the deciding run set `A64_PCACHE` to a separate directory per side, outside
+every writable bind; inside one the emulator turns the cache off.
 
 ### P2 / phase 4 — optimize and dogfood
 
