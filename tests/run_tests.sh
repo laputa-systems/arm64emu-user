@@ -1381,6 +1381,29 @@ EOF
         else
             skip=$((skip+1)); echo "SKIP fixture: vachurn unaccounted (no rusage from the host)"
         fi
+        # Pieces of a mapping given back -- a partial munmap, a mapping put over
+        # one, MADV_DONTNEED, a shrinking mremap -- give the host's pages back
+        # too, although the backing they are cut from lives on. 900 extra rounds
+        # discard 1 MB apiece and used to keep all of it.
+        if "$AGCC" -static -O2 -o tests/fixtures/giveback.bin \
+                tests/fixtures/giveback.c $A64_TESTLIBS 2>/dev/null; then
+            lo=$(rss_min 3 tests/fixtures/giveback.bin 100)
+            hi=$(rss_min 3 tests/fixtures/giveback.bin 1000)
+            "$EMU" / tests/fixtures/giveback.bin 100 >/dev/null 2>&1; rc=$?
+            if [ "$rc" != 0 ]; then
+                fail=$((fail+1)); echo "FAIL fixture: giveback (rc $rc)"
+            elif [ -z "$lo" ] || [ -z "$hi" ]; then
+                skip=$((skip+1)); echo "SKIP fixture: giveback (no rusage from the host)"
+            elif [ $((hi - lo)) -lt 65536 ]; then
+                pass=$((pass+1)); echo "PASS fixture: giveback ($((hi - lo)) kB over 900 rounds)"
+            else
+                fail=$((fail+1))
+                echo "FAIL fixture: giveback (peak RSS grew $((hi - lo)) kB over 900 rounds: ${lo} -> ${hi})"
+            fi
+            fx_rm tests/fixtures/giveback.bin
+        else
+            skip_build "fixtures/giveback"
+        fi
         rm -f tests/maxrss.bin
         fx_rm tests/fixtures/vachurn.bin
     else

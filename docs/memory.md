@@ -186,10 +186,11 @@ so the high half of the register carries no advice: `0x1_0000_0004` is
 The discard itself has to match the kernel's zero-on-reuse guarantee, not
 merely free memory: Go's page allocator treats a scavenged span as
 already-zero on reuse, so emulating `MADV_DONTNEED` as a no-op left stale heap
-data where the GC expected zeroes. Anonymous ranges are zeroed in their
-backing (which a kernel does whatever protection the mapping carries —
-discarding is not writing); a private file mapping hands the discard to the
-host so the re-fault comes from the file, and only where host pages are guest
+data where the GC expected zeroes. Anonymous ranges are zeroed by discarding
+their backing on the host, which gives the memory back too, and only the partial
+host pages at either end are written (`host_zero_backing`; a kernel discards
+whatever protection the mapping carries, since discarding is not writing); a
+private file mapping hands the discard to the host so the re-fault comes from the file, and only where host pages are guest
 sized, since a bigger one would take neighbouring guest pages with it. Either
 way the discard is then published to the JIT like a mapping change
 (`jit_invalidate_range`): the bytes under a translated block may just have
@@ -372,7 +373,13 @@ emulator. Host backing is refcounted per original `mmap` (`HostMap` in `mmu.h`):
 `munmap`/`mremap` trims and splits share the allocation, and the last region
 referencing it retires the whole thing at once — an interior slice can't be
 munmapped independently when host pages exceed the guest's 4 KB, and a trimmed
-fragment's host pointer need not be host-page aligned.
+fragment's host pointer need not be host-page aligned. The host pages wholly
+inside a private anonymous slice are given back at the cut all the same, with
+`MADV_DONTNEED` (`region_give_back`): the slice stays mapped and reads as zeroes.
+Without that a guest that trims its mappings held everything it had ever
+touched: 1,000 rounds of `tests/fixtures/giveback.c`, each mapping 1 MB and
+keeping 4 KB of it, peaked at 1.28 GB where the same program takes 5.5 MB
+natively, and now peak at 10 MB.
 
 Retired backing is **quarantined** rather than unmapped on the spot: another
 guest thread may still hold a host pointer it translated before the unmap, and
