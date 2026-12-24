@@ -981,6 +981,11 @@ image continues on the main host thread, so the exec'ing thread first copies
 its affinity, policy, nice value and I/O priority there
 (`sched_hand_over`, `tests/fixtures/execsched.c`).
 
+The host process under a guest never execs, so the host would let a parent
+move a child to another process group after the child's execve. The registry
+records the execve and `setpgid` answers `EACCES`, as a kernel does
+(`tests/fixtures/setpgidexec.c`).
+
 The same identity decides `prctl(2)` (`sys_proc.c`): what is a property of the
 host task is the guest's, and passes through — `PR_SET/GET_CHILD_SUBREAPER`
 (tini, dumb-init and s6 collect the orphans of their descendants with it, and

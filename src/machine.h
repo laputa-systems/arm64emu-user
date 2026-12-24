@@ -478,7 +478,8 @@ static inline int fake_root(const struct Machine *m) {
     return m->fake_id && cred_euid(m) == 0;
 }
 
-/* sys_misc.c: the guest's resource limits (rlim[] above). A single field is
+/* sys_misc.c: the guest's resource limits (rlim[] above, or its registry
+ * entry's copy once there is one: proctab_rlim_own). A single field is
  * read the way a kernel's task_rlimit reads it -- the word alone, atomically,
  * no lock, since the address-space checks ask under as_lock and a limit is
  * one word either way (on an ILP32 host a plain u64 read is two words, and a
@@ -1538,6 +1539,7 @@ s32  proctab_pid_at(int slot);
  * leads or belongs to it, or it is this process's own. */
 s32  proctab_pid_view(s32 pid, int held);
 int  proctab_pgrp_visible(s32 pgid);
+int  proctab_child_execed(s32 pid);   /* a child of ours that has run an execve */
 
 /* Guest seccomp state, in the registry because /proc/<pid>/status
  * Seccomp:/Seccomp_filters: is readable for any process, and a guest filter
@@ -1549,11 +1551,15 @@ int  proctab_pgrp_visible(s32 pgid);
 void proctab_mem_publish(const ProcMem *pm);          /* the owner, on change */
 void proctab_mem_seed(int slot, const ProcMem *pm);   /* pre-fork, as seccomp */
 int  proctab_mem_get(s32 pid, ProcMem *out);          /* a reader; 0 = unknown */
-/* A guest process's resource limits (G_RLIM_NLIMITS of them), published by
- * the owner on every change and seeded into a fork child's reservation, for
- * another process's prlimit64 and /proc/<pid>/limits. _get answers 0 when
- * nothing has been published. */
+/* A guest process's resource limits (G_RLIM_NLIMITS of them), published at its
+ * first exec and seeded into a fork child's reservation: where the owner reads
+ * the ones it keeps for itself (_own, NULL while unpublished) and where it and
+ * another process's prlimit64 change one (_change: 0, -EPERM for a hard limit
+ * raised, -ESRCH where nothing is published). _get copies the table out, for
+ * /proc/<pid>/limits, and answers 0 when there is none. */
 void proctab_rlim_publish(const GRlimit *tab);
+const GRlimit *proctab_rlim_own(void);
+int  proctab_rlim_change(s32 pid, int res, const GRlimit *set, GRlimit *old);
 void proctab_rlim_seed(int slot, const GRlimit *tab);
 int  proctab_rlim_get(s32 pid, GRlimit *tab);
 

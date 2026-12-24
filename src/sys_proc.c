@@ -4390,7 +4390,14 @@ static int pid_visible(s32 pid) { return pid == 0 || proctab_has_task(pid); }
 
 SYSDEF(setpgid) {
     s32 pid = (s32)a0, pgid = (s32)a1;
+    if (pgid < 0) return (u64)(s64)-EINVAL;
     if (!pid_visible(pid)) return (u64)(s64)-ESRCH;
+    /* A child of ours, in our session, that has run an execve stays where it
+     * is (PF_FORKNOEXEC). The host process under it never execs, so the host
+     * would move it. */
+    if (pid && pid != (s32)getpid() && proctab_child_execed(pid) &&
+        getsid((pid_t)pid) == getsid(0))
+        return (u64)(s64)-EACCES;
     /* The group joined is a set the guest becomes signalable as part of (see
      * owner_allowed in sys_file.c for the same rule): only one a guest process
      * leads, so it holds guest processes and nothing else. 0 is "the target's

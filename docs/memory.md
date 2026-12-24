@@ -728,8 +728,10 @@ no-op; it still answers `getrlimit` from the host, so a guest there sees its own
 call succeed and read back `unlimited`. Enforcing them properly is what keeps
 the churn test above meaningful.)
 
-The table is written under the task lock (`rlim_set`, `sys_misc.c` — where
-`do_prlimit` writes under `task_lock`), and `prlimit64` reads the old pair and
+The table lives in the process's registry entry once it has been published, so
+that another process's `prlimit64` can change it, and is written under that
+entry's `rl_lock` (`proctab_rlim_change`; without a registry, the Machine's copy
+under the task lock). `prlimit64` reads the old pair and
 installs the new one in the same critical section, so two calls racing cannot
 both be told the same "old" (`tests/c/rlimchain.c`: across 3200 calls from
 eight threads every installed value is returned as the previous one exactly

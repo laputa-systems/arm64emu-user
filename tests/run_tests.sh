@@ -2978,6 +2978,10 @@ check_fixture procsigdisp $'forked: ign=0000000000001000 cgt=0000000000004000\ni
 # child's emulator's own open-file limit. The expected block is a real
 # kernel's, taken natively.
 check_fixture prlimitchild $'nofile: cur=77 max=set\nstack: cur=3145728 max=inf\nas: cur=1099511627776 max=inf\ncore: cur=0 max=inf\nown nofile differs=1\nbad resource: -22\nlimits Max open files: soft=77\nlimits Max stack size: soft=3145728\nlimits Max core file size: soft=0\nzombie nofile: cur=77 max=set\nreaped nofile: -3\nno such pid: -3\ndone'
+# Setting another process's limits, the four the emulator keeps for the guest
+# (NOFILE, STACK, AS, DATA) as well as one of the host's, and what the target
+# and a child it forks then live under. It used to answer EPERM.
+check_fixture prlimitset $'nofile: 0\nold is ours: 1\nnofile again: 0 old=20 40\nstack: 0\nas: 0\ndata: 0\ncore: 0\nsoft above hard: -22\nraise hard: -1\nno such pid: -3\nown untouched: 1\nchild nofile: 20 35\nchild stack: 1048576 4194304\nchild as: 549755813888 549755813888\nchild data: 274877906944 274877906944\nchild core: 0 0\nchild opens up to 19, errno=24\nchild maps past its limit: refused\nchild lowers its own: 0\nchild\'s own change seen: 15 30\nbefore its fork: 0\ngrandchild inherits: 14 28'
 # sched_setattr and sched_getattr: the size negotiation, each policy, and the
 # refusals in the order a kernel makes them. Both used to be ENOSYS.
 check_fixture schedattr $'child: 0 size=48 policy=0 reset=0 nice=10 prio=0\nbatch: 0\nchild: 0 size=48 policy=3 reset=0 nice=13 prio=0\nsize 0: 0\nchild: 0 size=48 policy=3 reset=0 nice=14 prio=0\nidle, reset on fork: 0\nchild: 0 size=48 policy=5 reset=1 nice=14 prio=0\nself untouched: 0 size=48 policy=0 reset=0 nice=10 prio=0\nlong, zero tail: 0\nlong, set tail: -7 known=1\nshort: -7 known=1\nno such policy: -22\npriority for other: -22\ndeadline too short: -22\nset flags: -22\nset negative pid: -22\nset no such pid: -3\nset null: -22\nset unreadable: -14\nset bad policy, no such pid: -22\nget flags: -22\nget short: -22\nget huge: -22\nget negative pid: -22\nget no such pid: -3\nget null: -22\nget unwritable: -14'
@@ -2987,6 +2991,9 @@ check_fixture prioself $'thread: nice=15 ioprio=2/5\nits child: nice=15 ioprio=2
 # An exec from a thread other than the leader keeps that thread's affinity,
 # policy, nice and I/O priority.
 check_fixture execsched $'after: cpus=1 first=1 policy=3 nice=15 ioprio=2/6'
+# setpgid on a child: EACCES once it has execed, EPERM in another session,
+# EINVAL for a negative group before either.
+check_fixture setpgidexec $'fork: ready=1 into ours=0 its own=0 no such group=-1 negative=-22\nfork: leads its group=1\nfork: reaped=-3\nexec: ready=1 into ours=-13 its own=-13 no such group=-13 negative=-22\nexec: leads its group=1\nexec: reaped=-3\nsession: ready=1 into ours=-1 its own=-1 no such group=-1 negative=-22\nsession: leads its group=1\nsession: reaped=-3'
 # A path below a device node is ENOTDIR from every call that takes one. The
 # rootfs here is the host's /, which has the node; the same fixture runs
 # against a rootfs with an empty /dev beside the other $ALPINE cases.
