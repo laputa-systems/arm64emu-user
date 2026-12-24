@@ -1231,9 +1231,16 @@ path past the 108-byte `sun_path`
 limit, `bind`/`connect`/`sendto`/`sendmsg` fall back to opening the parent
 directory and operating relative to it via `/proc/self/fd/<fd>/<basename>`, so
 only the socket basename must fit (the residual limit is a basename ≳90 bytes).
-A socket bound through the fallback reports that `/proc/self/fd` path from
-`getsockname` rather than its guest path (cosmetic; real software reads back the
-bound pathname only rarely).
+Every pathname is in fact bound and connected that way, so that no rename can
+redirect it, and the host then knows the socket by that spelling. The guest's own
+is kept by descriptor (`un_fds`, through `dup`, `accept`, fork and exec) and is
+what `getsockname` and `getpeername` answer. `/proc/net/unix` is the host's
+table with those names put back and the abstract tag taken out
+(`tests/fixtures/unixname.c`). A socket that another process named still shows
+the `/proc/self/fd` spelling: as the address a datagram came from, as an
+accepted client's bound name, on a descriptor received over `SCM_RIGHTS`, and in
+a `NETLINK_SOCK_DIAG` reply (`ss -x`), which passes through as the host sent
+it.
 
 **Writing back into the guest is part of the call.** A socket call's results
 land in guest memory through `copy_to_guest`, which can fail — and a failure

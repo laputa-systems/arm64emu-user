@@ -535,9 +535,10 @@ fi
 # ---- abstract AF_UNIX socket isolation (self-checking; qemu has no rootfs, so
 # it can't model per-rootfs abstract-namespace tagging). By default a guest's
 # abstract name is tagged per rootfs on the host; --share-abstract-sockets
-# leaves it raw. The probe reads host /proc/net/unix in-process (no race). ----
-# The probe reads the host's /proc/net/unix itself, so a host that denies it
-# (Android) makes every answer empty -- nothing to do with the tagging.
+# leaves it raw. The guest sees its own name either way; the host's table, read
+# here while the probe holds the socket, shows the tag. ----
+# A host that denies /proc/net/unix (Android) makes every answer empty --
+# nothing to do with the tagging.
 if [ -x "$ALPINE/bin/busybox" ] && head -c1 /proc/net/unix >/dev/null 2>&1 && \
    "$AGCC" -O2 -static -o tests/fixtures/absprobe.bin tests/fixtures/absprobe.c 2>/dev/null && \
    cp tests/fixtures/absprobe.bin "$ALPINE/tmp/ci_absprobe"; then
@@ -547,7 +548,26 @@ if [ -x "$ALPINE/bin/busybox" ] && head -c1 /proc/net/unix >/dev/null 2>&1 && \
         if [ "$got" = "$expect" ]; then pass=$((pass+1)); echo "PASS absns: $label"
         else fail=$((fail+1)); echo "FAIL absns: $label (want '$expect' got '$got')"; fi
     }
-    check_abs "isolated per rootfs by default" "abstract=tag
+    abs_on_host() {   # abs_on_host <label> <expected> <emu args...>
+        local label="$1" expect="$2" fifo="$ALPINE/tmp/ci_absfifo" out="$ALPINE/tmp/ci_absout"
+        local nm= got=missing n=0; shift 2
+        rm -f "$fifo" "$out"; mkfifo "$fifo" || return
+        "$EMU" "$@" hold <"$fifo" >"$out" 2>/dev/null &
+        exec 8>"$fifo"
+        while [ -z "$nm" ] && [ $n -lt 500 ]; do
+            sleep 0.02; n=$((n+1)); nm=$(head -n1 "$out" 2>/dev/null)
+        done
+        if [ -n "$nm" ] && grep -qaF "@$nm" /proc/net/unix; then got=raw
+        elif [ -n "$nm" ] && grep -qaF "$nm" /proc/net/unix; then got=tag; fi
+        exec 8>&-; wait $!
+        rm -f "$fifo" "$out"
+        if [ "$got" = "$expect" ]; then pass=$((pass+1)); echo "PASS absns: $label"
+        else fail=$((fail+1)); echo "FAIL absns: $label (want '$expect' got '$got')"; fi
+    }
+    abs_on_host "tagged on the host by default" tag "$ALPINE" /tmp/ci_absprobe
+    abs_on_host "untagged on the host via opt-out" raw --share-abstract-sockets \
+        "$ALPINE" /tmp/ci_absprobe
+    check_abs "isolated per rootfs by default" "abstract=raw
 long=ENAMETOOLONG" "$ALPINE" /tmp/ci_absprobe
     check_abs "shared via opt-out flag"        "abstract=raw
 long=bound" --share-abstract-sockets "$ALPINE" /tmp/ci_absprobe
@@ -3009,6 +3029,8 @@ check_fixture ioctldev $'SG_IO, not open: errno=9\nunknown command, not open: er
 check_fixture procmem $'open: 0\nregular file of size 0: 1\nread at 0: errno=5\nread of nothing at 0: 0\npread a page: 4096\nthe page\'s bytes: 1\npread into the hole: 8092\nthe bytes before it: 1\npread of the hole: errno=5\nlseek: 1\nread: 200\nacross the page: 1\nmoved the offset: 4200\nreadv: 13\nits two halves: 1\na dup sees the memory now: 1\nwrite to a read-only one: errno=9\nbad buffer: errno=14'
 # The mount a descriptor's /proc link leads to.
 check_fixture mntfd $'pipe: same by link=1 listed=0 the link itself on /proc=1\nsocket: same by link=1 listed=0 the link itself on /proc=1\nmemfd: same by link=1 listed=0 the link itself on /proc=1\ndirectory: same by link=1 listed=1 the link itself on /proc=1\nproc file: same by link=1 listed=1 the link itself on /proc=1\ndirectory is on the root\'s: 1'
+# A socket's name, as its owner reads it back.
+check_fixture unixname $'path: bound=1 getsockname=1 table=1 dup=1 connected=1 getpeername=1 accepted=1 client=1\npath: number reused=1 its name=1 the dup\'s=1\npath: after fork and exec=1\nrelative path: bound=1 getsockname=1 table=1 dup=1 connected=1 getpeername=1 accepted=1 client=1\nrelative path: number reused=1 its name=1 the dup\'s=1\nrelative path: after fork and exec=1\nabstract: bound=1 getsockname=1 table=1 dup=1 connected=1 getpeername=1 accepted=1 client=1\nabstract: number reused=1 its name=1 the dup\'s=1\nabstract: after fork and exec=1'
 # A path below a device node is ENOTDIR from every call that takes one. The
 # rootfs here is the host's /, which has the node; the same fixture runs
 # against a rootfs with an empty /dev beside the other $ALPINE cases.

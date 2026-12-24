@@ -1,9 +1,11 @@
 /* Abstract-namespace AF_UNIX isolation probe (self-checking; qemu has no rootfs
- * and cannot model per-rootfs tagging). Bind an abstract socket, then read host
- * /proc/net/unix (a passthrough) and look at our own socket's on-host name: the
- * emulator splices a per-rootfs tag right before the name by default, or leaves
- * it verbatim under --share-abstract-sockets. Prints "abstract=tag" or
- * "abstract=raw" (a single process, so no bind/inspect race).
+ * and cannot model per-rootfs tagging). Bind an abstract socket, then read
+ * /proc/net/unix and look at our own socket's name there: the emulator splices
+ * a per-rootfs tag right before the name by default, which the guest never
+ * sees, so it reads "abstract=raw" either way. With an argument it prints the
+ * name instead and holds the socket until its stdin ends, for run_tests.sh to
+ * look at the host's own table: tagged there, or left verbatim under
+ * --share-abstract-sockets.
  *
  * Then the escape hatch that used to exist: a name too long for the tag to fit
  * beside was bound UNTAGGED, i.e. in the host's own global namespace, so any
@@ -19,7 +21,8 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 
-int main(void) {
+int main(int argc, char **argv) {
+    (void)argv;
     char nm[32];
     snprintf(nm, sizeof nm, "ABSPROBE_%d", (int)getpid());
     struct sockaddr_un un;
@@ -31,6 +34,12 @@ int main(void) {
 
     int s = socket(AF_UNIX, SOCK_STREAM, 0);
     if (s < 0 || bind(s, (struct sockaddr *)&un, al) < 0) { perror("bind"); return 1; }
+    if (argc > 1) {
+        char b;
+        puts(nm);
+        fflush(stdout);
+        return read(0, &b, 1) != 0;
+    }
 
     int fd = open("/proc/net/unix", O_RDONLY);
     if (fd < 0) { perror("open"); return 1; }
@@ -43,9 +52,8 @@ int main(void) {
     close(fd);
     close(s);
 
-    /* /proc/net/unix prints an abstract path as '@' (the leading NUL) followed
-     * by the remaining sun_path bytes. Raw => '@' sits right before our name;
-     * tagged => a tag byte does. */
+    /* An abstract path is printed as '@' (the leading NUL) followed by the
+     * remaining sun_path bytes. */
     char *p = strstr(buf, nm);
     if (!p) { printf("abstract=missing\n"); return 0; }
     printf("abstract=%s\n", (p > buf && p[-1] == '@') ? "raw" : "tag");

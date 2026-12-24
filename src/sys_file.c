@@ -1166,6 +1166,7 @@ int fd_track_dup(struct Machine *m, int oldfd, int newfd) {
     }
     mfd_track_dup(oldfd, newfd);
     fdname_dup(oldfd, newfd);   /* opened under the same path (path.c) */
+    unsock_track_dup(oldfd, newfd);
     return 0;
 }
 
@@ -1175,6 +1176,7 @@ void fd_track_close(struct Machine *m, int fd) {
     sigfd_unmark_fd(m, fd);
     mfd_track_close(fd);
     fdname_drop(fd);
+    unsock_unmark_fd(fd);
 }
 
 SYSDEF(close) {
