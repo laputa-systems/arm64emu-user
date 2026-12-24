@@ -227,6 +227,9 @@ is not the oracle for most, so the expected block is a native run's):
   file's own `ENOTTY`, and says `EFAULT` itself where it does read it
   (`tests/fixtures/ioctlorder.c`; `qemu-user` locks the argument first, hence
   its `ioctl-ptr-late` gate).
+- A tracer that cancels a syscall by writing the number 0xffff — strace's fault
+  injection — gets the kernel's `ENOSYS` with no report: the guest made no call
+  the emulator lacks (`tests/ptrace/cancelcall.c`).
 - `mremap(MREMAP_DONTUNMAP)` is served (`docs/memory.md`).
 
 ## Struct marshalling: always convert
