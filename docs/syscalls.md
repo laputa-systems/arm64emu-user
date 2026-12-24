@@ -1853,16 +1853,19 @@ pipelines two dumps reads only the second; a real netlink socket queues both.
   `maps`/`smaps`/`numa_maps`, zero sizes, `smaps_rollup` `ESRCH`), `environ`
   and `auxv` root's alone, `mounts` `EINVAL`, its `exe`/`cwd`/`root` `ENOENT`
   (`proctab_zombie`). **This process's own are
-  refused the same way**, `maps` and `syscall` excepted: `maps` is
+  refused the same way**, `maps`, `syscall` and `mem` excepted: `maps` is
   synthesized from the guest address space, and each thread's `syscall` from
   the record the run loop keeps of the guest syscall that thread is in (the
   number, six arguments, stack pointer and return address, or `running`;
   generated when a read starts, so the reader's own file shows its own read;
-  `tests/fixtures/tasksyscall.c`). The rest have no guest answer either, so passing them
-  through handed the guest `/proc/self/mem` — not a description of the
-  emulator's address space but that address space itself, opened read-write by
-  name — and `/proc/self/map_files/`, whose symlinks reopen whatever the
-  emulator has mapped, rootfs or not. The `map_files` links are refused during
+  `tests/fixtures/tasksyscall.c`). `mem` opens for reading and answers the read
+  calls from the guest's own memory, whatever the pages' protection, with `EIO`
+  where nothing is mapped (`procmem_read`, `tests/fixtures/procmem.c`); an open
+  for writing, and a read by a fork child of its parent's, are reported as
+  unsupported. The host's file is the emulator's address space itself. The rest
+  have no guest answer, so passing them through handed the guest
+  `/proc/self/map_files/`, whose symlinks reopen whatever the emulator has
+  mapped, rootfs or not. The `map_files` links are refused during
   path resolution (`path_proc_magic`), so `readlink` cannot report the host
   target either. The **parent** is held to the view too (`proc_ppid_view`):
   `getppid`, the `PPid:` line of `status` and field 4 of `stat` answer 0

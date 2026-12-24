@@ -657,6 +657,9 @@ long copy_to_guest(CPU *c, u64 va, const void *src, size_t len);
  * before the first unmapped/forbidden page (0..len), never negative. */
 size_t copy_from_guest_partial(CPU *c, void *dst, u64 va, size_t len);
 size_t copy_to_guest_partial(CPU *c, u64 va, const void *src, size_t len);
+/* copy_from_guest_partial whatever the pages' protection, growing no stack: a
+ * read of /proc/self/mem (the kernel's FOLL_FORCE). */
+size_t copy_from_guest_forced(CPU *c, void *dst, u64 va, size_t len);
 /* Like copy_to_guest but bypasses the software write-permission check to patch
  * a read-only code page (ptrace POKETEXT of a breakpoint), invalidating any JIT
  * translations over the range. -EIO on unwritable (MAP_SHARED read-only) host

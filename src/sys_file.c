@@ -1182,6 +1182,37 @@ SYSDEF(close) {
     return close((int)a0) < 0 ? host_err() : 0;
 }
 
+/* A read of /proc/self/mem (mem_rw), into the segments of a vector one after
+ * another (do_loop_readv_writev): a page at a time from the guest's own memory,
+ * EIO where nothing is mapped, short where the mapping ends. `off` is the
+ * pread family's offset, or -1 for the descriptor's own, which then moves. */
+static u64 procmem_read(CPU *c, int fd, s32 owner, const GIovec *g, int cnt,
+                        const XferCut *cut, s64 off) {
+    if (off < -1) return (u64)(s64)-EINVAL;
+    if (cut->denied) return (u64)(s64)-EFAULT;
+    if (owner != (s32)getpid())
+        return emu_unsupported(c, "read of /proc/<pid>/mem inherited from pid",
+                               (u64)owner, NULL, -EIO);
+    int own = off == -1;
+    u64 at = (u64)(own ? lseek(fd, 0, SEEK_CUR) : off), done = 0;
+    s64 err = 0;
+    for (int i = 0; i < cnt && !err; i++) {
+        u64 left = g[i].iov_len + (i == cnt - 1 ? cut->seg : 0), to = g[i].iov_base, got = 0;
+        while (left && !err) {
+            u8 page[GUEST_PAGE_SIZE];
+            size_t want = left < sizeof page ? (size_t)left : sizeof page;
+            size_t n = copy_from_guest_forced(c, page, at, want);
+            if (!n) { if (!got) err = -EIO; break; }
+            if (copy_to_guest(c, to, page, n) < 0) { err = -EFAULT; break; }
+            at += n; to += n; got += n; left -= n;
+        }
+        if (!err) done += got;
+        if (left) break;
+    }
+    if (own) lseek(fd, (off_t)at, SEEK_SET);
+    return done ? done : (u64)err;
+}
+
 SYSDEF(read) {
     /* read(2) on a netlink socket is recvfrom(2) with no address. A fake one
      * answers it from the reply the last request recorded, or falls through so
@@ -1212,6 +1243,9 @@ SYSDEF(read) {
     size_t room = len ? rw_room(c, a1, len, ACC_WRITE) : 0;
     GIovec g = { a1, room };
     XferCut cut = { len - room, 0, denied };
+    s32 owner;
+    if (procfs_mem_fd(c->m, (int)a0, &owner))
+        return procmem_read(c, (int)a0, owner, &g, 1, &cut, -1);
     /* A signalfd's records are translated on the way out (sys_sig.c). */
     if (sigfd_tracked(c->m, (int)a0)) return sigfd_read_guest(c, (int)a0, &g, 1, len);
     GuestXfer x;
@@ -1257,6 +1291,9 @@ SYSDEF(readv) {
     XferCut cut;
     int cnt = iov_import(c, a1, (unsigned)a2, g, 1, &cut);
     if (cnt < 0) return (u64)(s64)cnt;
+    s32 owner;
+    if (procfs_mem_fd(c->m, (int)a0, &owner))
+        return procmem_read(c, (int)a0, owner, g, cnt, &cut, -1);
     if (sigfd_tracked(c->m, (int)a0)) {   /* signalfd: records translated */
         size_t tot = cut.seg + cut.after;
         for (int i = 0; i < cnt; i++) tot += (size_t)g[i].iov_len;
@@ -1298,6 +1335,10 @@ SYSDEF(pread64) {
     size_t room = len ? rw_room(c, a1, len, ACC_WRITE) : 0;
     GIovec g = { a1, room };
     XferCut cut = { len - room, 0, !guest_access_ok(a1, a2) };
+    s32 owner;
+    if (procfs_mem_fd(c->m, (int)a0, &owner))
+        return (s64)a3 < 0 ? (u64)(s64)-EINVAL
+                           : procmem_read(c, (int)a0, owner, &g, 1, &cut, (s64)a3);
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, &g, 1, 1, 0, &cut, NULL, &x);
     if (r < 0) return (u64)(s64)r;
@@ -1335,6 +1376,9 @@ SYSDEF(preadv2) {
     XferCut cut;
     int cnt = iov_import(c, a1, (unsigned)a2, g, 1, &cut);
     if (cnt < 0) return (u64)(s64)cnt;
+    s32 owner;
+    if (procfs_mem_fd(c->m, (int)a0, &owner))
+        return procmem_read(c, (int)a0, owner, g, cnt, &cut, (s64)a3);
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, g, cnt, 1, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
@@ -1371,6 +1415,10 @@ SYSDEF(preadv) {
     XferCut cut;
     int cnt = iov_import(c, a1, (unsigned)a2, g, 1, &cut);
     if (cnt < 0) return (u64)(s64)cnt;
+    s32 owner;
+    if (procfs_mem_fd(c->m, (int)a0, &owner))
+        return (s64)a3 < 0 ? (u64)(s64)-EINVAL
+                           : procmem_read(c, (int)a0, owner, g, cnt, &cut, (s64)a3);
     GuestXfer x;
     int r = xfer_begin(c, (int)a0, g, cnt, 1, 0, &cut, iov, &x);
     if (r < 0) return (u64)(s64)r;
@@ -4049,6 +4097,8 @@ SYSDEF(sync_file_range) {
 SYSDEF(sendfile) {
     if (procfs_fd_synth(c->m, (int)a0)) return (u64)(s64)-EBADF;   /* out_fd */
     if (mfd_write_denied(c, (int)a0)) return (u64)(s64)-EPERM;   /* out_fd */
+    s32 owner;
+    if (procfs_mem_fd(c->m, (int)a1, &owner)) return (u64)(s64)-EINVAL;   /* no splice_read */
     off_t off, *offp = NULL;
     if (a2) {
         s64 g;
@@ -4609,7 +4659,9 @@ SYSDEF(splice) {
      * I/O error ("(standard input): Function not implemented") -- so we forward
      * to the host rather than stub. */
     loff_t in_off, out_off, *inp = NULL, *outp = NULL;
+    s32 owner;
     if (procfs_fd_synth(c->m, (int)a2)) return (u64)(s64)-EBADF;   /* fd_out */
+    if (procfs_mem_fd(c->m, (int)a0, &owner)) return (u64)(s64)-EINVAL;   /* no splice_read */
     if (mfd_write_denied(c, (int)a2)) return (u64)(s64)-EPERM;   /* fd_out */
     if (a1) { s64 g; if (copy_from_guest(c, &g, a1, 8) < 0) return (u64)(s64)-EFAULT; in_off  = (loff_t)g; inp  = &in_off; }
     if (a3) { s64 g; if (copy_from_guest(c, &g, a3, 8) < 0) return (u64)(s64)-EFAULT; out_off = (loff_t)g; outp = &out_off; }
@@ -4701,6 +4753,8 @@ SYSDEF(vmsplice) {
 }
 
 SYSDEF(copy_file_range) {
+    s32 owner;
+    if (procfs_mem_fd(c->m, (int)a0, &owner)) return (u64)(s64)-EINVAL;   /* no splice_read */
     /* copy_file_range(fd_in, off_in*, fd_out, off_out*, len, flags). Same offset
      * marshalling as splice; forwarded so callers that don't fall back on ENOSYS
      * (like splice's grep case) keep working. */

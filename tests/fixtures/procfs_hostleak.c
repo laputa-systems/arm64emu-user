@@ -135,18 +135,18 @@ int main(int argc, char **argv) {
 
     /* The same files of THIS process. The deny list used to be applied only to
      * another guest, so every one of these fell through to the host file --
-     * and /proc/self/mem is not a description of the emulator's address space,
-     * it IS that address space, opened O_RDWR by a guest that asked for it by
-     * name. Only "maps" and "syscall" have guest answers (synthesized; the
-     * tasksyscall fixture checks the second); the rest have none, so they are
-     * refused here exactly as they are for a sibling. All
-     * three spellings of "this process" reach the same files. */
+     * and the host's /proc/self/mem is not a description of the emulator's
+     * address space, it IS that address space. Only "maps", "syscall" and "mem"
+     * have guest answers (the tasksyscall and procmem fixtures check the last
+     * two); the rest have none, so they are refused here exactly as they are
+     * for a sibling. All three spellings of "this process" reach the same files. */
     char own[64], owntask[80];
     snprintf(own, sizeof own, "/proc/%d", (int)getpid());
     snprintf(owntask, sizeof owntask, "/proc/self/task/%d", (int)getpid());
     const char *sdirs[3] = { "/proc/self", own, owntask };
     for (size_t i = 0; i < sizeof as / sizeof as[0]; i++) {
-        if (!strcmp(as[i], "maps") || !strcmp(as[i], "syscall")) continue;
+        if (!strcmp(as[i], "maps") || !strcmp(as[i], "syscall") ||
+            !strcmp(as[i], "mem")) continue;
         for (int d = 0; d < 3; d++) {
             char p[160];
             snprintf(p, sizeof p, "%s/%s", sdirs[d], as[i]);

@@ -3516,6 +3516,24 @@ copy_from_guest_partial_walk(CPU *c, void *dst, u64 va, size_t len,
     }
 }
 
+size_t copy_from_guest_forced(CPU *c, void *dst, u64 va, size_t len) {
+    volatile size_t done = 0;
+    BUS_GUARD_BEGIN(c, (as_unlock(), done));   /* faults only in the memcpy below */
+    while (done < len) {
+        u64 a = va + done;
+        as_lock();
+        const Region *r = a >= va ? as_find_region(cpu_as(c), a) : NULL;
+        if (!r) { as_unlock(); break; }
+        size_t chunk = GUEST_PAGE_SIZE - (a & GUEST_PAGE_MASK);
+        if (chunk > len - done) chunk = len - done;
+        memcpy((u8 *)dst + done, r->host + (a - r->start), chunk);
+        as_unlock();
+        done += chunk;
+    }
+    BUS_GUARD_END();
+    return done;
+}
+
 size_t copy_from_guest_partial(CPU *c, void *dst, u64 va, size_t len) {
     if (uaddr_tag_refused(va)) return 0;
     volatile size_t done = 0;

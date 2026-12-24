@@ -656,6 +656,9 @@ int  procfs_track_dup(struct Machine *m, int oldfd, int newfd);
  * copy_file_range -- is EBADF, as the kernel checks FMODE_WRITE before anything
  * about the file; the memfd behind it would take them. */
 int procfs_fd_synth(struct Machine *m, int fd);
+/* Is fd this process's /proc/self/mem? *owner is the pid that opened it, whose
+ * memory a descriptor inherited through fork still names. */
+int procfs_mem_fd(struct Machine *m, int fd, s32 *owner);
 /* The guest's children's usage (sys_proc.c): RUSAGE_CHILDREN as the guest's
  * own children account for it -- the host's figure less what the emulator's
  * own reaped helpers charged (proctab.c), and the RSS high-water mark tracked

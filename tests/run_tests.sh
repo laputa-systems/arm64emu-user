@@ -3003,6 +3003,8 @@ check_fixture syncsigshared $'11: default=killed:11 handler=exit:0 late=exit:0 s
 # The descriptor is judged before the command; BLKRRPART and FITRIM reach the
 # file, SIOCETHTOOL's fixed-size commands the interface.
 check_fixture ioctldev $'SG_IO, not open: errno=9\nunknown command, not open: errno=9\nFITRIM on procfs: errno=25\nFITRIM, not open: errno=9\nBLKRRPART on a file: errno=25\nBLKRRPART on a directory: errno=25\nGLINK lo: ok 0\nGLINK lo: cmd=10 data=1\nGLINK, no such interface: errno=19\nGLINK, no such interface: data=77\nGLINK, bad pointer: errno=14\nSIOCETHTOOL, bad ifreq: errno=14\nSIOCETHTOOL on a file: errno=25\nSIOCETHTOOL, not open: errno=9'
+# /proc/self/mem, read: the guest's own memory.
+check_fixture procmem $'open: 0\nregular file of size 0: 1\nread at 0: errno=5\nread of nothing at 0: 0\npread a page: 4096\nthe page\'s bytes: 1\npread into the hole: 8092\nthe bytes before it: 1\npread of the hole: errno=5\nlseek: 1\nread: 200\nacross the page: 1\nmoved the offset: 4200\nreadv: 13\nits two halves: 1\na dup sees the memory now: 1\nwrite to a read-only one: errno=9\nbad buffer: errno=14'
 # A path below a device node is ENOTDIR from every call that takes one. The
 # rootfs here is the host's /, which has the node; the same fixture runs
 # against a rootfs with an empty /dev beside the other $ALPINE cases.

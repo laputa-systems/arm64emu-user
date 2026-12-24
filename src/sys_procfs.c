@@ -66,6 +66,7 @@ enum {
     PF_ENVIRON, PF_MOUNTSTATS, PF_AUXV,
     PF_OVERFLOWID, PF_STATUS, PF_LIMITS, PF_STATM, PF_PIDSTAT, PF_CPUINFO,
     PF_LOCKS, PF_PERS, PF_SYSCALL,
+    PF_MEM,        /* read by sys_file.c's procmem_read; the memfd is its offset */
     PF_SNAPSHOT,   /* an open-time snapshot with no refresh of its own */
 };
 
@@ -866,6 +867,16 @@ int procfs_fd_synth(struct Machine *m, int fd) {
     int i = pf_find_locked(m, fd);
     EMU_UNLOCK(&pf_lock, EMU_LK_PF);
     return i >= 0;
+}
+
+int procfs_mem_fd(struct Machine *m, int fd, s32 *owner) {
+    if (!m->pf_fds_count) return 0;   /* unlocked fast path; benign race */
+    EMU_LOCK(&pf_lock, EMU_LK_PF);
+    int i = pf_find_locked(m, fd);
+    int hit = i >= 0 && m->pf_fds[i].kind == PF_MEM;
+    if (hit) *owner = m->pf_fds[i].pid;
+    EMU_UNLOCK(&pf_lock, EMU_LK_PF);
+    return hit;
 }
 
 int procfs_mmap_denied(struct Machine *m, int fd, int shared, int prot_write) {
@@ -2108,16 +2119,15 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret) {
         /* This process's; another guest's is answered above, from what it
          * published in the registry. */
         else if (!strcmp(tail, "limits"))     kind = PF_LIMITS;
+        else if (!strcmp(tail, "mem"))        kind = PF_MEM;
         /* The address-space files of THIS process. The deny above covered only
          * another guest's, and everything under /proc that is not synthesized
-         * passes through -- so open("/proc/self/mem") handed the guest a
-         * read-write descriptor onto the emulator's own host address space, and
-         * /proc/self/map_files/ handed out host descriptors for everything the
-         * emulator has mapped. Neither is a leak of information the emulator
-         * could have answered differently: there is no guest answer at all for
-         * them, which is exactly why the same refusal is right here. "maps" is
-         * on that list too and never reaches this line -- it is synthesized
-         * above, from the guest address space, which is the whole point. */
+         * passes through -- so /proc/self/map_files/ handed out host descriptors
+         * for everything the emulator has mapped. That is no leak of
+         * information the emulator could have answered differently: there is no
+         * guest answer at all for them, which is exactly why the same refusal
+         * is right here. "maps" and "mem" are on that list too and never reach
+         * this line -- they are served from the guest address space. */
         else if (proc_addrspace_leaf(tail)) { *ret = -EACCES; return 1; }
         else return 0;
     } else if (!strcmp(canon, "/proc/mounts")) {
@@ -2142,6 +2152,11 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret) {
         kind = PF_LOCKS;   /* the host's, minus the holders the guest cannot see */
     } else {
         return 0;
+    }
+    if (kind == PF_MEM && (gflags & O_ACCMODE) != O_RDONLY) {
+        *ret = (s64)emu_unsupported(c, "open for writing of /proc/self/mem, flags",
+                                    (u64)(unsigned)gflags, NULL, -EACCES);
+        return 1;
     }
     if ((gflags & O_ACCMODE) != O_RDONLY) { *ret = -EACCES; return 1; }
     if (gflags & G_O_DIRECTORY)           { *ret = -ENOTDIR; return 1; }
@@ -2199,7 +2214,7 @@ int procfs_open(CPU *c, const char *canon, int gflags, s64 *ret) {
     (void)wr;   /* memfd write: no short/failed writes short of ENOMEM */
     /* Time-varying (refreshed on a rewind) or a snapshot: tracked alike, to be
      * kept read-only. */
-    return pf_hand(m, fd, kind, 0, 1, gflags, ret);
+    return pf_hand(m, fd, kind, kind == PF_MEM ? (s32)getpid() : 0, 1, gflags, ret);
 }
 
 /* ---- stat / statx / access of a synthesized name ----
@@ -2224,6 +2239,8 @@ static mode_t synth_mode(int kind) {
     switch (kind) {
     case PF_ENVIRON: case PF_AUXV: case PF_PERS: case PF_MOUNTSTATS: case PF_SYSCALL:
         return 0400;
+    case PF_MEM:
+        return 0600;
     case PF_OVERFLOWID:
         return 0644;
     default:
