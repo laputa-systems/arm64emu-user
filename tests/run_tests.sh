@@ -451,6 +451,12 @@ if [ -x "$ALPINE/bin/busybox" ]; then
 vfork child=1 waited=1 exited=1 status=0
 fork done rc=0" "$ALPINE" /tmp/ci_vfork
     rm -f "$ALPINE/tmp/ci_vfork"; fx_rm tests/fixtures/vfork.bin
+    # A path below a whitelisted device node: the rootfs has no such node, so
+    # resolving it there said ENOENT where every kernel says ENOTDIR.
+    "$AGCC" -O1 -static -o tests/fixtures/belownode.bin tests/fixtures/belownode.c 2>/dev/null &&
+        cp tests/fixtures/belownode.bin "$ALPINE/tmp/ci_belownode" &&
+        check_fakeid "path below a device node" $'/dev/null/x: errno=20\n/dev/zero/x: errno=20\n/dev/full/x: errno=20\n/dev/urandom/x: errno=20\n/dev/null/x/y: errno=20\n/dev/null/: errno=20\nlstat: errno=20\nopen: errno=20\ncreat: errno=20\naccess: errno=20\nreadlink: errno=20\nmkdir: errno=20\nunlink: errno=20\nchdir: errno=20\nlistxattr: errno=20\nllistxattr: errno=20\ngetxattr: errno=20\nmissing node: errno=2\nthe node itself: ok 0' "$ALPINE" /tmp/ci_belownode
+    rm -f "$ALPINE/tmp/ci_belownode"; fx_rm tests/fixtures/belownode.bin
     # access(2) has to answer from the GUEST's credentials against the file's
     # REMAPPED ownership. It used to answer from the host's, with a bypass for
     # fake root bolted on after: a guest that dropped to a non-root fake uid was
@@ -2972,6 +2978,10 @@ check_fixture procsigdisp $'forked: ign=0000000000001000 cgt=0000000000004000\ni
 # child's emulator's own open-file limit. The expected block is a real
 # kernel's, taken natively.
 check_fixture prlimitchild $'nofile: cur=77 max=set\nstack: cur=3145728 max=inf\nas: cur=1099511627776 max=inf\ncore: cur=0 max=inf\nown nofile differs=1\nbad resource: -22\nlimits Max open files: soft=77\nlimits Max stack size: soft=3145728\nlimits Max core file size: soft=0\nzombie nofile: cur=77 max=set\nreaped nofile: -3\nno such pid: -3\ndone'
+# A path below a device node is ENOTDIR from every call that takes one. The
+# rootfs here is the host's /, which has the node; the same fixture runs
+# against a rootfs with an empty /dev beside the other $ALPINE cases.
+check_fixture belownode $'/dev/null/x: errno=20\n/dev/zero/x: errno=20\n/dev/full/x: errno=20\n/dev/urandom/x: errno=20\n/dev/null/x/y: errno=20\n/dev/null/: errno=20\nlstat: errno=20\nopen: errno=20\ncreat: errno=20\naccess: errno=20\nreadlink: errno=20\nmkdir: errno=20\nunlink: errno=20\nchdir: errno=20\nlistxattr: errno=20\nllistxattr: errno=20\ngetxattr: errno=20\nmissing node: errno=2\nthe node itself: ok 0'
 # A stack grows down to meet a fault in the hole below it (mem.c,
 # as_stack_grow): the main stack from the kernel's initial size to whatever
 # RLIMIT_STACK is at the fault, and a MAP_GROWSDOWN mapping within the guard
