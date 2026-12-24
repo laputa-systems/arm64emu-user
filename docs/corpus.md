@@ -31,6 +31,10 @@ gh workflow run corpus.yml -R laputa-systems/arm64emu-user --ref BRANCH \
     -f xsh_stride=1
 ```
 
+The emulated side runs one XSH test at a time for every two CPUs, where the
+native side runs one for each CPU. Many tests put a limit of a few seconds on an
+applet, and the emulator has to translate the applet within it.
+
 ## One environment
 
 The native job builds everything that both sides use, and the emulated job
