@@ -21,7 +21,11 @@
  *  - A process GROUP owner (the negative spelling) is a whole set of tasks the
  *    kernel will signal, so it is admitted only when a guest process leads it.
  *    Admitting it because some guest was a member admitted the group the
- *    emulator was started in -- a host shell's pipeline. */
+ *    emulator was started in -- a host shell's pipeline.
+ *  - F_DUPFD looks at the descriptor before the floor it is given, so a closed
+ *    one is EBADF even with a floor above the soft limit. A shell saves a
+ *    descriptor it is about to redirect with exactly that call, and takes
+ *    EBADF, but no other error, to mean there is nothing to save. */
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -29,6 +33,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <signal.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 
 static const char *r0(long r) {
@@ -104,6 +109,18 @@ int main(int argc, char **argv) {
 
     printf("pipesz=%d\n", fcntl(fd, F_GETPIPE_SZ) > 0);
     printf("getlease=%s\n", r0(fcntl(fd, F_GETLEASE)));
+
+    struct rlimit rl;
+    getrlimit(RLIMIT_NOFILE, &rl);
+    rl.rlim_cur = 50;
+    setrlimit(RLIMIT_NOFILE, &rl);
+    int closed = dup(fd);
+    close(closed);
+    r = fcntl(closed, F_DUPFD, 50);
+    printf("dupfd-closed=%s\n", r < 0 && errno == EBADF ? "EBADF" : r0(r));
+    r = fcntl(closed, F_DUPFD_CLOEXEC, -1);
+    printf("dupfd-closed-negative=%s\n", r < 0 && errno == EBADF ? "EBADF" : r0(r));
+    printf("dupfd-floor=%s\n", r0(fcntl(fd, F_DUPFD, 50)));
     printf("done\n");
     return 0;
 }

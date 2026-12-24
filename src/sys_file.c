@@ -3007,7 +3007,9 @@ SYSDEF(fcntl) {
             /* The argument is a FLOOR the guest names, and the kernel refuses
              * one at or above the soft limit with EINVAL before it looks for a
              * free descriptor; the descriptor it then finds is subject to the
-             * limit like any other (dup(2) above). */
+             * limit like any other (dup(2) above). A closed fd is EBADF
+             * before any of that. */
+            if (fcntl(fd, F_GETFD) < 0) return host_err();
             if ((s32)a2 < 0 || (s32)a2 >= fd_nofile_cap(c->m))
                 return (u64)(s64)-EINVAL;
             int r = fcntl(fd, cmd, (int)a2);
