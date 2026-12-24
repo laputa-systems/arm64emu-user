@@ -8,7 +8,7 @@
 # Known flaky entries are <test>	<evidence>	<run-url>.
 #
 # selection-xsh tests=1794 stride=10 ids-sha256=d63fb01a02ca58defa94985b437f41aed5b4192c033e231e350020d57089c3bd
-# native-xsh count=1794 digest=70ac452e2ba7e43290292aff2f717c0675d28f28fad6457c4590d493f9ee697d
+# native-xsh count=1794 digest=8c7470b674a6acf8bd21d538de8adf6da7707543aa42b27005a603c65106ae20
 # native-crabc count=786 digest=f4a60d2e7534c787afde4b0dee7050ac31186e7a526a2a6ed7ccfe37a800b5b4
 
 [xsh]
@@ -50,7 +50,6 @@ core/tests/test-uu-dd-2.xsh::test_uu_dd_skip_past_dev	skipped
 core/tests/test-uu-install-2.xsh::test_uu_install_install_root_combined	skipped
 core/tests/test-uu-test-1.xsh::test_uu_test_file_not_owned_by_egid	skipped
 dev/tests/test-gates.xsh::test_focused_json_n_binds_prepared_product_and_rejects_incomplete_report	skipped
-dev/tests/test-lifecycle.xsh::test_a_gate_build_resolves_the_image_from_the_build_not_the_tag	skipped
 dev/tests/test-lifecycle.xsh::test_docker_image_and_container_failures_are_staged	skipped
 dev/tests/test-native-workflows.xsh::test_linux_root_caller_uses_a_private_unprivileged_test_home	skipped
 dev/tests/test-performance-corpus-check.xsh::test_corpus_adapter	skipped
