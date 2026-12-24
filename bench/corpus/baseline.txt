@@ -77,13 +77,7 @@ tests_x86_64_setrlimit.rs::x86_64_setrlimit_child_mutates_and_restores	ignored
 tests_x86_64_xattr.rs::x86_64_xattr_empty_fill_child_checks_all_path_and_descriptor_forms	ignored
 
 [xsh-flaky]
-core/tests/test-uu-seq-1.xsh::test_uu_seq_test_infinite_sequence_case_3_inf	emulated failed (first output later than its 5 s wait) in run 51372153876; ok in 51342643478 and 51362109106	https://github.com/laputa-systems/arm64emu-user/actions/runs/51372153876
-core/tests/test-seq.xsh::test_seq_reports_stdout_errors_before_expanding_the_remaining_numbers	emulated failed on the runner's time limit in run 50988364101	https://github.com/laputa-systems/arm64emu-user/actions/runs/50988364101
-core/tests/test-uu-ln.xsh::test_uu_ln_force_replace_never_leaves_the_destination_name_free	emulated failed on the runner's time limit in run 50988364101	https://github.com/laputa-systems/arm64emu-user/actions/runs/50988364101
-core/tests/test-gnu-basenc.xsh::test_gnu_basenc_base64_log	emulated TIMEOUT in run 50955269918; ok in 50981254236 and 50988364101	https://github.com/laputa-systems/arm64emu-user/actions/runs/50955269918
-core/tests/test-gnu-od.xsh::test_gnu_od_od_multiple_t_log	emulated TIMEOUT in run 50955269918; ok in 50981254236 and 50988364101	https://github.com/laputa-systems/arm64emu-user/actions/runs/50955269918
-core/tests/test-gnu-sort.xsh::test_gnu_sort_sort_NaN_infloop_log	emulated FAILED in run 50955269918; ok in 50981254236 and 50988364101	https://github.com/laputa-systems/arm64emu-user/actions/runs/50955269918
-core/tests/test-uu-vdir.xsh::test_uu_vdir_column_output	emulated FAILED in run 50955269918; ok in 50981254236 and 50988364101	https://github.com/laputa-systems/arm64emu-user/actions/runs/50955269918
-tests/xsh/call-depth.xsh::test_deep_recursion_returns_promptly	emulated TIMEOUT in run 50955269918; ok in 50981254236 and 50988364101	https://github.com/laputa-systems/arm64emu-user/actions/runs/50955269918
+core/tests/test-seq.xsh::test_seq_reports_stdout_errors_before_expanding_the_remaining_numbers	emulated failed on the runner's time limit in run 50988364101; again with a test for every two CPUs in 51641155931	https://github.com/laputa-systems/arm64emu-user/actions/runs/51641155931
+core/tests/test-uu-ln.xsh::test_uu_ln_force_replace_never_leaves_the_destination_name_free	emulated failed on the runner's time limit in run 50988364101; again with a test for every two CPUs in 51641155931	https://github.com/laputa-systems/arm64emu-user/actions/runs/51641155931
 
 [crabc-flaky]
