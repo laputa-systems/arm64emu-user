@@ -675,9 +675,10 @@ if [ -x "$ALPINE/bin/busybox" ]; then
 fi
 
 # ---- a guest path whose BOUND host spelling will not fit. The bind applies
-# (the guest path is under its mount point), so the answer has to be
-# ENAMETOOLONG; reading the failed join as "no bind here" resolved the same
-# guest path under the rootfs and answered out of a different tree. Self-
+# (the guest path is under its mount point), so a file made there has to open by
+# that path, as under a kernel, which never forms the source's own; reading the
+# failed join as "no bind here" resolved the same guest path under the rootfs and
+# answered out of a different tree. Self-
 # checking: qemu has no bind-mount concept. ----
 if [ ! -x tests/fixtures/bindlong.bin ] && [ -n "$AGCC" ]; then
     "$AGCC" -static -O2 -o tests/fixtures/bindlong.bin \
@@ -691,7 +692,7 @@ if [ -x tests/fixtures/bindlong.bin ]; then
     bldeep="$BLSRC"
     for i in 1 2 3 4 5; do bldeep="$bldeep/$(printf 'd%.0s' $(seq 1 250))"; done
     mkdir -p "$bldeep" && echo hi > "$bldeep/hello"
-    expect=$'short=0\nlen=3018\nlong=36'   # 36 = ENAMETOOLONG
+    expect=$'short=0\nlen=3018\nlong=0\ntext=deep\nmissing=2'   # 2 = ENOENT
     got=$(timeout -k 5 60 "$EMU" --bind "$bldeep:/mnt/x" / \
               tests/fixtures/bindlong.bin /mnt/x 12 2>/dev/null)
     if [ "$got" = "$expect" ]; then pass=$((pass+1)); echo "PASS fixture: bindlong"
