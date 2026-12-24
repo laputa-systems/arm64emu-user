@@ -92,16 +92,16 @@ depend on speed:
 | the guest's own empty kernel log; the first process has no parent; a native test that another one's leftover user fails | 1 each |
 | `/proc/self/exe` of a removed program; `ss` on unix sockets | 1 each |
 
-Another 69 tests are listed as flaky, because the runner's speed decides them.
-Most start one applet, which the emulator compiles from nothing in about 5
-seconds on a hosted runner, against a limit of 1 to 5 seconds. None of them
-hangs: each passed on a faster host, in another run or with its limit raised.
+Another 20 tests are listed as flaky, because the runner's speed decides them.
+Most start one applet, which the emulator compiles from nothing in a few seconds
+on a hosted runner, against a limit of 1 to 5 seconds. None of them hangs: each
+passed on a faster host, in another run or with its limit raised.
 
-The compare step of that run failed for five such tests that were not listed yet.
-With them the baseline accepts it, and it rejects the two full runs before it for
-one test each, both real defects fixed since (`execcloexec`, `startsig`). Each
-of the last three full runs found three to five new speed limits, so expect the
-next one to find some as well.
+The list had 69 entries when the emulated side ran a test on every CPU, and each
+full run found three to five more. With one test for every two CPUs a shard takes
+47 to 78 minutes, where it took 40 to 71, and six full runs missed no limit that
+had not been listed before. The 49 entries that all six met are gone. Run
+51675296629 (`5d684b9`) is the first green full run.
 
 Run 51486787109, on the merge of the previous round of fixes, had 84 tests that
 failed or timed out where native passes. 54 of them are such speed limits and 10
@@ -220,6 +220,15 @@ personality rather than repaired in the legacy one.
   Both tests fail natively on Linux 7.3.7 (M1 Max, Docker): `attachwait`
   prints `FAIL: t: the wait answered x` after waiting 20 s. They also fail
   under the emulator on a 7.3 host. CI kernels (7.0) still pass them.
+- **A native XSH test fails half the time.** `test_gnu_dd_bytes_log` runs the
+  `dd` applet with a 256 KiB stack and a `count` of 10,001 factors, and a
+  signal kills it. It failed 59 of 120 repeats on `ubuntu-24.04-arm` (run
+  51673484756) and in four of the last six full runs; it passed under the
+  emulator in all six. The comparison reports a changed native result, so a full
+  run is green only when the native side passes. The fix belongs in XSH, whose
+  pin then has to move. The sample does not select the test.
+  `test_a_real_syscall_trace_counts_its_helpers` timed out natively once (run
+  51670298535), where it takes about 30 ms.
 - **Flakes seen once:** `shared-proc: cross-invocation cmdline via broker`
   (run 50790274568) and `ptsioctl (denied tier)` in the clang job (run
   50815431914).
