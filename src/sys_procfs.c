@@ -472,18 +472,6 @@ static int put_locks_line(int fd, const char *ln, size_t len, int *hidden) {
     return 1;
 }
 
-/* /proc/locks. The host's file lists every record lock on the machine with
- * its holder's host pid, and passed through it named host processes the guest
- * is shown nowhere else -- kill(2), /proc and F_GETLK all hide them. What a
- * kernel shows a caller in a pid namespace is the rule (locks_show,
- * lock_get_status): a lock whose owner the caller cannot see is left out
- * together with the requests queued behind it, a queued request whose owner
- * the caller cannot see is shown with pid 0, and the numbering keeps its
- * gaps, since the iterator counts the hidden entries too. Each line keeps its
- * own bytes apart from the pid field, so the fixed-width layout that
- * lslocks(8) and its kind parse survives. Returns 0, or -1 when the host's
- * file cannot be opened (the caller lets the host answer that itself: nothing
- * is disclosed by an open the host refuses). */
 /* A host /proc table, whole: malloc'd, its length in *len. -1 when the host
  * refuses the open; 0 with *out NULL when out of memory. */
 static int host_table(const char *path, char **out, size_t *len) {
@@ -546,6 +534,18 @@ static int put_net_unix(int fd, struct Machine *m) {
     return 0;
 }
 
+/* /proc/locks. The host's file lists every record lock on the machine with
+ * its holder's host pid, and passed through it named host processes the guest
+ * is shown nowhere else -- kill(2), /proc and F_GETLK all hide them. What a
+ * kernel shows a caller in a pid namespace is the rule (locks_show,
+ * lock_get_status): a lock whose owner the caller cannot see is left out
+ * together with the requests queued behind it, a queued request whose owner
+ * the caller cannot see is shown with pid 0, and the numbering keeps its
+ * gaps, since the iterator counts the hidden entries too. Each line keeps its
+ * own bytes apart from the pid field, so the fixed-width layout that
+ * lslocks(8) and its kind parse survives. Returns 0, or -1 when the host's
+ * file cannot be opened (the caller lets the host answer that itself: nothing
+ * is disclosed by an open the host refuses). */
 static int put_locks(int fd) {
     char *buf;
     size_t n;
