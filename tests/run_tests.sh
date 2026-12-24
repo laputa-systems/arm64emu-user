@@ -2997,6 +2997,9 @@ check_fixture setpgidexec $'fork: ready=1 into ours=0 its own=0 no such group=-1
 # The peak resident set is the image's, for a reader of another process's
 # status: an execve starts it again.
 check_fixture exechwm $'own peak covers what it touched: 1\nthe new image\'s peak is its own: 1\nreaped: 1'
+# The numbers the host's mask cannot hold, sent to a process whose main thread
+# blocks them: a thread that has one unblocked takes it (signal.c, sync_leave).
+check_fixture syncsigshared $'11: default=killed:11 handler=exit:0 late=exit:0 sigtimedwait=exit:0\n7: default=killed:7 handler=exit:0 late=exit:0 sigtimedwait=exit:0\n4: default=killed:4 handler=exit:0 late=exit:0 sigtimedwait=exit:0\n8: default=killed:8 handler=exit:0 late=exit:0 sigtimedwait=exit:0\n5: default=killed:5 handler=exit:0 late=exit:0 sigtimedwait=exit:0\n31: default=killed:31 handler=exit:0 late=exit:0 sigtimedwait=exit:0'
 # A path below a device node is ENOTDIR from every call that takes one. The
 # rootfs here is the host's /, which has the node; the same fixture runs
 # against a rootfs with an empty /dev beside the other $ALPINE cases.

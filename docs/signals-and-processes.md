@@ -715,6 +715,18 @@ again behind the ring's — a real-time signal's instances arrive in the order
 they were sent, and a standard signal keeps the first siginfo, as the kernel's
 coalescing does (`c/sigqdepth`'s flood is what showed a naive hand-back
 reordering them).
+
+The numbers held out of the mirror cannot go back that way: the host sees them
+unblocked in every thread and gives one sent to the process to the main thread,
+whatever the guest blocks there. For the five fault numbers and `SIGSYS` the
+process's pending set is therefore kept in the emulator (`sync_held`, one
+instance of each, as standard signals coalesce). A thread that caught one it
+blocks leaves it there and calls the other threads out to their run-loop
+boundary, invisibly; the first with the number unblocked takes it, as does a
+thread that unblocks it or waits for it in `rt_sigtimedwait`. Left in the main
+thread's ring, a `kill -SEGV` never ended a program whose main thread blocks
+everything while a worker runs (`tests/fixtures/syncsigshared.c`).
+
 The kernel lets a process queue itself an arbitrary siginfo only from its main
 thread; from any other, an `si_code >= 0` (`SI_USER`, a child's `CLD_*`) is
 `EPERM`. So what goes back is an `SI_QUEUE` carrying a token (our pid, a slot of

@@ -2970,6 +2970,8 @@ static void dethread_kick_all(s32 self) {
     EMU_UNLOCK(&thr_lock, EMU_LK_THR);
 }
 
+void thr_callout_others(void) { dethread_kick_all(g_tls.tid); }
+
 void thr_kick_all(s32 self) {
     EMU_LOCK(&thr_lock, EMU_LK_THR);
     for (int i = 0; i < thr_n; i++)

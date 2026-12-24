@@ -387,10 +387,12 @@ void sig_gate_forget(void) {
 /* Every consumer's first act: make sure this thread's queue exists (a thread
  * that never ran sig_tls_prewarm cannot be one guest code runs on, but the
  * check costs a load) and honour a growth request the handler left behind. */
+static void sync_share(void);
 static void sigq_sync(void) {
     if (!sigq) { sigq = sigq_base; sigq_cap = SIGQ_MIN; }
     if (sigq_grow_req) sigq_regrow();
     if (sigq_gated) sigq_ungate();
+    sync_share();
 }
 
 /* Give up any grown buffer and empty the queue. The caller has every signal
@@ -2301,10 +2303,13 @@ static u64 sig_host_pending(void) {
     return m;
 }
 
-/* The signals pending for the guest: the kernel's set and the ring's. */
+static u64 sync_held_set(void);
+
+/* The signals pending for the guest: the kernel's set, the ring's, and what is
+ * kept for the process beside both. */
 u64 sig_pending_set(void) {
     sigq_sync();
-    u64 m = sig_host_pending();
+    u64 m = sig_host_pending() | sync_held_set();
     for (int sig = 1; sig <= 64; sig++)
         if (sigq_pend(sig)) m |= 1ULL << (sig - 1);
     return m;
@@ -3542,6 +3547,78 @@ static void sig_retarget(int exiting) {
     host_set_mask(prev);
 }
 
+/* The same, for the numbers the host's mask cannot hold: the fault numbers and
+ * SIGSYS. The host sees them unblocked in every thread, and so gives one sent
+ * to the process to the main thread whatever the guest blocks there; handed
+ * back to the kernel, it would come straight back. So the process's pending
+ * set for these is kept here, one instance of each, as a kernel keeps a
+ * standard signal: a thread that blocks what its ring holds leaves it here and
+ * calls the others out to their boundary, and each thread that comes to one
+ * with the number unblocked, or unblocks it, or waits for it (sig_timedwait)
+ * may take it. */
+#define SYNC_NR 6
+static const int sync_nr[SYNC_NR] = { SIGILL, SIGTRAP, SIGBUS, SIGFPE, SIGSEGV, SIGSYS };
+enum { SYNC_FREE, SYNC_BUSY, SYNC_HELD };
+static struct { int state; PendSig p; } sync_held[SYNC_NR];
+
+static u64 sync_held_set(void) {
+    u64 m = 0;
+    for (int i = 0; i < SYNC_NR; i++)
+        if (__atomic_load_n(&sync_held[i].state, __ATOMIC_ACQUIRE) != SYNC_FREE)
+            m |= 1ULL << (sync_nr[i] - 1);
+    return m;
+}
+
+/* What the process has pending of `want`, into this thread's ring. */
+static void sync_take(u64 want) {
+    for (int i = 0; i < SYNC_NR; i++) {
+        int held = SYNC_HELD;
+        if (__atomic_load_n(&sync_held[i].state, __ATOMIC_ACQUIRE) != SYNC_HELD) continue;
+        if (!(want & (1ULL << (sync_nr[i] - 1))) || sigq_pend(sync_nr[i])) continue;
+        if (!__atomic_compare_exchange_n(&sync_held[i].state, &held, SYNC_BUSY, false,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            continue;
+        PendSig p = sync_held[i].p;
+        __atomic_store_n(&sync_held[i].state, SYNC_FREE, __ATOMIC_RELEASE);
+        sigq_push_local(&p);
+        jit_signal_interrupt();
+    }
+}
+
+/* What this thread's ring holds of the process's and blocks, to the process. */
+static void sync_leave(void) {
+    u64 go = 0;
+    for (int i = 0; i < SYNC_NR; i++)
+        if (sigq_pend(sync_nr[i])) go |= 1ULL << (sync_nr[i] - 1);
+    go &= g_tls.sigmask;
+    if (!go || __atomic_load_n(&g_machine.as.nthreads, __ATOMIC_ACQUIRE) <= 1) return;
+    int left = 0;
+    u64 prev = host_block_all();
+    for (int t = sigq_tail; t != sigq_head; t = sigq_next(t)) {
+        if (!(go & (1ULL << (sigq[t].signo - 1))) || sigq[t].thr || sigq[t].ptraced) continue;
+        int i = 0, vacant = SYNC_FREE, took;
+        while (sync_nr[i] != sigq[t].signo) i++;
+        while (!(took = __atomic_compare_exchange_n(&sync_held[i].state, &vacant, SYNC_BUSY,
+                                                    false, __ATOMIC_ACQ_REL,
+                                                    __ATOMIC_ACQUIRE)) &&
+               vacant == SYNC_BUSY)
+            vacant = SYNC_FREE;   /* a few stores of another thread's */
+        if (took) {
+            sync_held[i].p = sigq[t];
+            __atomic_store_n(&sync_held[i].state, SYNC_HELD, __ATOMIC_RELEASE);
+            left = 1;
+        }
+        sigq_take(t);   /* moves the older entries up: t is next to visit */
+    }
+    host_set_mask(prev);
+    if (left) thr_callout_others();
+}
+
+static void sync_share(void) {
+    sync_leave();
+    sync_take(~g_tls.sigmask);
+}
+
 void sig_thread_exit(void) {
     (void)host_block_all();
     /* What the gate holds back is still in the kernel's queue, which is
@@ -3556,6 +3633,7 @@ static void rq_fork_child(void) {
     free(rq_tab);
     rq_tab = NULL;
     rq_pid = 0;
+    memset(sync_held, 0, sizeof sync_held);
 }
 
 /* ---- the guest's blocked set IS the host thread's ---------------------------
@@ -3611,6 +3689,7 @@ void sig_sync_host_mask(struct Machine *m) {
     (void)m;
     host_set_mask(sig_host_wait_mask(g_tls.sigmask));
     sig_retarget(0);   /* what the thread now blocks, back to the process */
+    if (sigq) sync_share();
 }
 
 /* rt_sigsuspend's sleep: the host's, under the mask the guest asked for
@@ -4648,6 +4727,7 @@ s64 sig_timedwait(CPU *c, u64 set, u64 info_va, s64 timeout_ns) {
     }
     for (;;) {
         sigq_sync();
+        sync_take(set);
         int t = sigq_pick(set);   /* in the kernel's order, as dequeue_signal */
         if (t >= 0) {
             PendSig p = sigq[t];

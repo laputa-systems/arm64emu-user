@@ -578,6 +578,9 @@ int  proc_foreign_tasks(s32 pid, s32 *out, int max);   /* count written */
 /* Is `tid` one of THIS process's non-guest host tasks? For the callers that
  * already know the tid is in our thread group and need to know no more. */
 int  proc_task_is_foreign(s32 tid);
+/* Bring every other guest thread to its next run-loop boundary, invisibly to
+ * the guest: a host call one is blocked in is interrupted and restarted. */
+void thr_callout_others(void);
 /* A host thread of the emulator's own joining or leaving the set (the tracer
  * watchdog, ptracetab.c): never a guest thread, and never shown as one. */
 void proc_foreign_add(s32 tid);
