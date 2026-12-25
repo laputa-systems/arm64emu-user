@@ -80,8 +80,9 @@ Run 51759575622 (`06acf67`, XSH `5490e60`) ran every test, not a sample:
 | Crabc, 786 tests | 778 ok, 3 failed, 5 ignored | 778 ok, 3 failed, 5 ignored |
 
 Every difference has a cause in `bench/corpus/baseline-full.txt`, and a full run
-now passes or fails on it ([corpus comparison](corpus.md)). The 116 that do not
-depend on speed:
+now passes or fails on it ([corpus comparison](corpus.md)). One is a time limit
+that the emulator never meets: `test_gate_prepares_each_cargo_harness_once_...`
+allows 120 s and takes 3m46s. The other 116:
 
 | Cause | Tests |
 |---|---|
@@ -92,19 +93,24 @@ depend on speed:
 | the guest's own empty kernel log; the first process has no parent; a native test that another one's leftover user fails | 1 each |
 | `/proc/self/exe` of a removed program; `ss` on unix sockets | 1 each |
 
-Another 22 tests are listed as flaky, because the runner's speed decides them.
+Another 20 tests are listed as flaky, because the runner's speed decides them.
 Most start one applet, which the emulator compiles from nothing in a few seconds
 on a hosted runner, against a limit of 1 to 5 seconds. None of them hangs: each
 passed on a faster host, in another run or with its limit raised.
 
 The list had 69 entries when the emulated side ran a test on every CPU, and each
 full run found three to five more. With one test for every two CPUs a shard takes
-47 to 78 minutes, where it took 40 to 71, and six full runs missed no limit that
+47 to 78 minutes, where it took 40 to 71. A full run missed 27 to 55 limits
+before and 8 to 17 after, and the first six of those runs missed none that
 had not been listed before. The 49 entries that all six met went. Run
 51675296629 (`5d684b9`) is the first green full run. Two of the 49 missed their
 limits again in run 51759575622 and are back: `tr` of the 12 GB that
 `test_gnu_od_big_w_log` writes, and the one second that the round-robin `split`
 test gives the applet.
+
+One test at a time on each 4-CPU shard is still being measured: run 51800289529
+of branch `ci/corpus-quarter-jobs` is the first of the two full runs it needs.
+Until both are compared, the number of jobs stays at half.
 
 Run 51486787109, on the merge of the previous round of fixes, had 84 tests that
 failed or timed out where native passes. 54 of them are such speed limits and 10
@@ -224,22 +230,24 @@ personality rather than repaired in the legacy one.
   Both tests fail natively on Linux 7.3.7 (M1 Max, Docker): `attachwait`
   prints `FAIL: t: the wait answered x` after waiting 20 s. They also fail
   under the emulator on a 7.3 host. CI kernels (7.0) still pass them.
-- **A native XSH test fails half the time.** `test_gnu_dd_bytes_log` runs the
-  `dd` applet with a 256 KiB stack and a `count` of 10,001 factors, and a
-  signal kills it. It failed 59 of 120 repeats on `ubuntu-24.04-arm` (run
-  51673484756) and in four of the last six full runs; it passed under the
-  emulator in all six. The comparison reports a changed native result, so a full
-  run is green only when the native side passes. The fix belongs in XSH, whose
-  pin then has to move. The sample does not select the test.
+- **A native XSH test failed half the time** on the previous pin, and with it the
+  full run: `test_gnu_dd_bytes_log` runs `dd` with a 256 KiB stack. XSH fixed it
+  in `1565e0778`, which the current pin has, and the test passed natively in both
+  full runs since (51721801071 and 51759575622).
   `test_a_real_syscall_trace_counts_its_helpers` timed out natively once (run
   51670298535), where it takes about 30 ms.
+- **`PTRACE_TRACEME` after the parent has died** answers `EPERM`, where a kernel
+  makes the new parent the tracer. `test_gnu_cat_splice_log` shows it now and
+  then: `timeout .1` ends `strace` during its start-up probe, whose child then
+  prints the error. Nobody would collect the stops of such a child, so this
+  stays as it is.
 - **Flakes:** `shared-proc: cross-invocation cmdline via broker` once (run
   50790274568), and `ptsioctl (denied tier)` twice, in the clang job (run
   50815431914) and the gcc interpreter job (run 51687660871), where the line for
   the orphaned process was missing.
 - **The full corpus is not a standing gate.** It runs by hand against its own
-  baseline (see "The full corpus" above), and its compare step has not passed on
-  a hosted runner yet; CI holds every tenth XSH test to native.
+  baseline (see "The full corpus" above), and its compare step has passed once on
+  a hosted runner (run 51675296629, on the previous XSH pin); CI holds every tenth XSH test to native.
 
 ### Phase 1 measurements
 
