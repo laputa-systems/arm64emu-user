@@ -1218,8 +1218,11 @@ filter "unavailable"), `KILL_THREAD`/`KILL_PROCESS` and unknown actions (SIGSYS
 death) are all implemented, as is strict mode (`read`/`write`/`exit`/
 `rt_sigreturn` only, SIGKILL for the rest). Filters stack, every one runs, and
 the most severe answer wins with the newest breaking ties. `no_new_privs` is
-required exactly as the kernel requires it, a mode cannot be switched once set,
-and the chain is inherited by fork and kept across execve.
+required exactly as the kernel requires it, of the installing thread: the flag
+is each thread's own (`thr_reg_nnp`), handed on by clone, fork and execve, and
+only a `TSYNC` install gives it to the siblings (`tests/fixtures/nnpthread.c`).
+A mode cannot be switched once set, and the chain is inherited by fork and kept
+across execve.
 
 Two divergences worth knowing: threads share the chain (the kernel's `TSYNC`
 behavior rather than its per-thread default), so a filter installed by one
@@ -1755,7 +1758,7 @@ pipelines two dumps reads only the second; a real netlink socket queues both.
   | `TracerPid` | the emulated `ptrace` never host-attaches, so the host task reports no tracer even while a guest `gdb` has it stopped |
   | `Seccomp`, `Seccomp_filters` | a guest filter is evaluated in the dispatcher and never installed on the host, so a filtered guest reads 0 — and where the emulator itself carries a filter the guest never asked for (Android, `make test-seccomp`), an unfiltered guest reads 2 |
   | `SigPnd`/`ShdPnd`/`SigBlk`/`SigIgn`/`SigCgt` | the capture layer's dispositions and mask, not the guest's. Another guest process's `SigIgn`/`SigCgt` come from what it published in the shared PID registry on every change of disposition (fork seeds the child's before it exists); its mask and pending sets are per-thread state of that process and stay the host's (`tests/fixtures/procsigdisp.c`) |
-  | `NoNewPrivs` | answered from the recorded guest intent, like `PR_GET_NO_NEW_PRIVS`: an inherited host flag (the Android zygote sets one) is not something the guest asked for |
+  | `NoNewPrivs` | answered from the recorded intent of the guest thread the file describes, like `PR_GET_NO_NEW_PRIVS`: an inherited host flag (the Android zygote sets one) is not something the guest asked for |
   | `Uid`/`Gid`/`Groups` | under `--fake-id`, the real invoking ids, which `ps`/`top` read to name the user |
   | `CapPrm`/`CapEff` | under fake-root, `capget(2)` already answers with a full set, so zeros here contradict the emulator's own syscall |
   | `x86_*` | an arch hook of the host kernel; an aarch64 kernel prints no such line, so passing it through tells the guest what the host CPU is |

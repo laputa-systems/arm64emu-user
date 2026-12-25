@@ -428,8 +428,9 @@ SYSDEF(set_tid_address) {
  *
  * Every live guest thread of this process, by tid, with what other threads
  * have to be able to read of it: its robust-list head (walked for it when the
- * whole group dies, below) and its personality (another thread's
- * /proc/<pid>/task/<tid>/personality, sys_procfs.c) and where its syscall
+ * whole group dies, below), its personality (another thread's
+ * /proc/<pid>/task/<tid>/personality, sys_procfs.c), its no_new_privs
+ * (machine.h; its task/<tid>/status) and where its syscall
  * record lives (its /proc/<pid>/task/<tid>/syscall). It is also the list of
  * threads execve's de_thread calls out. A thread enters at its start
  * (thread_entry; main() for the first) and leaves at its exit -- a main
@@ -437,7 +438,7 @@ SYSDEF(set_tid_address) {
  * stays a task -- and a fork child keeps only itself. */
 static pthread_mutex_t thr_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct ThrEnt {
-    s32 tid; u32 pers; u64 head; u8 parked; u32 jcpart;
+    s32 tid; u32 pers; u64 head; u8 parked, nnp; u32 jcpart;
     SysRec *sys;   /* the thread's own g_sysrec, valid while it is registered */
 } *thr_tab;
 __thread SysRec g_sysrec;
@@ -458,15 +459,28 @@ static struct ThrEnt *thr_ent(s32 tid) {
         thr_cap = nc;
     }
     struct ThrEnt *e = &thr_tab[thr_n++];
-    e->tid = tid; e->pers = 0; e->head = 0; e->parked = 0; e->jcpart = 0; e->sys = NULL;
+    e->tid = tid; e->pers = 0; e->head = 0; e->parked = 0; e->nnp = 0; e->jcpart = 0; e->sys = NULL;
     return e;
 }
 
-/* Called by the thread itself, whose syscall record is registered with it. */
-void thr_reg_add(s32 tid, u32 pers) {
+/* The no_new_privs of `tid`, -1 if it is not registered. Caller holds
+ * thr_lock. */
+static int thr_nnp_locked(s32 tid) {
+    for (int i = 0; i < thr_n; i++)
+        if (thr_tab[i].tid == tid) return thr_tab[i].nnp;
+    return -1;
+}
+
+/* Called by the thread itself, whose syscall record is registered with it.
+ * The creator's no_new_privs is read here and not when clone() began: a
+ * sibling's TSYNC install may have set it since, and must not miss the new
+ * thread (the kernel's copy_seccomp reads it again under siglock). */
+void thr_reg_add(s32 tid, u32 pers, s32 creator) {
     EMU_LOCK(&thr_lock, EMU_LK_THR);
+    u8 nnp = creator && thr_nnp_locked(creator) > 0;
     struct ThrEnt *e = thr_ent(tid);
     e->pers = pers;
+    e->nnp = nnp;
     e->head = 0;
     e->sys = &g_sysrec;
     EMU_UNLOCK(&thr_lock, EMU_LK_THR);
@@ -492,6 +506,25 @@ int thr_reg_pers(s32 tid, u32 *pers) {
         if (thr_tab[i].tid == tid) { *pers = thr_tab[i].pers; found = 1; break; }
     EMU_UNLOCK(&thr_lock, EMU_LK_THR);
     return found;
+}
+
+void thr_reg_set_nnp(s32 tid, int nnp) {
+    EMU_LOCK(&thr_lock, EMU_LK_THR);
+    thr_ent(tid)->nnp = nnp != 0;
+    EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+}
+
+void thr_reg_nnp_all(void) {
+    EMU_LOCK(&thr_lock, EMU_LK_THR);
+    for (int i = 0; i < thr_n; i++) thr_tab[i].nnp = 1;
+    EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+}
+
+int thr_reg_nnp(s32 tid) {
+    EMU_LOCK(&thr_lock, EMU_LK_THR);
+    int nnp = thr_nnp_locked(tid);
+    EMU_UNLOCK(&thr_lock, EMU_LK_THR);
+    return nnp;
 }
 
 int thr_reg_syscall(s32 tid, SysRec *out) {
@@ -695,8 +728,10 @@ void robust_list_exit_group(CPU *c) {
 /* A fork child has one thread and inherits its registration alone. */
 void thr_fork_child(void) {
     pthread_mutex_init(&thr_lock, NULL);
+    int nnp = thr_reg_nnp(proc_fork_parent_tid()) > 0;
     thr_n = 0;
-    thr_reg_add(g_tls.tid, g_tls.personality);
+    thr_reg_add(g_tls.tid, g_tls.personality, 0);
+    thr_reg_set_nnp(g_tls.tid, nnp);
     if (g_tls.robust_head) robust_tab_set(g_tls.tid, g_tls.robust_head);
 }
 
@@ -887,6 +922,7 @@ typedef struct {
                                * joins it (task_join_group_stop) */
     u32 tagged_addr_ctrl;     /* ...and its tagged-address ABI (inherited) */
     u32 pers;                 /* creator's personality, inherited likewise */
+    s32 creator;              /* its tid, for what the registry hands on */
     /* The creator's call-out counters, not the Machine's current ones: if the
      * creator was already out of date -- an execve called it out while it sat
      * in clone() -- then so is this thread, and it must stop at its first
@@ -943,7 +979,7 @@ static void *thread_entry(void *arg) {
     g_tls.tagged_addr_ctrl = t->tagged_addr_ctrl;
     g_tls.personality = t->pers;
     g_tls.pers_pub = 0;
-    thr_reg_add(tid, t->pers);
+    thr_reg_add(tid, t->pers, t->creator);
     g_tls.sig_altstack_flags = 2 /*SS_DISABLE*/;   /* sas_ss_reset: a CLONE_VM
                                                     * child starts with none */
     CPU *c = &t->cpu;
@@ -2059,6 +2095,7 @@ SYSDEF(clone) {
         t->jc_seen = g_tls.jc_seen;
         t->tagged_addr_ctrl = g_tls.tagged_addr_ctrl;
         t->pers = g_tls.personality;
+        t->creator = g_tls.tid;
         t->stop_gen = g_tls.stop_gen;
         t->image_gen = g_tls.image_gen;
         /* ptrace thread-follow: a CLONE_THREAD clone is a PTRACE_EVENT_CLONE
@@ -3116,6 +3153,8 @@ static void dethread_join(CPU *c) {
     thr_reg_set_pers(g_tls.tid, m->dethread_personality);
     g_tls.personality = m->dethread_personality;
     pers_host_sticky(g_tls.personality);
+    thr_reg_set_nnp(g_tls.tid, m->dethread_nnp);
+    if (m->dethread_nnp) (void)prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
     prctl(PR_SET_PDEATHSIG, (unsigned long)m->dethread_pdeathsig);
     if (m->dethread_slack > 0) prctl(PR_SET_TIMERSLACK, (unsigned long)m->dethread_slack);
     g_tls.image_gen = __atomic_load_n(&m->image_gen, __ATOMIC_ACQUIRE);
@@ -3572,8 +3611,9 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
      * still ahead of us (de_thread) must leave the caller exactly as it was --
      * an execve that returns an error and a raised euid would be a real
      * privilege leak, since the old image goes on running with it. */
-    int setid_uid = !m->no_new_privs && (img_st.st_mode & S_ISUID);
-    int setid_gid = !m->no_new_privs &&
+    int nnp = thr_reg_nnp(g_tls.tid) > 0;
+    int setid_uid = !nnp && (img_st.st_mode & S_ISUID);
+    int setid_gid = !nnp &&
                     (img_st.st_mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP);
     int raise_uid = 0, raise_gid = 0;
     u32 new_euid = 0, new_egid = 0;
@@ -3617,6 +3657,7 @@ u64 do_execve(CPU *c, const char *gpath, ExecVec argv_in, ExecVec envp_in) {
         thr_reg_set_pers(g_tls.tid, np);
         m->pers_base = np;
         m->dethread_personality = np;   /* for the main thread, if it is not us */
+        m->dethread_nnp = thr_reg_nnp(g_tls.tid) > 0;   /* likewise */
     }
     robust_list_exit_self(c);   /* exec_mm_release: this thread's robust futexes */
     fdheld_exec_clear();     /* the descriptors de_thread's dead siblings held
@@ -4624,10 +4665,12 @@ SYSDEF(prctl) {
             return prctl(PR_SET_KEEPCAPS, (unsigned long)a1) < 0 ? host_err() : 0;
         /* "No new privileges": execve honors a setuid or setgid bit only for
          * the fake identity (--fake-id), and not at all once this is set
-         * (do_execve). The host flag is set too -- guest processes *are* host
-         * processes, so the kernel's own fork/execve inheritance then applies
-         * for free -- but the guest is not failed if the host refuses (pre-3.5
-         * kernel), since the guarantee is the recorded flag's, not the host's.
+         * (do_execve). The flag is the calling thread's own (machine.h). The
+         * host flag is set too -- guest threads *are* host threads, so the
+         * kernel's own clone inheritance then applies for free, which is what
+         * another process reads in /proc -- but the guest is not failed if the
+         * host refuses (pre-3.5 kernel), since the guarantee is the recorded
+         * flag's, not the host's.
          * PR_GET is answered from the recorded intent, not from the host task,
          * so an inherited flag (Android zygote sets one before its seccomp
          * filter) is not reported as the guest's. Kernel argument rules: arg2
@@ -4636,11 +4679,11 @@ SYSDEF(prctl) {
         case PR_SET_NO_NEW_PRIVS:
             if (a1 != 1 || a2 || a3 || a4) return (u64)(s64)-EINVAL;
             (void)prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
-            c->m->no_new_privs = 1;
+            thr_reg_set_nnp(g_tls.tid, 1);
             return 0;
         case PR_GET_NO_NEW_PRIVS:
             if (a1 || a2 || a3 || a4) return (u64)(s64)-EINVAL;
-            return c->m->no_new_privs;
+            return thr_reg_nnp(g_tls.tid) > 0;
         /* The older way into seccomp, and still the one bubblewrap uses.
          * PR_GET_SECCOMP reports the mode -- and, per the kernel, kills a
          * process already in strict mode for asking (prctl is not on strict

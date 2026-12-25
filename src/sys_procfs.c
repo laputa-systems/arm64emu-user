@@ -1472,9 +1472,11 @@ static char task_state_view(s32 tid, s32 tgid, char host) {
  *   Sig*       the capture layer's dispositions and mask, not the guest's: it
  *              installs host handlers by its own rules and blocks/unblocks
  *              around delivery.
- *   NoNewPrivs the recorded guest intent, for the same reason PR_GET_NO_NEW_
- *              PRIVS is answered from it: an inherited host flag (the Android
- *              zygote sets one) is not something the guest asked for.
+ *   NoNewPrivs the recorded guest intent of the thread the file describes, for
+ *              the same reason PR_GET_NO_NEW_PRIVS is answered from it: an
+ *              inherited host flag (the Android zygote sets one) is not
+ *              something the guest asked for. A thread that has just left the
+ *              thread registry keeps the host's line.
  *   Uid/Gid    the real invoking ids, which --fake-id exists to hide; ps and
  *              top read these lines to name the owner.
  *   Cap*       under fake-root, capget(2) already answers with a full set
@@ -1606,6 +1608,7 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
     int scknown;
     if (self) { scmode = (u8)seccomp_status(m, &scfilters); scknown = 1; }
     else scknown = proctab_seccomp_get(tid, &scmode, &scfilters);
+    int nnp = self ? thr_reg_nnp(tid) : -1;
     int fakeroot = self && fake_root(m) && capfull[0];
     /* Threads: counts host tasks, and a host task in this process's thread
      * group need not be a guest thread -- an interposer between us and the
@@ -1696,7 +1699,7 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
             if (is_key(p, "SigPnd")) { dprintf(fd, "SigPnd:\t%016llx\n", (unsigned long long)pnd); goto next_line; }
             if (is_key(p, "ShdPnd")) { dprintf(fd, "ShdPnd:\t%016llx\n", 0ULL); goto next_line; }
             if (is_key(p, "SigBlk")) { dprintf(fd, "SigBlk:\t%016llx\n", (unsigned long long)blk); goto next_line; }
-            if (is_key(p, "NoNewPrivs")) { dprintf(fd, "NoNewPrivs:\t%d\n", m->no_new_privs ? 1 : 0); goto next_line; }
+            if (nnp >= 0 && is_key(p, "NoNewPrivs")) { dprintf(fd, "NoNewPrivs:\t%d\n", nnp); goto next_line; }
         }
         if (fakeroot) {
             if (is_key(p, "CapPrm")) { dprintf(fd, "CapPrm:\t%s\n", capfull); goto next_line; }
@@ -1767,7 +1770,7 @@ static int put_status(int fd, struct Machine *m, const char *canon, int self,
             dprintf(fd, "%s:\t%8llu kB\n", vm_keys[k], (unsigned long long)v);
         }
     if (self && !saw_nnp)
-        dprintf(fd, "NoNewPrivs:\t%d\n", m->no_new_privs ? 1 : 0);
+        dprintf(fd, "NoNewPrivs:\t%d\n", nnp > 0);
     if (scknown && !saw_sec) dprintf(fd, "Seccomp:\t%u\n", scmode);
     if (scknown && !saw_scflt) dprintf(fd, "Seccomp_filters:\t%u\n", scfilters);
     free(buf);
