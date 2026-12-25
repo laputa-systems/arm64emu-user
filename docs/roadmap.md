@@ -229,9 +229,10 @@ personality rather than repaired in the legacy one.
   pin then has to move. The sample does not select the test.
   `test_a_real_syscall_trace_counts_its_helpers` timed out natively once (run
   51670298535), where it takes about 30 ms.
-- **Flakes seen once:** `shared-proc: cross-invocation cmdline via broker`
-  (run 50790274568) and `ptsioctl (denied tier)` in the clang job (run
-  50815431914).
+- **Flakes:** `shared-proc: cross-invocation cmdline via broker` once (run
+  50790274568), and `ptsioctl (denied tier)` twice, in the clang job (run
+  50815431914) and the gcc interpreter job (run 51687660871), where the line for
+  the orphaned process was missing.
 - **The full corpus is not a standing gate.** It runs by hand against its own
   baseline (see "The full corpus" above), and its compare step has not passed on
   a hosted runner yet; CI holds every tenth XSH test to native.
