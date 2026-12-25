@@ -31,6 +31,10 @@ gh workflow run corpus.yml -R laputa-systems/arm64emu-user --ref BRANCH \
     -f xsh_stride=1
 ```
 
+The emulated side runs one XSH test at a time for every two CPUs, where the
+native side runs one for each CPU. Many tests put a limit of a few seconds on an
+applet, and the emulator has to translate the applet within it.
+
 ## One environment
 
 The native job builds everything that both sides use, and the emulated job
@@ -101,7 +105,7 @@ comparison does not fail for it. Any other difference in a flaky test still
 fails. No script retries a test. A test whose result depends on the runner's
 speed belongs here, not in the baseline sections, where a faster runner would
 trip the ratchet. The full baseline lists more of them than the sample's: about
-one XSH test in 260 has a limit of its own, often 5 seconds for one applet, that
+one XSH test in 900 has a limit of its own, often 5 seconds for one applet, that
 a native run meets easily and the emulator on a hosted runner may not. Before
 listing one, show that it is slow and not stuck: it has to pass on a faster host
 or with its limit raised.

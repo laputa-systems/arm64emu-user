@@ -87,6 +87,7 @@ static int host_ro(struct Machine *m, const char *host) {
     char tgt[PATH_MAX];
     if (proc_zone_path(host)) {
         ssize_t n = readlink(host, tgt, sizeof tgt - 1);
+        if (n < 0 && errno == ENAMETOOLONG) return path_deep_ro(m, host);
         if (n <= 0) return 0;
         tgt[n] = 0;
         if (tgt[0] != '/') return 0;
@@ -111,6 +112,7 @@ static int fd_ro(struct Machine *m, int fd) {
     char link[64], host[PATH_MAX];
     snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
     ssize_t n = readlink(link, host, sizeof host - 1);
+    if (n < 0 && errno == ENAMETOOLONG) return path_deep_ro(m, link);
     if (n <= 0 || (size_t)n >= sizeof host) return 0;
     host[n] = 0;
     return host_ro(m, host);
@@ -1648,9 +1650,8 @@ SYSDEF(readlinkat) {
     }
     PathPin pin;
     char canon[PATH_MAX];
-    int r = path_resolve(c->m, (int)(s32)a0, gpath, PATH_NOFOLLOW_LAST, pin.host, canon);
+    int r = path_resolve_pin(c->m, (int)(s32)a0, gpath, PATH_NOFOLLOW_LAST, &pin, canon);
     if (r < 0) return (u64)(s64)r;
-    if ((r = path_pin(c->m, canon, pin.host, &pin)) < 0) return (u64)(s64)r;
     const char *host = pin.host;
     char buf[PATH_MAX];
     ssize_t rn;
@@ -3256,8 +3257,9 @@ SYSDEF(getcwd) {
     struct Machine *m = c->m;
     char cur[PATH_MAX], view[PATH_MAX];
     int gone = 0;
-    cwd_current(m, cur, &gone);
+    int r = cwd_current(m, cur, &gone);
     if (gone) return (u64)(s64)-ENOENT;   /* unlinked: what sys_getcwd answers */
+    if (r < 0) return (u64)(s64)r;        /* deeper than PATH_MAX, on the host */
     /* Report the cwd as the guest sees it: inside a chroot, subtract the chroot
      * base (the canonical path is namespace-absolute). If cwd lies outside the
      * chroot -- only possible right after chroot(2), before the guest
@@ -3335,6 +3337,7 @@ SYSDEF(fchdir) {
  * (UMOUNT_NOFOLLOW). On failure the pin is already released. */
 static int mnt_operand_follow(struct Machine *m, PathPin *pin, int follow,
                               char *canon, char *real) {
+    if (path_is_deep(canon)) { path_unpin(pin); return -ENAMETOOLONG; }
     if (real) strcpy(real, pin->host);
     if (!follow) return 0;
     int f = path_fd_link_target(m, pin->host, canon, real);
@@ -4291,7 +4294,6 @@ SYSDEF(statx) {
     if (gf & ~(G_AT_SYMLINK_NOFOLLOW | G_AT_NO_AUTOMOUNT | G_AT_EMPTY_PATH |
                G_AT_STATX_SYNC_TYPE))
         return (u64)(s64)-EINVAL;
-    char host[PATH_MAX];
     char mcanon[PATH_MAX];     /* where stx_mnt_id is judged (procfs_mount_id) */
     mcanon[0] = 0;
     u8 buf[256];
@@ -4313,8 +4315,10 @@ SYSDEF(statx) {
     } else {
         unsigned rf = (gf & G_AT_SYMLINK_NOFOLLOW) ? PATH_NOFOLLOW_LAST : 0;
         char canon[PATH_MAX];
-        int rr = path_resolve(c->m, (int)(s32)a0, gpath, rf, host, canon);
+        PathPin pin;
+        int rr = path_resolve_pin(c->m, (int)(s32)a0, gpath, rf, &pin, canon);
         if (rr < 0) return (u64)(s64)rr;
+        const char *host = pin.host;
         strcpy(mcanon, canon);
         if (!(gf & G_AT_SYMLINK_NOFOLLOW) && proc_fd_link_path(host)) {
             /* A /proc fd link followed is the file, on the file's mount. */
@@ -4324,8 +4328,6 @@ SYSDEF(statx) {
             else if (path_fd_link_target(c->m, host, mcanon, NULL) != 1)
                 mcanon[0] = 0;
         }
-        PathPin pin;
-        if ((rr = path_pin(c->m, canon, host, &pin)) < 0) return (u64)(s64)rr;
         int hf = (pin.pinned || (gf & G_AT_SYMLINK_NOFOLLOW)) ? AT_SYMLINK_NOFOLLOW : 0;
         {
             r = host_statx(pin.dfd, pin.name, hf, (unsigned)a3, buf);

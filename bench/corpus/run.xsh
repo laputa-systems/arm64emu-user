@@ -88,9 +88,11 @@ proc xsh_suite(target: Target, out: Path, stride: Int, shards: Int, shard: Int) 
   }
   # Some tests skip without the checkout's scratch directory, which others make.
   fp"{source}/.work/tmp".mkdir()
-  let jobs = run.text nproc
+  # Many tests time one applet, which the emulator has to translate first.
+  let cpus = (run.text nproc).trim().parse_int()?
+  let jobs = if target.emulator == null { cpus } else { (cpus + 1) / 2 }
   let log = fp"{out}/xsh.log"
-  let command = [f"{target.corpus}/xsh-bin/aarch64/xsht", "test", "--jobs", jobs.trim(), "--timeout", XSH_TEST_TIMEOUT, "--exact-ids-file", f"{ids}"]
+  let command = [f"{target.corpus}/xsh-bin/aarch64/xsht", "test", "--jobs", f"{jobs}", "--timeout", XSH_TEST_TIMEOUT, "--exact-ids-file", f"{ids}"]
   let code = guest(target, source, log, log, command)?
   let summary = [line for line in log.read_lines()? if line.starts_with("test result:")]
   guard ! summary.is_empty() else { fail f"xsh: no result line (exit {code})" }

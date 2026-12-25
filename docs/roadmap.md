@@ -80,29 +80,28 @@ Run 51615284194 (`9fc604f`) ran every test, not a sample:
 | Crabc, 786 tests | 778 ok, 3 failed, 5 ignored | 778 ok, 3 failed, 5 ignored |
 
 Every difference has a cause in `bench/corpus/baseline-full.txt`, and a full run
-now passes or fails on it ([corpus comparison](corpus.md)). The 113 that do not
+now passes or fails on it ([corpus comparison](corpus.md)). The 108 that do not
 depend on speed:
 
 | Cause | Tests |
 |---|---|
 | namespaces, which are not created (known limitations); the tests skip | 91 |
 | Landlock, unsupported by design; the tests skip | 7 |
-| paths deeper than `PATH_MAX` | 5 |
 | `mountpoint --show` needs `statmount`, which the advertised 6.1 kernel lacks | 3 |
 | no pid 1, because a guest sees only guest processes | 2 |
 | the guest's own empty kernel log; the first process has no parent; a native test that another one's leftover user fails | 1 each |
 | `/proc/self/exe` of a removed program; `ss` on unix sockets | 1 each |
 
-Another 69 tests are listed as flaky, because the runner's speed decides them.
-Most start one applet, which the emulator compiles from nothing in about 5
-seconds on a hosted runner, against a limit of 1 to 5 seconds. None of them
-hangs: each passed on a faster host, in another run or with its limit raised.
+Another 20 tests are listed as flaky, because the runner's speed decides them.
+Most start one applet, which the emulator compiles from nothing in a few seconds
+on a hosted runner, against a limit of 1 to 5 seconds. None of them hangs: each
+passed on a faster host, in another run or with its limit raised.
 
-The compare step of that run failed for five such tests that were not listed yet.
-With them the baseline accepts it, and it rejects the two full runs before it for
-one test each, both real defects fixed since (`execcloexec`, `startsig`). Each
-of the last three full runs found three to five new speed limits, so expect the
-next one to find some as well.
+The list had 69 entries when the emulated side ran a test on every CPU, and each
+full run found three to five more. With one test for every two CPUs a shard takes
+47 to 78 minutes, where it took 40 to 71, and six full runs missed no limit that
+had not been listed before. The 49 entries that all six met are gone. Run
+51675296629 (`5d684b9`) is the first green full run.
 
 Run 51486787109, on the merge of the previous round of fixes, had 84 tests that
 failed or timed out where native passes. 54 of them are such speed limits and 10
@@ -118,6 +117,7 @@ are the environment. 20 were emulator defects, of which 14 are fixed. The fixes:
 | the mount and file system type of a descriptor or a bind | `mntfd` |
 | the name of a unix socket bound to a path | `unixname` |
 | close-on-exec descriptors stayed open while the new image loaded | `execcloexec` |
+| lookups below a directory whose path is longer than `PATH_MAX`, five tests, after that run | `deeppath`, `deepcontain` |
 
 One more fix, for `F_DUPFD` on a closed descriptor (`fcntlcmd`), lets a test run
 that skipped. The emulated run also binds the host's `/dev` now, as the native
@@ -129,9 +129,6 @@ rate limit, which a hosted runner is too slow to reach, so it is listed as flaky
 
 Left open:
 
-- **Paths deeper than `PATH_MAX`** need a change to the path resolver, which
-  turns every directory descriptor into one guest path string of at most
-  `PATH_MAX`. It would have to walk from the descriptor instead.
 - **`/proc/self/exe`** is the path the program was opened by. Once that file is
   removed or replaced, a kernel still opens the running image and the emulator
   does not. It would have to hold the image open, and a descriptor of its own
@@ -223,9 +220,19 @@ personality rather than repaired in the legacy one.
   Both tests fail natively on Linux 7.3.7 (M1 Max, Docker): `attachwait`
   prints `FAIL: t: the wait answered x` after waiting 20 s. They also fail
   under the emulator on a 7.3 host. CI kernels (7.0) still pass them.
-- **Flakes seen once:** `shared-proc: cross-invocation cmdline via broker`
-  (run 50790274568) and `ptsioctl (denied tier)` in the clang job (run
-  50815431914).
+- **A native XSH test fails half the time.** `test_gnu_dd_bytes_log` runs the
+  `dd` applet with a 256 KiB stack and a `count` of 10,001 factors, and a
+  signal kills it. It failed 59 of 120 repeats on `ubuntu-24.04-arm` (run
+  51673484756) and in four of the last six full runs; it passed under the
+  emulator in all six. The comparison reports a changed native result, so a full
+  run is green only when the native side passes. The fix belongs in XSH, whose
+  pin then has to move. The sample does not select the test.
+  `test_a_real_syscall_trace_counts_its_helpers` timed out natively once (run
+  51670298535), where it takes about 30 ms.
+- **Flakes:** `shared-proc: cross-invocation cmdline via broker` once (run
+  50790274568), and `ptsioctl (denied tier)` twice, in the clang job (run
+  50815431914) and the gcc interpreter job (run 51687660871), where the line for
+  the orphaned process was missing.
 - **The full corpus is not a standing gate.** It runs by hand against its own
   baseline (see "The full corpus" above), and its compare step has not passed on
   a hosted runner yet; CI holds every tenth XSH test to native.

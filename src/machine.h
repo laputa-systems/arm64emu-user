@@ -1283,6 +1283,13 @@ void path_strip_rootfs(const struct Machine *m, char *path);
  * bind-reverse / rootfs-strip). Writes to `out` (>= PATH_MAX) and returns 0, or
  * a negative errno. Used by getdents64 to identify the directory being listed. */
 int dirfd_guest_path(struct Machine *m, int dirfd, char *out);
+/* Does this path stand for a target deeper than any path can name (path.c,
+ * path_deep)? path_resolve_pin then pinned the target, and its host and canonical
+ * paths only say which mount and zone it is in: neither reaches it, so a caller
+ * that would keep one as a name has to refuse. path_deep_ro asks whether the
+ * object behind a /proc fd link that has no name is on a read-only bind. */
+int path_is_deep(const char *path);
+int path_deep_ro(struct Machine *m, const char *link);
 /* The same for a descriptor that must name the mount now covering its
  * directory, not the one it was opened through (fchdir -- path.c). */
 int dirfd_mount_path(struct Machine *m, int dirfd, char *out);

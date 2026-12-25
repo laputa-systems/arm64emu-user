@@ -675,9 +675,10 @@ if [ -x "$ALPINE/bin/busybox" ]; then
 fi
 
 # ---- a guest path whose BOUND host spelling will not fit. The bind applies
-# (the guest path is under its mount point), so the answer has to be
-# ENAMETOOLONG; reading the failed join as "no bind here" resolved the same
-# guest path under the rootfs and answered out of a different tree. Self-
+# (the guest path is under its mount point), so a file made there has to open by
+# that path, as under a kernel, which never forms the source's own; reading the
+# failed join as "no bind here" resolved the same guest path under the rootfs and
+# answered out of a different tree. Self-
 # checking: qemu has no bind-mount concept. ----
 if [ ! -x tests/fixtures/bindlong.bin ] && [ -n "$AGCC" ]; then
     "$AGCC" -static -O2 -o tests/fixtures/bindlong.bin \
@@ -691,7 +692,7 @@ if [ -x tests/fixtures/bindlong.bin ]; then
     bldeep="$BLSRC"
     for i in 1 2 3 4 5; do bldeep="$bldeep/$(printf 'd%.0s' $(seq 1 250))"; done
     mkdir -p "$bldeep" && echo hi > "$bldeep/hello"
-    expect=$'short=0\nlen=3018\nlong=36'   # 36 = ENAMETOOLONG
+    expect=$'short=0\nlen=3018\nlong=0\ntext=deep\nmissing=2'   # 2 = ENOENT
     got=$(timeout -k 5 60 "$EMU" --bind "$bldeep:/mnt/x" / \
               tests/fixtures/bindlong.bin /mnt/x 12 2>/dev/null)
     if [ "$got" = "$expect" ]; then pass=$((pass+1)); echo "PASS fixture: bindlong"
@@ -2586,6 +2587,40 @@ fixture_verdict() {   # fixture_verdict <label> <expected> <got>
         diff <(echo "$expect") <(echo "$got") | head -24 | sed 's/^/     /'
     fi
 }
+
+# ---- the same containment below PATH_MAX, where the resolver walks from a
+# descriptor because no path names the directory (path.c, path_deep). The first
+# row tries to leave the rootfs for a file only the host has; before that walk
+# existed, a symlink below /proc/self/fd/N of such a directory reached it. The
+# others hold a read-only bind and openat2's rules there. Needs a real rootfs. ----
+if [ -n "$AGCC" ] && [ -d "$ALPINE" ]; then
+    if "$AGCC" -static -O2 -o tests/fixtures/deepcontain.bin \
+            tests/fixtures/deepcontain.c $A64_TESTLIBS 2>/dev/null; then
+        cp tests/fixtures/deepcontain.bin "$ALPINE/tmp/ci_deepcontain"
+        DEEP="$A64_SCRATCH/a64deepbind.$$" DEEPV="$A64_SCRATCH/a64_deep_victim.$$"
+        echo keep-me > "$DEEPV"
+        deep_ro=$'read: ok\nopen for writing: errno=30\ncreate: errno=30\nmkdir: errno=30\nunlink: errno=30\nchmod: errno=30\nfchmod a file: errno=30\nfchmod a directory: errno=30\nreopen for writing: errno=30\nreopen for reading: ok\ncreate in the cwd: errno=30\nchroot: errno=36'
+        deep_scope=$'beneath f: ok\nbeneath sub/../f: ok\nbeneath sub/up: ok\nbeneath ..: errno=18\nbeneath out: errno=18\nbeneath abs: errno=18\nin root abs: ok\nin root /f: ok\nin root ../../f: ok\nin root out/f: ok\nno links rel: errno=40\nno links f: ok\none mount sub/up: ok\none mount ../..: ok\nno magic: errno=40\nmagic: ok\nmount on it: errno=36\nmount it: errno=36'
+        for tier in "" "A64_PINWALK_FORCE_LOOP=1" "A64_PATHFAST_OFF=1"; do
+            lbl="deepcontain${tier:+ (${tier%=1})}"
+            mkdir -p "$DEEP"
+            deep_run() { env $tier timeout -k 5 120 "$EMU" "$@" 2>/dev/null; }
+            got=$(deep_run "$ALPINE" /tmp/ci_deepcontain "$DEEPV"
+                  echo "victim: $(cat "$DEEPV")"
+                  deep_run --bind "$DEEP:/a64deepb" "$ALPINE" /tmp/ci_deepcontain build /a64deepb
+                  deep_run --fake-id --bind "$DEEP:/a64deepb:ro" "$ALPINE" /tmp/ci_deepcontain ro /a64deepb
+                  deep_run --fake-id --bind "$DEEP:/a64deepb" "$ALPINE" /tmp/ci_deepcontain scope /a64deepb
+                  deep_run --bind "$DEEP:/a64deepb" "$ALPINE" /tmp/ci_deepcontain remove /a64deepb)
+            expect=$'flipped link: escaped=0 tries=enough\nmoved directory: escaped=0 tries=enough\nremoved: ok\nescaped=0\nvictim: keep-me\nbuilt: ok\n'"$deep_ro"$'\n'"$deep_scope"$'\nfile removed: ok'
+            fixture_verdict "$lbl" "$expect" "$got"
+            rmdir "$DEEP" 2>/dev/null
+        done
+        rm -f "$DEEPV" "$ALPINE/tmp/ci_deepcontain"
+        fx_rm tests/fixtures/deepcontain.bin
+    else
+        skip_build "fixtures/deepcontain"
+    fi
+fi
 
 # ---- self-checking fixtures for syscalls qemu-user cannot model (it
 # returns ENOSYS for set/get_robust_list and mlock2) ----

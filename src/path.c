@@ -17,6 +17,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <time.h>
 
 #include "machine.h"
 #include "guest_abi.h"
@@ -182,6 +183,7 @@ void fdname_dup(int oldfd, int newfd) {
 
 static int canon_to_host(struct Machine *m, const char *canon, char *host_out,
                          size_t *rootlen, int *plain);
+static void deep_mark(char *path);
 
 /* The remembered name for `fd`, when it still holds: `host_target` is the
  * descriptor's own host path (its /proc/self/fd link), and the name stands only
@@ -202,12 +204,13 @@ int fdname_get(struct Machine *m, int fd, const char *host_target, char *canon_o
  * the host /proc/self/fd link mapped via host_fd_guest_path. What an *at call
  * resolves a relative path against, and what /proc/self/fd/N reads back as.
  * getdents64 (sys_file.c) maps the link itself, to know which guest directory a
- * listing fd names so it can splice in virtual bind mount points. */
+ * listing fd names so it can splice in virtual bind mount points.
+ * -ENAMETOOLONG for a directory deeper than any path can name (path_deep). */
 int dirfd_guest_path(struct Machine *m, int dirfd, char *out) {
     char link[64], buf[PATH_MAX];
     snprintf(link, sizeof link, "/proc/self/fd/%d", dirfd);
     ssize_t n = readlink(link, buf, sizeof buf - 1);
-    if (n < 0) return -EBADF;
+    if (n < 0) return errno == ENAMETOOLONG ? -ENAMETOOLONG : -EBADF;
     buf[n] = 0;
     if (fdname_get(m, dirfd, buf, out)) return 0;
     return host_fd_guest_path(m, buf, out, NULL);
@@ -296,12 +299,25 @@ void cwd_get(struct Machine *m, char *out) {
  * interleave the odd/even steps a reader relies on. */
 void cwd_publish_locked(struct Machine *m, const char *canon) {
     if (!strcmp(m->cwd, canon)) return;
+    if (path_is_deep(canon)) canon = strrchr(canon, '/');
     strcpy(m->cwd, canon);
     proctab_set_cwd((s32)getpid(), m->cwd);
 }
 
+/* The cwd is deeper than any path can name: publish a name that reaches
+ * nothing, so the copy cannot pass for the directory it was before. */
+__attribute__((cold, noinline))
+static int cwd_unnameable(struct Machine *m, char *canon_out, int *deleted, int gone) {
+    strcpy(canon_out, "/");
+    deep_mark(canon_out);
+    cwd_publish_locked(m, canon_out);
+    if (deleted) *deleted = gone;
+    return -ENAMETOOLONG;
+}
+
 /* Caller holds the task lock (path_walk takes it once for the root and the
- * cwd together, as a kernel reads both under fs->lock). */
+ * cwd together, as a kernel reads both under fs->lock). -ENAMETOOLONG for a
+ * directory no path can name, which only a descriptor reaches (path_deep). */
 int cwd_current_locked(struct Machine *m, char *canon_out, int *deleted) {
     char buf[PATH_MAX];
     int gone = 0;
@@ -325,9 +341,13 @@ int cwd_current_locked(struct Machine *m, char *canon_out, int *deleted) {
         if (pfd >= 0) {
             snprintf(link, sizeof link, "/proc/self/fd/%d", pfd);
             pl = readlink(link, parent, sizeof parent - 1);
+            int e = errno;
             close(pfd);
+            errno = e;
         }
         fdwin_leave();
+        if (pfd >= 0 && pl < 0 && errno == ENAMETOOLONG)
+            return cwd_unnameable(m, canon_out, deleted, 1);
         const char *base = strrchr(m->cwd, '/');
         base = base ? base + 1 : m->cwd;
         if (pl > 0) {
@@ -344,6 +364,7 @@ int cwd_current_locked(struct Machine *m, char *canon_out, int *deleted) {
         if (deleted) *deleted = 1;
         return 0;
     }
+    if (n < 0 && errno == ENAMETOOLONG) return cwd_unnameable(m, canon_out, deleted, 0);
     if (n < 0) {
         /* Not askable (the host refused the call): the published copy is the
          * best answer there is. */
@@ -535,6 +556,7 @@ int path_fd_link_target(struct Machine *m, const char *host, char *canon_out,
     if (!proc_fd_link_path(host)) return 0;
     char tgt[PATH_MAX];
     ssize_t n = readlink(host, tgt, sizeof tgt - 1);
+    if (n < 0 && errno == ENAMETOOLONG) return -ENAMETOOLONG;
     if (n <= 0 || tgt[0] != '/') return 0;
     tgt[n] = 0;
     static const char gone[] = " (deleted)";
@@ -629,9 +651,9 @@ int path_proc_magic(struct Machine *m, const char *canon, char *tgt, int *delete
         if (!strcmp(tail, "exe"))  { strcpy(tgt, m->exec_path); return 1; }
         if (!strcmp(tail, "cwd"))  {
             int gone = 0;
-            cwd_current(m, tgt, &gone);   /* the kernel's own link, guest view */
+            int r = cwd_current(m, tgt, &gone);   /* the kernel's own link, guest view */
             if (deleted) *deleted = gone;
-            return 1;
+            return r < 0 ? r : 1;
         }
         if (!strcmp(tail, "root")) { strcpy(tgt, "/"); return 1; }
         if (proc_map_files_link(tail)) return -EACCES;
@@ -663,6 +685,7 @@ int path_proc_magic(struct Machine *m, const char *canon, char *tgt, int *delete
     } else if (snap.cwd_len) {
         memcpy(tgt, snap.cwd, snap.cwd_len);
         tgt[snap.cwd_len] = 0;
+        if (path_is_deep(tgt)) return -ENAMETOOLONG;
     } else {
         strcpy(tgt, "/");
     }
@@ -1531,6 +1554,38 @@ static int pin_walk_at2(int rootfd, const char *rest) {
     return -1;
 }
 
+/* The directory `rest` names below `dfd`, no symlink followed: the one-call form
+ * where the host has it, the loop otherwise. `own` closes `dfd` on the way.
+ * Returns the fd or -errno. */
+__attribute__((noinline))
+static int pin_below(int dfd, const char *rest, int own) {
+    int nfd = pin_walk_at2(dfd, rest);
+    if (nfd >= 0 || errno != ENOSYS) {
+        int e = errno;
+        if (own) close(dfd);
+        return nfd >= 0 ? nfd : -e;
+    }
+    for (const char *p = rest; *p; ) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *e = p;
+        while (*e && *e != '/') e++;
+        char comp[PATH_MAX];
+        size_t cl = (size_t)(e - p);
+        if (cl >= sizeof comp) { if (own) close(dfd); return -ENAMETOOLONG; }
+        memcpy(comp, p, cl);
+        comp[cl] = 0;
+        nfd = openat(dfd, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        int err = errno;
+        if (own) close(dfd);
+        if (nfd < 0) return -err;
+        dfd = nfd;
+        own = 1;
+        p = e;
+    }
+    return dfd;
+}
+
 /* Open the directory `host` names, whose first `rootlen` bytes are trusted (see
  * host_trusted_root): the trusted part by name, everything below it without
  * following a single symlink, so nothing the guest could have rewritten is
@@ -1569,34 +1624,10 @@ static int pin_walk(const char *host, size_t rootlen, int *lowfd) {
     int dfd = open(root, O_PATH | O_DIRECTORY | O_CLOEXEC);
     if (dfd < 0) return -errno;
     *lowfd = dfd;                 /* the lowest free number, before the walk */
-    {   /* The one-call form, where the host has it. */
-        const char *rest = host + rootlen;
-        while (*rest == '/') rest++;
-        if (!*rest) return dfd;                    /* the root itself */
-        int nfd = pin_walk_at2(dfd, rest);
-        if (nfd >= 0 || errno != ENOSYS) {
-            int e = errno;
-            close(dfd);
-            return nfd >= 0 ? nfd : -e;
-        }
-    }
-    for (const char *p = host + rootlen; *p; ) {
-        while (*p == '/') p++;
-        if (!*p) break;
-        const char *e = p;
-        while (*e && *e != '/') e++;
-        char comp[PATH_MAX];
-        size_t cl = (size_t)(e - p);
-        if (cl >= sizeof comp) { close(dfd); return -ENAMETOOLONG; }
-        memcpy(comp, p, cl);
-        comp[cl] = 0;
-        int nfd = openat(dfd, comp, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        close(dfd);
-        if (nfd < 0) return -errno;
-        dfd = nfd;
-        p = e;
-    }
-    return dfd;
+    const char *rest = host + rootlen;
+    while (*rest == '/') rest++;
+    if (!*rest) return dfd;                        /* the root itself */
+    return pin_below(dfd, rest, 1);
 }
 
 /* Pin the target `canon` (whose mapped host path is `host`) for the syscall
@@ -1843,40 +1874,48 @@ static int zone_prefix(const struct Machine *m, const char *canon) {
  * source shares the rootfs's host mount is still a mount to the guest. */
 typedef struct { u64 mnt; int bind; int known; } PathMount;
 
-static void path_mount(struct Machine *m, const char *canon, PathMount *out) {
-    char host[PATH_MAX];
+static void mount_at(int dfd, const char *name, int bind, PathMount *out) {
     out->known = 0;
-    if (canon_to_host(m, canon, host, NULL, NULL) < 0) return;
+    out->bind = bind;
 #ifdef SYS_statx
     u8 stx[256];
-    if (syscall(SYS_statx, AT_FDCWD, host, AT_SYMLINK_NOFOLLOW,
+    if (syscall(SYS_statx, dfd, name, AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH,
                 0x1000u /* STATX_MNT_ID */, stx) == 0) {
         u32 mask;
         memcpy(&mask, stx, sizeof mask);
         if (mask & 0x1000u) {
             memcpy(&out->mnt, stx + 144, sizeof out->mnt);
-            out->bind = bind_slot_of_canon(canon);
             out->known = 1;
             return;
         }
     }
 #endif
     struct stat st;
-    if (lstat(host, &st) != 0) return;
+    if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0) return;
     out->mnt = (u64)st.st_dev;
-    out->bind = bind_slot_of_canon(canon);
     out->known = 1;
+}
+
+static void path_mount(struct Machine *m, const char *canon, PathMount *out) {
+    char host[PATH_MAX];
+    out->known = 0;
+    if (canon_to_host(m, canon, host, NULL, NULL) < 0) return;
+    mount_at(AT_FDCWD, host, bind_slot_of_canon(canon), out);
 }
 
 /* Move the PATH_NO_XDEV walk to `canon`: EXDEV when it is on another mount
  * than the step before. A name that does not exist yet is on no mount. */
+static int mount_step(const PathMount *next, PathMount *here) {
+    if (!next->known) return 0;
+    if (here->known && (next->mnt != here->mnt || next->bind != here->bind)) return -EXDEV;
+    *here = *next;
+    return 0;
+}
+
 static int path_mount_step(struct Machine *m, const char *canon, PathMount *here) {
     PathMount next;
     path_mount(m, canon, &next);
-    if (!next.known) return 0;
-    if (here->known && (next.mnt != here->mnt || next.bind != here->bind)) return -EXDEV;
-    *here = next;
-    return 0;
+    return mount_step(&next, here);
 }
 
 /* A symlink in the passthrough /proc zone is magic below a process directory
@@ -1884,6 +1923,370 @@ static int path_mount_step(struct Machine *m, const char *canon, PathMount *here
  * thread-self, mounts, net) are ordinary links. */
 static int proc_zone_magic(const char *host) {
     return proc_zone_path(host) && host[5] == '/' && strchr(host + 6, '/');
+}
+
+/* ---- directories no path can name ---------------------------------------
+ *
+ * A kernel's walk holds a directory, not a name, so a descriptor or a cwd goes
+ * on working below PATH_MAX, where /proc/self/fd/N and getcwd answer
+ * ENAMETOOLONG and the walk below has no string to start from. A program that
+ * removes or lists such a tree does it with relative names from descriptors.
+ * There the walk hands over to path_deep, which is the same fold with the
+ * canonical path kept relative to a directory descriptor (`base`): links are
+ * read below it, ".." cancels a component of it, and the result is certified by
+ * the same no-symlink pin.
+ *
+ * Containment. The host is never asked to follow a link or to leave `base`: an
+ * absolute link goes back to the string walk, which re-roots it. ".." out of
+ * `base` itself is the one step the host takes, and only out of a directory that
+ * has no name: the rootfs and every bind source have one, so an unnameable
+ * directory lies strictly below one of them (deep_anchor checks which) and its
+ * parent is still inside, wherever a concurrent rename has put it -- a guest can
+ * only move it within the trees it sees. As soon as the directory has a name the
+ * string walk takes over, with its clamps at the chroot and the rootfs. */
+struct DeepWalk {
+    int  base;                 /* a held O_PATH directory, or -1 */
+    int  lowfd;                /* PathPin.lowfd */
+    int  rooted;               /* RESOLVE_BENEATH / IN_ROOT: `base` is the root */
+    int  nlinks;
+    PathMount here;
+    char rest[PATH_MAX];       /* what is left to walk from `base` */
+};
+enum { WALK_DEEP = 1, WALK_NAMED = 2 };
+
+/* A path that stands for something below `path` and reaches nothing: a component
+ * longer than any file system stores, so a name lookup with it answers
+ * ENAMETOOLONG, while a prefix test (which mount, which zone) still holds.
+ * `path` has PATH_MAX bytes. */
+#define DEEP_FILL (NAME_MAX + 1)
+static void deep_mark(char *path) {
+    size_t n = strlen(path);
+    while (n + 1 + DEEP_FILL + 1 > PATH_MAX || (n > 1 && path[n] && path[n] != '/')) n--;
+    if (n == 1) n = 0;
+    path[n++] = '/';
+    memset(path + n, '?', DEEP_FILL);
+    path[n + DEEP_FILL] = 0;
+}
+
+int path_is_deep(const char *path) {
+    const char *base = strrchr(path, '/');
+    return base && strlen(base + 1) == DEEP_FILL && strspn(base + 1, "?") == DEEP_FILL;
+}
+
+/* The host's name for a directory of ours: 0, or -ENAMETOOLONG for none. */
+static int fd_host_name(int fd, char *out) {
+    char link[64];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(link, out, PATH_MAX - 1);
+    if (n < 0) return -errno;
+    out[n] = 0;
+    return 0;
+}
+
+static int open_up(int fd, int levels) {
+    char up[PATH_MAX];
+    for (int i = 0; i < levels; i++) memcpy(up + 3 * i, "../", 3);
+    up[3 * levels - 1] = 0;
+    int r = openat(fd, up, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    return r < 0 ? -errno : r;
+}
+
+/* What deep_anchor found for the directories it was last asked about. The climb
+ * is as long as the directory is deep, and a program working its way down or up a
+ * tree asks once per call: the directory asked about next is one of these or a
+ * step from one. An answer is good for a second or two after the climb that found
+ * it, however often it is passed on, which bounds how long a directory renamed
+ * onto another mount, or an inode number used again, is judged by where it was.
+ * Used only inside a descriptor window, which no fork interrupts, by one thread at
+ * a time; a second one climbs. */
+#define DEEP_SEEN 16384
+#define DEEP_NAMES 8
+static struct { u64 dev, ino; u32 name, when; } deep_seen[DEEP_SEEN];
+static struct { u32 id; char path[PATH_MAX]; } deep_names[DEEP_NAMES];
+static u32 deep_last;
+static int deep_busy;
+
+static u32 deep_clock(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (u32)ts.tv_sec;
+}
+
+static int deep_recall(const struct stat *st, char *out, u32 *when) {
+    int hit = 0;
+    if (__atomic_exchange_n(&deep_busy, 1, __ATOMIC_ACQUIRE)) return 0;
+    u32 k = (u32)(st->st_ino % DEEP_SEEN), id = deep_seen[k].name;
+    if (id && deep_seen[k].ino == (u64)st->st_ino && deep_seen[k].dev == (u64)st->st_dev &&
+        deep_clock() - deep_seen[k].when <= 1 && deep_names[id % DEEP_NAMES].id == id) {
+        strcpy(out, deep_names[id % DEEP_NAMES].path);
+        *when = deep_seen[k].when;
+        hit = 1;
+    }
+    __atomic_store_n(&deep_busy, 0, __ATOMIC_RELEASE);
+    return hit;
+}
+
+static void deep_remember(const struct stat *st, const char *path, u32 when) {
+    if (__atomic_exchange_n(&deep_busy, 1, __ATOMIC_ACQUIRE)) return;
+    u32 id = 0;
+    for (int i = 0; i < DEEP_NAMES && !id; i++)
+        if (deep_names[i].id && !strcmp(deep_names[i].path, path)) id = deep_names[i].id;
+    if (!id) {
+        if (!++deep_last) deep_last = DEEP_NAMES;       /* 0 is "none" */
+        id = deep_last;
+        deep_names[id % DEEP_NAMES].id = id;
+        strcpy(deep_names[id % DEEP_NAMES].path, path);
+    }
+    u32 k = (u32)(st->st_ino % DEEP_SEEN);
+    deep_seen[k].dev = (u64)st->st_dev;
+    deep_seen[k].ino = (u64)st->st_ino;
+    deep_seen[k].name = id;
+    deep_seen[k].when = when;
+    __atomic_store_n(&deep_busy, 0, __ATOMIC_RELEASE);
+}
+
+/* The host path of the nearest directory at or above `fd` that has one, and the
+ * proof that `fd` is the guest's: that path must lie in the rootfs, under a bind
+ * or in a passthrough zone. The climb doubles its steps and then halves them,
+ * since a directory can be tens of thousands of levels down. Called inside a
+ * descriptor window. 0 or -errno; EACCES when an ancestor may not be searched. */
+static int deep_anchor(struct Machine *m, int fd, char *out) {
+    enum { MAX_STEP = 1024 };
+    int r = fd_host_name(fd, out), at = fd, step = 1, down = 0;
+    int deep = r == -ENAMETOOLONG;
+    u32 when = 0;
+    struct stat seen[8];       /* `fd` and the first directories on the way up */
+    int nseen = 1;
+    if (deep) {
+        when = deep_clock();
+        if (fstat(fd, &seen[0]) != 0) return -errno;
+        if (deep_recall(&seen[0], out, &when)) r = 0;
+    }
+    while (r == -ENAMETOOLONG) {
+        int up = open_up(at, step);
+        if (up < 0) { r = up; break; }
+        r = fd_host_name(up, out);
+        if (r == -ENAMETOOLONG) {
+            if (at != fd) close(at);
+            at = up;
+            struct stat st;
+            if (fstat(at, &st) == 0) {
+                if (deep_recall(&st, out, &when)) { r = 0; break; }
+                if (nseen < 8) seen[nseen++] = st;
+            }
+            if (!down && step < MAX_STEP) step *= 2;
+        } else {
+            close(up);
+            if (r < 0 || step == 1) break;
+            r = -ENAMETOOLONG;
+            down = 1;
+        }
+        if (down && step > 1) step /= 2;
+    }
+    if (at != fd) close(at);
+    if (r < 0) return r;
+    char zone[PATH_MAX];
+    size_t rl = strlen(m->rootfs);
+    if (bind_of_host(m, out, NULL) >= 0 ||
+        (!strncmp(out, m->rootfs, rl) && (out[rl] == '/' || out[rl] == 0)) ||
+        (special_host_path(m, out, zone) && !strcmp(zone, out))) {
+        while (deep && nseen > 0) deep_remember(&seen[--nseen], out, when);
+        return 0;
+    }
+    return -ENOENT;
+}
+
+/* Is the object behind a /proc fd link that has no name (readlink answered
+ * ENAMETOOLONG) on a read-only bind? A directory is judged by the ancestor that
+ * has a name. A file has no way up, so it is judged by the path it was opened
+ * under, and when that is not remembered by whether any bind is read-only. */
+int path_deep_ro(struct Machine *m, const char *link) {
+    char host[PATH_MAX], name[PATH_MAX];
+    int r = -1;
+    fdwin_enter();
+    int d = open(link, O_PATH | O_DIRECTORY | O_CLOEXEC);
+    if (d >= 0) { r = deep_anchor(m, d, host); close(d); }
+    fdwin_leave();
+    if (r < 0) {
+        int own = proc_own_fd_path(link);
+        if (own >= 0 && own < FDNAME_N && fdname_read(own, name) && path_is_deep(name))
+            r = canon_to_host(m, name, host, NULL, NULL);
+    }
+    if (r >= 0) {
+        int i = bind_of_host(m, host, NULL);
+        return i >= 0 && bind_ro(i);
+    }
+    for (int i = 0; i < bind_count(); i++)
+        if (bind_ro(i)) return 1;
+    return 0;
+}
+
+static void deep_rebase(struct DeepWalk *dw, int fd, int lowfd) {
+    if (dw->base >= 0) fdheld_close(dw->base);
+    dw->base = fd;
+    if (dw->lowfd < 0) dw->lowfd = lowfd;
+}
+
+/* Hand the walk over at the directory `name` below `dfd`, as the kernel finds
+ * it. WALK_DEEP or -errno. */
+__attribute__((cold, noinline))
+static int deep_start(struct DeepWalk *dw, int dfd, const char *name, const char *rest) {
+    fdwin_enter();
+    int fd = fdheld_add(openat(dfd, name, O_PATH | O_DIRECTORY | O_CLOEXEC));
+    int e = errno;
+    fdwin_leave();
+    if (fd < 0) return -e;
+    deep_rebase(dw, fd, fd);
+    dw->rooted = 0;
+    memmove(dw->rest, rest, strlen(rest) + 1);
+    return WALK_DEEP;
+}
+
+/* The same at `canon`, which the walk has resolved and still has a name, when
+ * `comp` below it does not. */
+__attribute__((cold, noinline))
+static int deep_from(struct Machine *m, struct DeepWalk *dw, const char *canon,
+                     const char *comp, const char *rest) {
+    char host[PATH_MAX];
+    size_t rootlen = 0;
+    int r = canon_to_host(m, canon, host, &rootlen, NULL), lowfd = -1;
+    if (r < 0) return r;
+    if (!rootlen || strlen(comp) + strlen(rest) + 1 > sizeof dw->rest) return -ENAMETOOLONG;
+    fdwin_enter();
+    int fd = pin_walk(host, rootlen, &lowfd);
+    if (fd >= 0) fdheld_add(fd);
+    fdwin_leave();
+    if (fd < 0) return fd;
+    deep_rebase(dw, fd, lowfd);
+    dw->rooted = 0;
+    strcpy(dw->rest, comp);
+    strcat(dw->rest, rest);
+    return WALK_DEEP;
+}
+
+/* Walk dw->rest from dw->base and pin the result: 0 with `pin` and `canon_out`
+ * filled, WALK_NAMED when the walk has come back to where a path can say it
+ * (dw->rest from dw->base again), or -errno. */
+__attribute__((noinline))
+static int path_deep(struct Machine *m, struct DeepWalk *dw, unsigned flags,
+                     PathPin *pin, char *canon_out) {
+    char rel[PATH_MAX] = "", rest[PATH_MAX], canon[PATH_MAX];
+    struct stat st;
+    int scoped = (flags & (PATH_BENEATH | PATH_IN_ROOT)) != 0;
+
+    fdwin_enter();
+    int r = deep_anchor(m, dw->base, pin->host);
+    fdwin_leave();
+    if (r < 0) return r;
+    if ((r = host_fd_guest_path(m, pin->host, canon, NULL)) < 0) return r;
+    int slot = bind_slot_of_canon(canon), hslot = bind_of_host(m, pin->host, NULL);
+    deep_mark(pin->host);
+    deep_mark(canon);
+    if (bind_of_host(m, pin->host, NULL) != hslot) return -ENAMETOOLONG;
+    if ((flags & PATH_NO_XDEV) && !dw->here.known) mount_at(dw->base, "", slot, &dw->here);
+
+    strcpy(rest, dw->rest);
+    int want_dir = path_wants_dir(rest);
+    char *p = rest;
+    for (;;) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        char *comp = p;
+        size_t cl = strcspn(p, "/");
+        int last = p[cl + strspn(p + cl, "/")] == 0;
+        p += cl;
+        size_t rl = strlen(rel);
+
+        if (cl == 1 && comp[0] == '.') continue;
+        if (cl == 2 && comp[0] == '.' && comp[1] == '.') {
+            if (rl) {                    /* a walk into it first (path_walk) */
+                if (fstatat(dw->base, rel, &st, AT_SYMLINK_NOFOLLOW) != 0) return -errno;
+                if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
+                char *s = strrchr(rel, '/');
+                *(s ? s : rel) = 0;
+                continue;
+            }
+            if (dw->rooted) {
+                if (flags & PATH_BENEATH) return -EXDEV;
+                continue;
+            }
+            if (scoped) return -ENAMETOOLONG;
+            char name[PATH_MAX];
+            r = fd_host_name(dw->base, name);
+            if (r == 0) {
+                memmove(dw->rest, comp, strlen(comp) + 1);
+                return WALK_NAMED;
+            }
+            if (r != -ENAMETOOLONG) return r;
+            if ((r = deep_start(dw, dw->base, "..", p)) < 0) return r;
+            if (flags & PATH_NO_XDEV) {
+                PathMount next;
+                mount_at(dw->base, "", slot, &next);
+                if ((r = mount_step(&next, &dw->here)) < 0) return r;
+            }
+            continue;
+        }
+
+        if (rl + 1 + cl + 1 > sizeof rel) return -ENAMETOOLONG;
+        if (rl) rel[rl++] = '/';
+        memcpy(rel + rl, comp, cl);
+        rel[rl + cl] = 0;
+        if (flags & PATH_NO_XDEV) {
+            PathMount next;
+            mount_at(dw->base, rel, slot, &next);
+            if ((r = mount_step(&next, &dw->here)) < 0) return r;
+        }
+        if (last && (flags & PATH_NOFOLLOW_LAST) &&
+            (!want_dir || (flags & PATH_PARENTAT))) continue;
+        char tgt[PATH_MAX];
+        ssize_t tn = readlinkat(dw->base, rel, tgt, sizeof tgt - 1);
+        if (tn < 0) continue;            /* not a symlink (or missing) */
+        tgt[tn] = 0;
+        if ((flags & PATH_NO_SYMLINKS) || ++dw->nlinks > 40) return -ELOOP;
+        if ((size_t)tn + strlen(p) + 1 > sizeof tgt) return -ENAMETOOLONG;
+        strcat(tgt, p);
+        rel[rl ? rl - 1 : 0] = 0;        /* the link itself is replaced */
+        if (tgt[0] == '/') {
+            if (flags & PATH_BENEATH) return -EXDEV;
+            if (scoped && !dw->rooted) return -ENAMETOOLONG;
+            if (!scoped) {
+                strcpy(dw->rest, tgt);
+                return WALK_NAMED;
+            }
+            rel[0] = 0;
+        }
+        strcpy(rest, tgt);
+        want_dir = path_wants_dir(rest);
+        p = rest;
+    }
+
+    if (want_dir && rel[0] && !(flags & PATH_PARENTAT)) {   /* as path_walk's end */
+        if (fstatat(dw->base, rel, &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (!S_ISDIR(st.st_mode)) return -ENOTDIR;
+        } else if (flags & PATH_CREATING) {
+            return -EISDIR;
+        }
+    }
+    char *name = strrchr(rel, '/');
+    if (name) *name++ = 0;
+    else name = rel;
+    if (strlen(name) + 1 > sizeof pin->base) return -ENAMETOOLONG;
+    if (name != rel) {
+        fdwin_enter();
+        int fd = pin_below(dw->base, rel, 0);
+        if (fd >= 0) fdheld_add(fd);
+        fdwin_leave();
+        if (fd < 0) return fd;
+        deep_rebase(dw, fd, fd);
+    }
+    strcpy(pin->base, name[0] ? name : ".");
+    pin->dfd = dw->base;                 /* handed to the pin */
+    dw->base = -1;
+    pin->lowfd = dw->lowfd;
+    pin->name = pin->base;
+    pin->pinned = 1;
+    if (canon_out) strcpy(canon_out, canon);
+    return 0;
 }
 
 /* The walk. `fast`, when non-NULL, is the optimistic mode (see
@@ -1897,9 +2300,14 @@ static int proc_zone_magic(const char *host) {
  * unchecked), a trailing slash (whose stat would be asking about a path
  * nothing has verified yet), and a ".." that cancels a component (which the
  * certification then never looks at, and which "link/.." makes the wrong
- * answer rather than merely an unchecked one). */
+ * answer rather than merely an unchecked one).
+ *
+ * `dw`, when non-NULL, says the caller can go on from a descriptor where no path
+ * reaches (path_deep): the walk then answers WALK_DEEP instead of
+ * -ENAMETOOLONG. It carries what an earlier leg of the same lookup spent. */
 static int path_walk(struct Machine *m, int dirfd, const char *gpath,
-                     unsigned flags, char *host_out, char *canon_out, int *fast) {
+                     unsigned flags, char *host_out, char *canon_out, int *fast,
+                     struct DeepWalk *dw) {
     char canon[PATH_MAX];      /* canonical guest path built so far */
     char rest[PATH_MAX];       /* components still to process */
     char hostbuf[PATH_MAX];
@@ -1920,22 +2328,30 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
     int scoped = (flags & (PATH_BENEATH | PATH_IN_ROOT)) != 0;
     if (gpath[0] == '/' && (flags & PATH_BENEATH)) return -EXDEV;
     int from_dir = gpath[0] != '/' || scoped;
-    int cwd_gone = 0;
+    int cwd_gone = 0, sr = 0;
     task_lock();
     strcpy(croot, m->chroot_base[0] ? m->chroot_base : "/");
     if (!from_dir) {
         strcpy(canon, croot);        /* absolute path is relative to the chroot */
     } else if (dirfd == G_AT_FDCWD) {
-        cwd_current_locked(m, canon, &cwd_gone);   /* the host's cwd, as the kernel has it */
+        sr = cwd_current_locked(m, canon, &cwd_gone);   /* the host's cwd, as the kernel has it */
+        if (sr == -ENAMETOOLONG && dw) sr = deep_start(dw, AT_FDCWD, ".", gpath);
     }
     task_unlock();
     if (from_dir && dirfd != G_AT_FDCWD) {
-        int r = dirfd_guest_path(m, dirfd, canon);
-        if (r < 0) return r;
+        sr = dirfd_guest_path(m, dirfd, canon);
+        if (sr == -ENAMETOOLONG && dw) sr = deep_start(dw, dirfd, ".", gpath);
     }
+    if (sr == WALK_DEEP) dw->rooted = scoped;
+    if (sr) return sr;
     if (scoped) strcpy(croot, canon);
     PathMount here = { 0, -1, 0 };
-    if (flags & PATH_NO_XDEV) path_mount(m, canon, &here);
+    if ((flags & PATH_NO_XDEV) && dw && dw->here.known) {
+        here = dw->here;
+        if ((sr = path_mount_step(m, canon, &here)) < 0) return sr;
+    } else if (flags & PATH_NO_XDEV) {
+        path_mount(m, canon, &here);
+    }
     if (strlen(gpath) + 1 > sizeof rest) return -ENAMETOOLONG;
     strcpy(rest, gpath);
 
@@ -1944,7 +2360,7 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
      * to "file" and every operation went through -- open("file/") succeeded and
      * unlink("file/") deleted the file. */
     int want_dir = path_wants_dir(rest);
-    int nlinks = 0;
+    int nlinks = dw ? dw->nlinks : 0;
     /* Components below `trusted` came from the starting directory (the cwd,
      * or the dirfd) and are a directory that exists by construction -- the
      * kernel climbs out of one through its dentry's parent, even out of one
@@ -1958,7 +2374,9 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         if (!*p) break;
         char *end = p;
         while (*end && *end != '/') end++;
-        int last = (*end == 0) || (strspn(end, "/") == strlen(end));
+        const char *next = end;
+        while (*next == '/') next++;
+        int last = !*next;
         char comp[PATH_MAX];
         size_t cl = (size_t)(end - p);
         if (cl >= sizeof comp) return -ENAMETOOLONG;
@@ -2015,6 +2433,11 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         }
 
         r = canon_push(canon, comp);
+        if (r < 0 && dw) {
+            dw->nlinks = nlinks;
+            dw->here = here;
+            return deep_from(m, dw, canon, comp, p);
+        }
         if (r < 0) return r;
         depth++;
 
@@ -2033,6 +2456,12 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         char tgt[PATH_MAX];
         ssize_t tn;
         r = canon_to_host(m, canon, hostbuf, NULL, NULL);
+        if (r == -ENAMETOOLONG && dw) {
+            canon_pop(canon);
+            dw->nlinks = nlinks;
+            dw->here = here;
+            return deep_from(m, dw, canon, comp, p);
+        }
         if (r < 0) return r;
         /* /proc self-link: splice in the guest target. The zone can be reached
          * under another name -- a sandbox that bound or pivot_root'd the rootfs
@@ -2044,6 +2473,14 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
         if (magic == 0 && proc_zone_path(hostbuf))
             magic = path_proc_magic(m, hostbuf, tgt, &gone);
         if (magic && (flags & PATH_NO_SYMLINKS)) return -ELOOP;
+        /* A cwd or a descriptor on a directory no path can name: the host's own
+         * link still opens it. */
+        if (magic == -ENAMETOOLONG && dw) {
+            if (flags & PATH_NO_MAGICLINKS) return -ELOOP;
+            if (scoped) return -EXDEV;
+            dw->nlinks = nlinks + 1;
+            return dw->nlinks > 40 ? -ELOOP : deep_start(dw, AT_FDCWD, hostbuf, p);
+        }
         if (magic < 0) return magic;      /* guest process, no guest target */
         if (magic > 0 && (flags & PATH_NO_MAGICLINKS)) return -ELOOP;
         if (magic > 0 && scoped) return -EXDEV;
@@ -2065,6 +2502,18 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
             tn = (ssize_t)strlen(tgt);
         } else {
             tn = readlink(hostbuf, tgt, sizeof tgt - 1);
+            /* Below a /proc link the walk could not read, the host would resolve
+             * the rest of the path by itself, symlinks against its own root. */
+            if (!last && proc_zone_path(hostbuf)) {
+                if (tn < 0 && errno == ENAMETOOLONG && dw) {
+                    if (flags & (PATH_NO_SYMLINKS | PATH_NO_MAGICLINKS)) return -ELOOP;
+                    if (scoped) return -EXDEV;
+                    dw->nlinks = nlinks + 1;
+                    return dw->nlinks > 40 ? -ELOOP : deep_start(dw, AT_FDCWD, hostbuf, p);
+                }
+                if (tn < 0 && errno != EINVAL) return -errno;
+                if (tn >= 0 && tgt[0] != '/' && proc_zone_magic(hostbuf)) return -ENOTDIR;
+            }
             if (tn < 0) continue;         /* not a symlink (or missing) */
             tgt[tn] = 0;
             if (flags & PATH_NO_SYMLINKS) return -ELOOP;
@@ -2080,22 +2529,31 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
              * through and the host performs the kernel's own reopen of that fd,
              * which is what keeps O_TMPFILE publishing working and is the only
              * thing that can open an anonymous target (pipe:[N], socket:[N]).
-             * With a remainder still to walk, splice the guest view instead, so
-             * the rest of the path stays under containment. */
+             * With a remainder still to walk, go on from the guest view instead,
+             * so the rest of the path stays under containment. The kernel gave
+             * that name for the object itself, so like a dirfd's it has no
+             * symlink left to read, and the pin asks again. */
             if (proc_zone_path(hostbuf)) {
                 if (last || tgt[0] != '/') continue;
-                char gview[PATH_MAX];
-                if (host_fd_guest_path(m, tgt, gview, NULL) < 0) return -ENAMETOOLONG;
-                if (strlen(gview) + 1 > sizeof tgt) return -ENAMETOOLONG;
-                strcpy(tgt, gview);
-                tn = (ssize_t)strlen(tgt);
+                if (++nlinks > 40) return -ELOOP;
+                if (host_fd_guest_path(m, tgt, canon, NULL) < 0) return -ENAMETOOLONG;
+                depth = canon_depth(canon, croot);
+                trusted = 0;              /* a file, or removed: ".." asks */
+                if ((flags & PATH_NO_XDEV) && (r = path_mount_step(m, canon, &here)) < 0)
+                    return r;
+                continue;
             }
         }
         if (++nlinks > 40) return -ELOOP;
         /* Splice: target replaces the component; unprocessed remainder is
          * appended after it, and the walk restarts from the splice point. */
         char newrest[PATH_MAX];
-        if ((size_t)tn + strlen(p) + 1 > sizeof newrest) return -ENAMETOOLONG;
+        if ((size_t)tn + strlen(p) + 1 > sizeof newrest) {
+            /* The rest of the path below a named directory: from the directory. */
+            if (!dw || tn < 2 || !proc_zone_path(hostbuf)) return -ENAMETOOLONG;
+            dw->nlinks = nlinks;
+            return deep_start(dw, AT_FDCWD, hostbuf, p);
+        }
         strcpy(newrest, tgt);
         strcat(newrest, p);
         strcpy(rest, newrest);
@@ -2124,6 +2582,14 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
     }
     int plain = 0;
     int r = canon_to_host(m, canon, host_out, NULL, &plain);   /* -bind > /dev,/proc > rootfs */
+    if (r == -ENAMETOOLONG && dw) {
+        char name[PATH_MAX];              /* the final component, left unfollowed */
+        strcpy(name, strrchr(canon, '/') + 1);
+        canon_pop(canon);
+        dw->nlinks = nlinks;
+        dw->here = here;
+        return deep_from(m, dw, canon, name, want_dir ? "/" : "");
+    }
     if (r < 0) return r;
     if (fast && (!plain || want_dir)) { *fast = 0; return 0; }
     if (want_dir && !(flags & PATH_PARENTAT)) {
@@ -2144,7 +2610,30 @@ static int path_walk(struct Machine *m, int dirfd, const char *gpath,
 
 int path_resolve(struct Machine *m, int dirfd, const char *gpath,
                  unsigned flags, char *host_out, char *canon_out) {
-    return path_walk(m, dirfd, gpath, flags, host_out, canon_out, NULL);
+    return path_walk(m, dirfd, gpath, flags, host_out, canon_out, NULL, NULL);
+}
+
+/* The authoritative route of path_resolve_pin: the walk, then its pin, with the
+ * legs a directory no path can name needs in between. Each leg uses up a
+ * component of the path or one of the 40 links, so the count only ends a race. */
+__attribute__((noinline))   /* its frame stays off the optimistic route's */
+static int path_resolve_walk(struct Machine *m, int dirfd, const char *gpath,
+                             unsigned flags, PathPin *pin, char *canon) {
+    struct DeepWalk dw;
+    dw.base = dw.lowfd = -1;
+    dw.nlinks = dw.here.known = 0;
+    int r = -ENAMETOOLONG;
+    for (int leg = 0; leg < PATH_MAX; leg++) {
+        r = path_walk(m, dirfd, gpath, flags, pin->host, canon, NULL, &dw);
+        if (r != WALK_DEEP) break;
+        r = path_deep(m, &dw, flags, pin, canon);
+        if (r != WALK_NAMED) break;
+        dirfd = dw.base;
+        gpath = dw.rest;
+        r = -ENAMETOOLONG;
+    }
+    if (dw.base >= 0) fdheld_close(dw.base);
+    return r < 0 || pin->pinned ? r : path_pin(m, canon, pin->host, pin);
 }
 
 /* Resolve a guest path and pin it in one step, taking the optimistic route
@@ -2218,7 +2707,7 @@ int path_resolve_pin(struct Machine *m, int dirfd, const char *gpath,
     pin->slash = glen && gpath[glen - 1] == '/';
     int fast = !pathfast_off() && !(flags & PATH_NO_XDEV);
     if (fast) {
-        int r = path_walk(m, dirfd, gpath, flags, pin->host, canon, &fast);
+        int r = path_walk(m, dirfd, gpath, flags, pin->host, canon, &fast, NULL);
         /* A pin is what certifies the assumption, so an unpinned answer is an
          * unchecked one and must not be taken -- the guest root is the one
          * exception, being the trusted root itself with no component to doubt.
@@ -2231,7 +2720,7 @@ int path_resolve_pin(struct Machine *m, int dirfd, const char *gpath,
             fast_final_ok(pin, flags, gpath)) {
             if (pathfast_verify()) {
                 char vhost[PATH_MAX], vcanon[PATH_MAX];
-                int vr = path_walk(m, dirfd, gpath, flags, vhost, vcanon, NULL);
+                int vr = path_walk(m, dirfd, gpath, flags, vhost, vcanon, NULL, NULL);
                 if (vr != 0 || strcmp(vhost, pin->host) || strcmp(vcanon, canon)) {
                     fprintf(stderr,
                             "arm64chroot: PATHFAST divergence for '%s'\n"
@@ -2247,7 +2736,7 @@ int path_resolve_pin(struct Machine *m, int dirfd, const char *gpath,
         }
         path_unpin(pin);          /* nothing pinned, or the guess did not hold */
     }
-    int r = path_walk(m, dirfd, gpath, flags, pin->host, canon, NULL);
+    int r = path_resolve_walk(m, dirfd, gpath, flags, pin, canon);
     if (r < 0) {
         pin->dfd = AT_FDCWD;
         pin->pinned = 0;
@@ -2257,5 +2746,5 @@ int path_resolve_pin(struct Machine *m, int dirfd, const char *gpath,
         return r;
     }
     if (canon_out) strcpy(canon_out, canon);
-    return path_pin(m, canon, pin->host, pin);
+    return 0;
 }
