@@ -3301,6 +3301,8 @@ rm -f tests/.cache/mmap_min_addr0; fx_rm tests/fixtures/personality.bin
 # main thread and on the threads de_thread killed -- the main thread carries on
 # here where the kernel renumbers, so the signals are handed over to it.
 check_fixture execsigs $'pending: USR1 USR2\nblocked: HUP INT USR1 USR2 TERM\ndone'
+# no_new_privs per thread: get, status, clone, fork, exec and TSYNC.
+check_fixture nnpthread $'exec by a thread with it\n  new image: get=1 thread-self=1\nexec by a thread without it\n  new image: get=0 thread-self=0\nsetter before: get=0 thread-self=0\nset=0\nsetter after: get=1 thread-self=1\nits thread: get=1 thread-self=1\nits child: get=1 thread-self=1\nmain: get=0 thread-self=0\nmain reads: setter=1 itself=0\nmain\'s thread: get=0 thread-self=0\nmain\'s child: get=0 thread-self=0\nmain installs a filter: 13\ntsync=0\nmain after tsync: get=1 thread-self=1\ndone'
 # A signal sent to a process just forked, in its execve, or pending across one is
 # not lost -- a second time with the process held in the emulator's half of the
 # fork and of the execve while the signal arrives.

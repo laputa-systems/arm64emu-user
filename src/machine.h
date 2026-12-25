@@ -149,6 +149,7 @@ struct Machine {
     u64 dethread_sigmask;     /* the exec'ing thread's blocked set, which the
                                * new image inherits (execve preserves it) */
     u32 dethread_personality; /* ...and its personality, as the exec left it */
+    u8  dethread_nnp;         /* ...and its no_new_privs, which an exec keeps */
     s32 dethread_pdeathsig;   /* ...and its host parent-death signal and timer */
     long dethread_slack;      /* slack, per-thread kernel state the exec'ing
                                * thread keeps */
@@ -314,14 +315,6 @@ struct Machine {
      * would send a request to the AF_UNIX stand-in itself. */
     struct NlFd { int fd; struct NlSock *sock; } *nl_fds;
     int nl_fds_count, nl_fds_cap;
-
-    /* prctl(PR_SET_NO_NEW_PRIVS) as the guest asked for it, which is not
-     * necessarily the host task flag: an Android app process already carries
-     * it from zygote, and answering PR_GET from the host would tell a guest it
-     * is locked down when it never asked (sudo-rs and friends refuse to run).
-     * One-way latch, fork-inherited with the rest of Machine, kept across
-     * execve exactly like the kernel's. */
-    u8 no_new_privs;
 
     /* personality(2) is per thread (g_tls.personality). This is the value a
      * thread of this process holds unless it or its creator changed it --
@@ -1797,9 +1790,23 @@ void ipc_fork_child(struct Machine *m);
 void robust_list_exit_self(CPU *c);
 void robust_list_exit_group(CPU *c);
 /* The guest thread registry (sys_proc.c): every live guest thread of this
- * process by tid, with its personality. thr_reg_pers answers 0 for a tid it
- * does not hold. A fork child starts over with its one thread. */
-void thr_reg_add(s32 tid, u32 pers);
+ * process by tid, with its personality and its no_new_privs. thr_reg_pers
+ * answers 0 for a tid it does not hold. A fork child starts over with its one
+ * thread.
+ *
+ * no_new_privs is what the guest asked for with prctl(PR_SET_NO_NEW_PRIVS),
+ * which is not necessarily the host thread's flag: an Android app process
+ * already carries it from zygote, and answering PR_GET from the host would
+ * tell a guest it is locked down when it never asked (sudo-rs and friends
+ * refuse to run). It is a task attribute: a thread takes its creator's
+ * (thr_reg_add's `creator`, 0 for the first), a fork child the forking
+ * thread's, and an execve keeps the exec'ing thread's. Only
+ * thr_reg_nnp_all, a SECCOMP_FILTER_FLAG_TSYNC install, sets it for others.
+ * thr_reg_nnp answers -1 for a tid the registry does not hold. */
+void thr_reg_add(s32 tid, u32 pers, s32 creator);
+void thr_reg_set_nnp(s32 tid, int nnp);
+void thr_reg_nnp_all(void);
+int  thr_reg_nnp(s32 tid);
 void thr_reg_del(s32 tid);
 void thr_reg_set_pers(s32 tid, u32 pers);
 int  thr_reg_pers(s32 tid, u32 *pers);

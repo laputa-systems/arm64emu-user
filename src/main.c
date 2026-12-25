@@ -999,7 +999,7 @@ int main(int argc, char **argv)
      * before the exec below judges it (and after the net, which is what a
      * seccomp filter refusing the host call lands on). */
     g_tls.personality = pers_initial();
-    thr_reg_add(g_tls.tid, g_tls.personality);
+    thr_reg_add(g_tls.tid, g_tls.personality, 0);
     /* Which RT signals this host will let us reserve, before anything installs
      * a handler on one or sends one. A number the host accepts but never
      * delivers would turn the kick below -- and every other wake-up riding it

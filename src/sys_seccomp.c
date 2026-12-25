@@ -481,8 +481,8 @@ static s64 seccomp_install(CPU *c, u64 flags, u64 prog_va) {
     if (len == 0 || len > G_BPF_MAXINSNS) return -EINVAL;
     /* The kernel requires no_new_privs (or CAP_SYS_ADMIN) so a filtered
      * process cannot gain privilege through a setuid exec it can no longer
-     * see. Our fake-root is that capability. */
-    if (!m->no_new_privs && !fake_root(m)) return -EACCES;
+     * see. Our fake-root is that capability. The flag is the caller's own. */
+    if (thr_reg_nnp(g_tls.tid) <= 0 && !fake_root(m)) return -EACCES;
 
     struct SeccompProg *p = malloc(sizeof *p + (size_t)len * sizeof(GSockFilter));
     if (!p) return -ENOMEM;
@@ -517,6 +517,11 @@ static s64 seccomp_install(CPU *c, u64 flags, u64 prog_va) {
     assign_mode(m, G_SECCOMP_MODE_FILTER);
     seccomp_publish_locked(m);
     task_unlock();
+    /* The chain binds every thread whatever the flags say, but only TSYNC
+     * hands the caller's no_new_privs on with it (seccomp_sync_threads). After
+     * the task lock, which ranks below the registry's. */
+    if ((flags & G_SECCOMP_FILTER_FLAG_TSYNC) && thr_reg_nnp(g_tls.tid) > 0)
+        thr_reg_nnp_all();
     return 0;
 }
 
