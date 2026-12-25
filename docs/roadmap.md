@@ -72,27 +72,27 @@ do not match the rootfs, and the three Crabc tests need root or
 
 ##### The full corpus
 
-Run 51615284194 (`9fc604f`) ran every test, not a sample:
+Run 51759575622 (`06acf67`, XSH `5490e60`) ran every test, not a sample:
 
 | Suite | native arm64 | arm64chroot `-j` |
 |---|---|---|
-| XSH, 17,935 tests | 17,572 ok, 105 failed, 258 skipped | 17,420 ok, 152 failed, 4 timed out, 359 skipped |
+| XSH, 18,884 tests | 18,510 ok, 114 failed, 260 skipped | 18,387 ok, 127 failed, 2 timed out, 368 skipped |
 | Crabc, 786 tests | 778 ok, 3 failed, 5 ignored | 778 ok, 3 failed, 5 ignored |
 
 Every difference has a cause in `bench/corpus/baseline-full.txt`, and a full run
-now passes or fails on it ([corpus comparison](corpus.md)). The 108 that do not
+now passes or fails on it ([corpus comparison](corpus.md)). The 116 that do not
 depend on speed:
 
 | Cause | Tests |
 |---|---|
-| namespaces, which are not created (known limitations); the tests skip | 91 |
-| Landlock, unsupported by design; the tests skip | 7 |
+| namespaces, which are not created (known limitations); the tests skip | 98 |
+| Landlock, unsupported by design; the tests skip | 8 |
 | `mountpoint --show` needs `statmount`, which the advertised 6.1 kernel lacks | 3 |
 | no pid 1, because a guest sees only guest processes | 2 |
 | the guest's own empty kernel log; the first process has no parent; a native test that another one's leftover user fails | 1 each |
 | `/proc/self/exe` of a removed program; `ss` on unix sockets | 1 each |
 
-Another 20 tests are listed as flaky, because the runner's speed decides them.
+Another 22 tests are listed as flaky, because the runner's speed decides them.
 Most start one applet, which the emulator compiles from nothing in a few seconds
 on a hosted runner, against a limit of 1 to 5 seconds. None of them hangs: each
 passed on a faster host, in another run or with its limit raised.
@@ -100,8 +100,11 @@ passed on a faster host, in another run or with its limit raised.
 The list had 69 entries when the emulated side ran a test on every CPU, and each
 full run found three to five more. With one test for every two CPUs a shard takes
 47 to 78 minutes, where it took 40 to 71, and six full runs missed no limit that
-had not been listed before. The 49 entries that all six met are gone. Run
-51675296629 (`5d684b9`) is the first green full run.
+had not been listed before. The 49 entries that all six met went. Run
+51675296629 (`5d684b9`) is the first green full run. Two of the 49 missed their
+limits again in run 51759575622 and are back: `tr` of the 12 GB that
+`test_gnu_od_big_w_log` writes, and the one second that the round-robin `split`
+test gives the applet.
 
 Run 51486787109, on the merge of the previous round of fixes, had 84 tests that
 failed or timed out where native passes. 54 of them are such speed limits and 10
@@ -112,6 +115,7 @@ are the environment. 20 were emulator defects, of which 14 are fixed. The fixes:
 | a syscall that `strace` cancels to inject an error | `tests/ptrace/cancelcall.c` |
 | `VmHWM` kept the peak of the image before an `execve` | `exechwm` |
 | a fault signal sent to a process whose main thread blocks it, or while it makes a thread | `syncsigshared`, `startsig` |
+| `no_new_privs` shared by all threads of a process, found by a new XSH test after that run | `nnpthread` |
 | `ioctl` on a closed descriptor, `BLKRRPART`, `FITRIM`, `SIOCETHTOOL` | `ioctldev` |
 | reads of `/proc/self/mem` | `procmem` |
 | the mount and file system type of a descriptor or a bind | `mntfd` |
