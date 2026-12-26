@@ -524,8 +524,10 @@ static inline int resolve_at_spell(CPU *c, int dirfd, u64 path_va, unsigned rfla
  * The stat also closes what this fallback used to leave open on such a host: a
  * component that turned into a symlink after the walk is now SEEN as one
  * rather than followed, which is the containment the pin exists for. */
-static inline int access_pinned(const PathPin *p, int mode) {
+static inline int access_pinned(const PathPin *p, int mode, int nofollow) {
 #ifdef SYS_faccessat2
+    if (!p->pinned && nofollow)
+        return (int)syscall(SYS_faccessat2, p->dfd, p->name, mode, AT_SYMLINK_NOFOLLOW);
     if (p->pinned) {
         long r = syscall(SYS_faccessat2, p->dfd, p->name, mode, AT_SYMLINK_NOFOLLOW);
         if (r == 0) return 0;
