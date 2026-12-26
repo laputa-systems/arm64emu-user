@@ -77,6 +77,7 @@ tests_x86_64_setrlimit.rs::x86_64_setrlimit_child_mutates_and_restores	ignored
 tests_x86_64_xattr.rs::x86_64_xattr_empty_fill_child_checks_all_path_and_descriptor_forms	ignored
 
 [xsh-flaky]
+core/tests/test-lscpu.xsh::test_lscpu_fixture_preserves_cpu_identity_and_offline_selection	emulated FAILED (the test's own time limit) with a test for every two CPUs in run 51656308414 and in one shard of the sample run 51865449768; ok in 51641155931 and 51656311565	https://github.com/laputa-systems/arm64emu-user/actions/runs/51865449768
 core/tests/test-gnu-od.xsh::test_gnu_od_big_w_log	emulated FAILED (one tr of 12 GB has a 240 s limit and takes 2 to 4 minutes of CPU) in runs 51486787109, 51615284194, 51759575622 and 51759582600; ok in nine other full runs, in 2m11s to 4m13s for the whole test	https://github.com/laputa-systems/arm64emu-user/actions/runs/51759582600
 
 [crabc-flaky]
