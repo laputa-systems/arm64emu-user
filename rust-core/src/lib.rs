@@ -1,4 +1,11 @@
 //! Retained AArch64 instruction decoding primitives.
+//!
+//! ```
+//! use arm64emu_core::{decode_bitmasks, RegisterWidth};
+//!
+//! let masks = decode_bitmasks(false, 0, 0, RegisterWidth::W64);
+//! assert_eq!(masks.map(|m| m.write), Some(0x0000_0001_0000_0001));
+//! ```
 #![forbid(unsafe_code)]
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
