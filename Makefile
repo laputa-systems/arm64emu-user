@@ -43,6 +43,15 @@ BUILDDIR  := build
 DEPFLAGS   = -MMD -MP
 
 NATIVE_OBJ := $(SRCS:%.c=$(BUILDDIR)/native/%.o)
+RUST_OBJ := $(SRCS:%.c=$(BUILDDIR)/rust/%.o)
+RUST_CARGO ?= cargo
+RUST_TARGET_DIR ?= $(CURDIR)/$(BUILDDIR)/rust-cargo
+RUST_NO_LLVM_FALLBACK ?= 0
+ifeq ($(RUST_NO_LLVM_FALLBACK),1)
+RUST_BUILD_FLAGS := --no-llvm-fallback
+else ifneq ($(RUST_NO_LLVM_FALLBACK),0)
+$(error RUST_NO_LLVM_FALLBACK must be 0 or 1)
+endif
 
 # Full-rebuild guard: a stamp holding the compiler + flags. When CC/CFLAGS/LTO
 # change (e.g. switching to a cross compiler), the stamp's contents change, its
@@ -62,8 +71,20 @@ $(BUILDDIR)/native/%.o: %.c $(BUILDCFG)
 arm64chroot: $(NATIVE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) $(ATOMIC)
 
+$(BUILDDIR)/rust/%.o: %.c $(BUILDCFG)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -DA64_RUST_CORE $(DEPFLAGS) -c $< -o $@
+
+.PHONY: rust-bridge
+rust-bridge:
+	CARGO_TARGET_DIR=$(RUST_TARGET_DIR) $(RUST_CARGO) build $(RUST_BUILD_FLAGS) --manifest-path rust-bridge/Cargo.toml
+
+arm64chroot-rust: $(RUST_OBJ) rust-bridge
+	$(CC) $(CFLAGS) -o $@ $(RUST_OBJ) $(RUST_TARGET_DIR)/debug/libarm64emu_bridge.a $(LDFLAGS) $(ATOMIC)
+
 # Per-object header dependencies emitted by -MMD (absent on the first build).
 -include $(NATIVE_OBJ:.o=.d)
+-include $(RUST_OBJ:.o=.d)
 
 # Provision the Alpine + glibc test rootfs from scratch (repo-local cache under
 # tests/.cache). run_tests.sh also does this automatically on first run; this is
@@ -123,7 +144,7 @@ test-jit: arm64chroot
 
 clean:
 	rm -rf $(BUILDDIR)
-	rm -f arm64chroot
+	rm -f arm64chroot arm64chroot-rust
 	rm -f tests/asm/*.bin tests/c/*.bin tests/*.bin tests/fixtures/*.bin tests/bench/*.bin tests/ptrace/*.bin
 	rm -f tests/jit_emu.sh
 

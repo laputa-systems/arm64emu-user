@@ -12,6 +12,9 @@
 #include "startprof.h"
 #include "thread.h"
 #include "predecode.h"
+#ifdef A64_RUST_CORE
+#include "rust_core.h"
+#endif
 
 __thread PDEnt g_pdcache[PD_SIZE];
 
@@ -23,6 +26,12 @@ int g_predecode = 1;   /* cleared by -nopd */
 /* Duplicated from decode.c (copied core, must stay unmodified there). */
 static bool pd_bitmasks(unsigned immN, unsigned imms, unsigned immr,
                         bool is64, u64 *wmask) {
+#ifdef A64_RUST_CORE
+    struct rust_masks masks = arm64emu_bitmasks(immN, imms, immr, is64);
+    if (!masks.valid) return false;
+    *wmask = masks.write;
+    return true;
+#else
     unsigned width = is64 ? 64 : 32;
     u32 nimms = ((immN & 1) << 6) | ((~imms) & 0x3f);
     if (nimms == 0) return false;
@@ -43,6 +52,7 @@ static bool pd_bitmasks(unsigned immN, unsigned imms, unsigned immr,
     if (!is64) wm = (u32)wm;
     *wmask = wm;
     return true;
+#endif
 }
 
 /* ---- DP immediate (top groups 0x8/0x9) ---- */

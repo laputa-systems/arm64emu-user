@@ -1,5 +1,6 @@
 # build outputs
 /arm64chroot
+/arm64chroot-rust
 /arm64chroot32
 /arm64chroot_armhf
 /arm64chroot_arm64

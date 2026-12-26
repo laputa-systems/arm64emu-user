@@ -591,15 +591,21 @@ system emulation. Do not register binfmt or silently fall back to QEMU.
 
 ### P1 / phase 3 — extract and incrementally port the retained core
 
-- The first Rust library slice decodes the write and top masks used by
-  logical-immediate and bitfield instructions. `sh tests/rust-core.sh`
-  compares all 16,384 combinations of the encoded fields and width with
-  `src/core/decode.c`. It is not yet connected to the emulator; C remains
-  the execution path. A local Forge v0.2.1 build and the same differential
-  test passed with nightly-2026-11-09 and `--no-llvm-fallback`; this covers
-  only this library, not a Rust translator or its workload. Native
-  instruction checks, corpus execution and performance measurements remain
-  pending.
+- `make arm64chroot-rust` builds an experimental binary using Rust mask
+  decoding in the interpreter and predecoder, and Rust arithmetic for
+  interpreted add/sub immediate instructions. The default C binary and the
+  JIT arithmetic emitter remain unchanged. `sh tests/rust-core.sh` compares
+  all 16,384 mask encodings and 16,868 arithmetic cases with the C helper.
+  `sh tests/rust-integration.sh` compares a guest instruction fixture with
+  QEMU and C in interpreter, predecode and JIT modes. The Rust library and
+  bridge also build with Forge v0.2.1, nightly-2026-11-09 and
+  `--no-llvm-fallback`. With the pinned corpus inputs from run 51874043818,
+  the C, Cargo-built and Forge-built binaries each produced the same results
+  for all 786 Crabc tests: 778 passed, three failed and five ignored. Each
+  ran the 252 binaries with the corpus runner in JIT mode. This is a C-to-Rust
+  comparison on one x86-64 host, not a fresh native Arm comparison; XSH corpus,
+  native instruction qualification and performance measurements remain
+  pending. See [corpus comparison](corpus.md) for the runner and pinned inputs.
 - Extract existing `src/core/` decoder and instruction semantics,
   `predecode.c`, guest state, `src/jit/ir.h`, frontend and AMD64
   backend as the donor boundaries; define small testable interfaces for

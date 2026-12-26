@@ -15,6 +15,27 @@ pub enum RegisterWidth {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub struct ArithmeticResult {
+    pub result: u64,
+    pub flags: u32,
+}
+
+/// Add two register values and a carry, producing the result and NZCV bits.
+pub fn add_with_carry(x: u64, y: u64, carry: bool, width: RegisterWidth) -> ArithmeticResult {
+    let bits = match width { RegisterWidth::W32 => 32, RegisterWidth::W64 => 64 };
+    let mask = u64::MAX >> (64 - bits);
+    let x = x & mask;
+    let y = y & mask;
+    let sum = u128::from(x) + u128::from(y) + u128::from(carry);
+    let result = sum as u64 & mask;
+    let n = (result >> (bits - 1)) as u32;
+    let z = u32::from(result == 0);
+    let c = ((sum >> bits) & 1) as u32;
+    let v = ((!(x ^ y) & (x ^ result)) >> (bits - 1)) as u32 & 1;
+    ArithmeticResult { result, flags: (n << 31) | (z << 30) | (c << 29) | (v << 28) }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 /// Masks used by logical-immediate and bitfield instructions.
 pub struct BitMasks {
     pub write: u64,

@@ -7,6 +7,9 @@
 #include "mmu.h"
 #include "esr.h"
 #include "sysreg.h"
+#ifdef A64_RUST_CORE
+#include "rust_core.h"
+#endif
 #include <stdio.h>
 
 /* FP/SIMD group hook (M4), implemented in exec_fpsimd.c. */
@@ -132,6 +135,7 @@ static u64 ror_within(u64 v, unsigned r, unsigned width) {
 
 /* 64-bit-form computation (the replication fills all 64 bits; a 32-bit
  * caller truncates — valid because immN==0 bounds esize to <=32 there). */
+#ifndef A64_RUST_CORE
 static bool decode_bitmasks_slow(unsigned immN, unsigned imms, unsigned immr,
                                  u64 *wmask, u64 *tmask) {
     u32 nimms = ((immN & 1) << 6) | ((~imms) & 0x3f);
@@ -155,6 +159,7 @@ static bool decode_bitmasks_slow(unsigned immN, unsigned imms, unsigned immr,
     *tmask = tm;
     return true;
 }
+#endif
 
 /* Memoized front (#10): every logical-immediate and every UBFM/SBFM/BFM
  * (i.e. all LSL/LSR/ASR/UBFX/... aliases) funnels through here, and the
@@ -165,6 +170,13 @@ static bool decode_bitmasks_slow(unsigned immN, unsigned imms, unsigned immr,
  * predecode.c is left alone (already computed once at predecode-fill time). */
 static bool decode_bitmasks(unsigned immN, unsigned imms, unsigned immr,
                             bool is64, u64 *wmask, u64 *tmask) {
+#ifdef A64_RUST_CORE
+    struct rust_masks masks = arm64emu_bitmasks(immN, imms, immr, is64);
+    if (!masks.valid) return false;
+    if (wmask) *wmask = masks.write;
+    if (tmask) *tmask = masks.top;
+    return true;
+#else
     static struct { u64 w, t; u8 state; } memo[1u << 13];   /* 0 unfilled/1 ok/2 bad */
     unsigned key = ((immN & 1) << 12) | ((immr & 0x3f) << 6) | (imms & 0x3f);
     if (memo[key].state == 0) {
@@ -179,6 +191,7 @@ static bool decode_bitmasks(unsigned immN, unsigned imms, unsigned immr,
     if (wmask) *wmask = wm;
     if (tmask) *tmask = tm;
     return true;
+#endif
 }
 
 /* ---------- field extraction ---------- */
@@ -205,8 +218,14 @@ static void dp_immediate(CPU *c, u32 insn) {
         u64 n = reg_xsp(c, Rn);
         u32 fl;
         u32 *flp = S ? &fl : NULL;         /* #9: skip NZCV math when discarded */
+#ifdef A64_RUST_CORE
+        struct rust_arithmetic arithmetic = arm64emu_add_with_carry(n, op ? ~imm : imm, op, sf);
+        u64 r = arithmetic.result;
+        if (flp) *flp = (u32)arithmetic.flags;
+#else
         u64 r = op ? add_with_carry(n, ~imm, 1, sf, flp)
                    : add_with_carry(n, imm, 0, sf, flp);
+#endif
         if (S) { c->nzcv = fl; set_x_sz(c, Rd, sf, r); }
         else set_xsp(c, Rd, sf ? r : (u32)r);
         return;
