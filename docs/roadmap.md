@@ -591,6 +591,15 @@ system emulation. Do not register binfmt or silently fall back to QEMU.
 
 ### P1 / phase 3 — extract and incrementally port the retained core
 
+- The first Rust library slice decodes the write and top masks used by
+  logical-immediate and bitfield instructions. `sh tests/rust-core.sh`
+  compares all 16,384 combinations of the encoded fields and width with
+  `src/core/decode.c`. It is not yet connected to the emulator; C remains
+  the execution path. A local Forge v0.2.1 build and the same differential
+  test passed with nightly-2026-11-09 and `--no-llvm-fallback`; this covers
+  only this library, not a Rust translator or its workload. Native
+  instruction checks, corpus execution and performance measurements remain
+  pending.
 - Extract existing `src/core/` decoder and instruction semantics,
   `predecode.c`, guest state, `src/jit/ir.h`, frontend and AMD64
   backend as the donor boundaries; define small testable interfaces for

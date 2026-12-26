@@ -8,6 +8,7 @@
 
 # incremental build tree (per-variant objects, .d deps, flags stamp)
 /build/
+/rust-core/target/
 
 # test binaries (built on demand by tests/run_tests.sh)
 tests/asm/*.bin
