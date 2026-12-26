@@ -1,24 +1,23 @@
 name: CI
 
-# Build and run the full differential test suite on every push, and on pull
-# requests. A push to a branch that also has an open PR fires BOTH a `push`
-# and a `pull_request` event — the concurrency group below collapses those two
-# (and any superseded run) into a single run per branch, so the suite never
-# executes twice for the same ref.
+# Build and run the full differential test suite on pull requests and on pushes
+# to main.
 on:
   push:
+    branches: [main]
   pull_request:
 
-# Same group for the push and the pull_request of a given branch:
-#   push       -> head_ref is empty, so ref_name ("my-branch") is used
-#   pull_request -> head_ref is the source branch ("my-branch")
-# cancel-in-progress then leaves exactly one live run per branch.
+# A new push to a pull request cancels its superseded run. Runs on main finish.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.head_ref || github.ref_name }}
-  cancel-in-progress: true
+  group: "${{ github.workflow }}-${{ github.head_ref || (github.event_name == 'push' && github.ref) || github.run_id }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
 
 jobs:
   changes:
@@ -29,7 +28,7 @@ jobs:
     outputs:
       code: ${{ steps.filter.outputs.code }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -59,7 +58,7 @@ jobs:
           - target: test-jit
             label: JIT
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -105,7 +104,7 @@ jobs:
       contents: read
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -149,7 +148,7 @@ jobs:
     env:
       CC: clang
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
 
@@ -179,7 +178,7 @@ jobs:
     permissions: {}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false

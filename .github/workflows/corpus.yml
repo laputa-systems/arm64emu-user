@@ -14,8 +14,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: corpus-${{ github.ref }}
-  cancel-in-progress: true
+  group: "${{ github.workflow }}-${{ github.head_ref || (github.event_name == 'push' && github.ref) || github.run_id }}"
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CORPUS: /home/runner/work/_temp/corpus
@@ -23,6 +23,10 @@ env:
   INPUTS: /home/runner/work/_temp/inputs
   XSH_STRIDE: ${{ inputs.xsh_stride || '10' }}
   XSH_SHARDS: "6"
+
+defaults:
+  run:
+    shell: bash -euo pipefail {0}
 
 jobs:
   changes:
@@ -33,7 +37,7 @@ jobs:
     outputs:
       code: ${{ steps.filter.outputs.code }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
@@ -53,7 +57,7 @@ jobs:
       contents: read
     timeout-minutes: 150
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Fetch pinned corpus
@@ -62,7 +66,7 @@ jobs:
         run: sh bench/corpus/crabc-docker.sh "$CORPUS"
       - name: Build the corpus rootfs
         run: sh bench/corpus/rootfs.sh build "$CORPUS" "$INPUTS"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: corpus-inputs
           path: /home/runner/work/_temp/inputs
@@ -79,7 +83,7 @@ jobs:
       - name: crabc-rs (native)
         if: always()
         run: '"$CORPUS/xsh-bin/aarch64/xsh" bench/corpus/run.xsh -- crabc "$CORPUS" out/native "$ROOTFS"'
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: native-results
@@ -96,7 +100,7 @@ jobs:
       contents: read
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Build
@@ -109,7 +113,7 @@ jobs:
         run: PATH="$CORPUS/xsh-bin/x86_64:$PATH" xsht test tests/corpus_environment_test.xsh
       - name: Check shard comparison
         run: PATH="$CORPUS/xsh-bin/x86_64:$PATH" xsht test tests/corpus_shard_test.xsh
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: corpus-inputs
           path: /home/runner/work/_temp/inputs
@@ -124,7 +128,7 @@ jobs:
       - name: crabc-rs (arm64chroot -j --strict)
         if: always()
         run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- crabc "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot"'
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: chroot-base
@@ -145,14 +149,14 @@ jobs:
       matrix:
         shard: [0, 1, 2, 3, 4, 5]
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Build
         run: make -j4
       - name: Fetch pinned corpus
         run: sh bench/corpus/fetch.sh "$CORPUS"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: corpus-inputs
           path: /home/runner/work/_temp/inputs
@@ -164,7 +168,7 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: '"$CORPUS/xsh-bin/x86_64/xsh" bench/corpus/run.xsh -- xsh "$CORPUS" out/chroot "$ROOTFS" --emulator "$PWD/arm64chroot" --stride "$XSH_STRIDE" --shards "$XSH_SHARDS" --shard "$SHARD"'
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: chroot-xsh-${{ matrix.shard }}
@@ -183,20 +187,20 @@ jobs:
       contents: read
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
       - name: Fetch pinned corpus
         run: sh bench/corpus/fetch.sh "$CORPUS"
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: native-results
           path: out/native
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: chroot-base
           path: out/chroot
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      - uses: actions/download-artifact@v8.0.2
         with:
           pattern: chroot-xsh-*
           path: out/shards
@@ -209,7 +213,7 @@ jobs:
       - name: Compare results
         if: always()
         run: sh bench/corpus/compare.sh out/native out/chroot >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
           name: chroot-results
@@ -228,7 +232,7 @@ jobs:
     permissions: {}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
