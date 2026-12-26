@@ -260,7 +260,7 @@ make test            # differential test suite
 mask decoding in the interpreter and predecoder, and Rust add-with-carry
 for interpreted add/sub immediate instructions. The ordinary build and JIT
 arithmetic emitter remain C. `sh tests/rust-core.sh` checks the Rust
-primitives against C; `sh tests/rust-integration.sh` compares the guest
+primitives against C; `sh tests/rust-integration-linux.sh` compares the guest
 instruction fixture with QEMU and the C binary in each execution mode.
 The latter needs both binaries, Clang with an AArch64 target, LLD and QEMU.
 To build the Rust bridge with Forge without LLVM fallback, use an installed

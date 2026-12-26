@@ -596,7 +596,7 @@ system emulation. Do not register binfmt or silently fall back to QEMU.
   interpreted add/sub immediate instructions. The default C binary and the
   JIT arithmetic emitter remain unchanged. `sh tests/rust-core.sh` compares
   all 16,384 mask encodings and 16,868 arithmetic cases with the C helper.
-  `sh tests/rust-integration.sh` compares a guest instruction fixture with
+  `sh tests/rust-integration-linux.sh` compares a guest instruction fixture with
   QEMU and C in interpreter, predecode and JIT modes. The Rust library and
   bridge also build with Forge v0.2.1, nightly-2026-11-09 and
   `--no-llvm-fallback`. With the pinned corpus inputs from run 51874043818,
