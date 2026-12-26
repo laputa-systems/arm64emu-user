@@ -17,6 +17,18 @@ on a 32-core x86_64 host at load1 22 to 25, inside a memory-capped cgroup.
 Native arm64 references came from Alpine 3.22 in Docker on an Apple M1 Max
 (kernel 7.3.7) and from `ubuntu-24.04-arm` CI.
 
+### Current C reference for the Rust port
+
+The Rust port uses `77ef04cf54c7fbb96b646e5e6d25f591567de3b0`
+for its C reference. From a clean checkout at that commit, run
+`make arm64chroot` with the Makefile defaults (`cc`, `-O2`, gnu11).
+The exact commit passed [CI](https://github.com/laputa-systems/arm64emu-user/actions/runs/51874043843)
+and the [corpus](https://github.com/laputa-systems/arm64emu-user/actions/runs/51874043818).
+The corpus run compared native Arm with x86-64 JIT using the pinned inputs
+in `bench/corpus/pins.sh`: all Crabc tests and every tenth XSH test. It is
+not a full XSH corpus run; the earlier full-run limits below still apply.
+The historical tag below remains available, but is not the Rust port pin.
+
 ### Frozen C reference
 
 The annotated tag `reference/c-2026-12-21` pins
