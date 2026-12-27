@@ -212,17 +212,18 @@ static void dp_immediate(CPU *c, u32 insn) {
         return;
     }
     if (t == 0x22) {                              /* add/sub immediate */
-        bool op = BIT(30), S = BIT(29), sh = BIT(22);
-        u64 imm = BITS(21, 10);
-        if (sh) imm <<= 12;
+        bool S = BIT(29);
         u64 n = reg_xsp(c, Rn);
         u32 fl;
-        u32 *flp = S ? &fl : NULL;         /* #9: skip NZCV math when discarded */
 #ifdef A64_RUST_CORE
-        struct rust_arithmetic arithmetic = arm64emu_add_with_carry(n, op ? ~imm : imm, op, sf);
+        struct rust_arithmetic arithmetic = arm64emu_add_sub_immediate(insn, n);
         u64 r = arithmetic.result;
-        if (flp) *flp = (u32)arithmetic.flags;
+        fl = (u32)arithmetic.flags;
 #else
+        bool op = BIT(30), sh = BIT(22);
+        u64 imm = BITS(21, 10);
+        if (sh) imm <<= 12;
+        u32 *flp = S ? &fl : NULL;
         u64 r = op ? add_with_carry(n, ~imm, 1, sf, flp)
                    : add_with_carry(n, imm, 0, sf, flp);
 #endif

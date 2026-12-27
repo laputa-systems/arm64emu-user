@@ -35,6 +35,14 @@ pub fn add_with_carry(x: u64, y: u64, carry: bool, width: RegisterWidth) -> Arit
     ArithmeticResult { result, flags: (n << 31) | (z << 30) | (c << 29) | (v << 28) }
 }
 
+/// Execute an add/subtract immediate instruction on its source register value.
+pub fn add_sub_immediate(insn: u32, source: u64) -> ArithmeticResult {
+    let width = if insn >> 31 != 0 { RegisterWidth::W64 } else { RegisterWidth::W32 };
+    let subtract = insn & (1 << 30) != 0;
+    let immediate = u64::from((insn >> 10) & 0xfff) << if insn & (1 << 22) != 0 { 12 } else { 0 };
+    add_with_carry(source, if subtract { !immediate } else { immediate }, subtract, width)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 /// Masks used by logical-immediate and bitfield instructions.
 pub struct BitMasks {

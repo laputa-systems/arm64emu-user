@@ -1,4 +1,4 @@
-use arm64emu_core::{add_with_carry, decode_bitmasks, ArithmeticResult, BitMasks, RegisterWidth};
+use arm64emu_core::{add_sub_immediate, add_with_carry, decode_bitmasks, ArithmeticResult, BitMasks, RegisterWidth};
 use std::process::Command;
 
 #[test]
@@ -61,4 +61,25 @@ fn arithmetic_boundaries_match_the_c_reference() {
         count += 1;
     }
     assert_eq!(count, 16_868);
+}
+
+#[test]
+fn add_sub_immediate_matches_the_c_reference() {
+    let oracle = std::env::var_os("ARM64EMU_C_ORACLE").expect("run tests/rust-core.sh");
+    let output = Command::new(oracle).arg("immediate").output().expect("run C reference");
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let mut count = 0;
+    for line in stdout.lines() {
+        let mut fields = line.split_whitespace();
+        let insn = u32::from_str_radix(fields.next().unwrap(), 16).unwrap();
+        let source = u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
+        let result = u64::from_str_radix(fields.next().unwrap(), 16).unwrap();
+        let flags = u32::from_str_radix(fields.next().unwrap(), 16).unwrap();
+        assert_eq!(fields.next(), None);
+        assert_eq!(add_sub_immediate(insn, source), ArithmeticResult { result, flags },
+                   "insn={insn:x} source={source:x}");
+        count += 1;
+    }
+    assert_eq!(count, 512);
 }

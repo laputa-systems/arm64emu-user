@@ -592,10 +592,12 @@ system emulation. Do not register binfmt or silently fall back to QEMU.
 ### P1 / phase 3 — extract and incrementally port the retained core
 
 - `make arm64chroot-rust` builds an experimental binary using Rust mask
-  decoding in the interpreter and predecoder, and Rust arithmetic for
-  interpreted add/sub immediate instructions. The default C binary and the
+  decoding in the interpreter and predecoder, and Rust instruction decoding
+  and arithmetic for interpreted add/sub immediate instructions. Set
+  `RUST_PROFILE=release` for optimized Rust. The default C binary and the
   JIT arithmetic emitter remain unchanged. `sh tests/rust-core.sh` compares
-  all 16,384 mask encodings and 16,868 arithmetic cases with the C helper.
+  all 16,384 mask encodings, 16,868 arithmetic cases and 512 add/sub immediate
+  cases with the C helper.
   `sh tests/rust-integration-linux.sh` compares a guest instruction fixture with
   QEMU and C in interpreter, predecode and JIT modes. The Rust library and
   bridge also build with Forge v0.2.1, nightly-2026-11-09 and

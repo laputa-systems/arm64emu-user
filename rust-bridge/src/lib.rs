@@ -1,4 +1,4 @@
-use arm64emu_core::{add_with_carry, decode_bitmasks, RegisterWidth};
+use arm64emu_core::{add_sub_immediate, decode_bitmasks, RegisterWidth};
 
 #[repr(C)]
 pub struct Masks {
@@ -30,8 +30,8 @@ pub extern "C" fn arm64emu_bitmasks(n: u32, imms: u32, immr: u32, is64: u32) -> 
 }
 
 #[unsafe(no_mangle)]
-/// C ABI entry point for addition and its NZCV flags.
-pub extern "C" fn arm64emu_add_with_carry(x: u64, y: u64, carry: u32, is64: u32) -> Arithmetic {
-    let value = add_with_carry(x, y, carry != 0, width(is64));
+/// C ABI entry point for an add/subtract immediate instruction.
+pub extern "C" fn arm64emu_add_sub_immediate(insn: u32, source: u64) -> Arithmetic {
+    let value = add_sub_immediate(insn, source);
     Arithmetic { result: value.result, flags: u64::from(value.flags) }
 }

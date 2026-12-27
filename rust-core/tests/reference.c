@@ -1,6 +1,26 @@
 #include "../../src/core/decode.c"
 
 int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "immediate") == 0) {
+        const u64 values[] = {0, 1, 0x7fffffff, 0x80000000, 0xffffffff,
+            0x7fffffffffffffffULL, 0x8000000000000000ULL, ~0ULL};
+        const unsigned immediates[] = {0, 1, 0x7ff, 0xfff};
+        for (unsigned sf = 0; sf < 2; sf++)
+            for (unsigned op = 0; op < 2; op++)
+                for (unsigned set = 0; set < 2; set++)
+                    for (unsigned shift = 0; shift < 2; shift++)
+                        for (unsigned i = 0; i < sizeof immediates / sizeof immediates[0]; i++)
+                            for (unsigned j = 0; j < sizeof values / sizeof values[0]; j++) {
+                                u32 insn = (sf << 31) | (op << 30) | (set << 29) |
+                                    (0x22u << 23) | (shift << 22) | (immediates[i] << 10);
+                                u64 imm = (u64)immediates[i] << (shift ? 12 : 0);
+                                u32 flags;
+                                u64 result = add_with_carry(values[j], op ? ~imm : imm, op, sf, &flags);
+                                printf("%x %llx %llx %x\n", insn, (unsigned long long)values[j],
+                                       (unsigned long long)result, flags);
+                            }
+        return ferror(stdout) ? 1 : 0;
+    }
     if (argc == 2 && strcmp(argv[1], "arithmetic") == 0) {
         const u64 values[] = {0, 1, 2, 0x7fffffff, 0x80000000, 0xffffffff,
             0x100000000ULL, 0x7fffffffffffffffULL, 0x8000000000000000ULL,

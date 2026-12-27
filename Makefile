@@ -46,9 +46,15 @@ NATIVE_OBJ := $(SRCS:%.c=$(BUILDDIR)/native/%.o)
 RUST_OBJ := $(SRCS:%.c=$(BUILDDIR)/rust/%.o)
 RUST_CARGO ?= cargo
 RUST_TARGET_DIR ?= $(CURDIR)/$(BUILDDIR)/rust-cargo
+RUST_PROFILE ?= debug
+ifeq ($(RUST_PROFILE),release)
+RUST_BUILD_FLAGS := --release
+else ifneq ($(RUST_PROFILE),debug)
+$(error RUST_PROFILE must be debug or release)
+endif
 RUST_NO_LLVM_FALLBACK ?= 0
 ifeq ($(RUST_NO_LLVM_FALLBACK),1)
-RUST_BUILD_FLAGS := --no-llvm-fallback
+RUST_BUILD_FLAGS += --no-llvm-fallback
 else ifneq ($(RUST_NO_LLVM_FALLBACK),0)
 $(error RUST_NO_LLVM_FALLBACK must be 0 or 1)
 endif
@@ -80,7 +86,7 @@ rust-bridge:
 	CARGO_TARGET_DIR=$(RUST_TARGET_DIR) $(RUST_CARGO) build $(RUST_BUILD_FLAGS) --manifest-path rust-bridge/Cargo.toml
 
 arm64chroot-rust: $(RUST_OBJ) rust-bridge
-	$(CC) $(CFLAGS) -o $@ $(RUST_OBJ) $(RUST_TARGET_DIR)/debug/libarm64emu_bridge.a $(LDFLAGS) $(ATOMIC)
+	$(CC) $(CFLAGS) -o $@ $(RUST_OBJ) $(RUST_TARGET_DIR)/$(RUST_PROFILE)/libarm64emu_bridge.a $(LDFLAGS) $(ATOMIC)
 
 # Per-object header dependencies emitted by -MMD (absent on the first build).
 -include $(NATIVE_OBJ:.o=.d)
