@@ -10,7 +10,11 @@ compares the two runs in two steps, and each step fails the workflow:
 The emulated XSH selection runs in a matrix of `XSH_SHARDS` jobs, one shard
 each, while the environment probe and the Crabc suite run once. A separate job
 merges the shard logs into the complete emulated result and does both
-comparisons. `run.xsh xsh --shards N --shard I` takes the I'th round-robin
+comparisons. It fetches only the digest-pinned x86_64 XSH runtime with
+`sh bench/corpus/fetch.sh "$CORPUS" compare`. The native and emulated guests
+still receive both source trees and all four binaries.
+
+`run.xsh xsh --shards N --shard I` takes the I'th round-robin
 slice of the stride-selected ids; the unsharded invocation, its `xsh-ids.json`
 and the baseline selection digest do not change. Each shard writes
 `xsh-shard.json` beside its id manifest. `run.xsh merge NATIVE SHARDS OUT`

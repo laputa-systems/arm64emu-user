@@ -190,8 +190,8 @@ jobs:
       - uses: actions/checkout@v7.0.1
         with:
           persist-credentials: false
-      - name: Fetch pinned corpus
-        run: sh bench/corpus/fetch.sh "$CORPUS"
+      - name: Fetch pinned XSH for comparison
+        run: sh bench/corpus/fetch.sh "$CORPUS" compare
       - uses: actions/download-artifact@v8.0.2
         with:
           name: native-results
