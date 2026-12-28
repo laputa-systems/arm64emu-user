@@ -24,6 +24,13 @@ per selected id, no duplicates) before writing the merged `xsh.log` and
 `xsh-ids.json`; a missing, truncated, duplicated or disagreeing shard fails
 instead of contributing a partial log.
 
+The emulated environment and Crabc job uploads `chroot-base-N`, where
+`N` is the attempt that produced the files. The comparison reads that
+attempt from the producer's job output. A producer retry can leave the
+older artifact visible, and a comparison-only retry has its own attempt
+number. For a timed-out test, inspect the producer's `crabc/exits.tsv`
+and log before comparing the results.
+
 A green workflow means that every known difference is written down with a
 reason, not merely that the jobs ran.
 

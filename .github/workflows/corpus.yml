@@ -91,6 +91,8 @@ jobs:
 
   chroot-x86_64:
     name: chroot-x86_64 (environment + crabc)
+    outputs:
+      attempt: ${{ github.run_attempt }}
     needs:
       - changes
       - native-arm64
@@ -131,7 +133,7 @@ jobs:
       - uses: actions/upload-artifact@v7.0.2
         if: always()
         with:
-          name: chroot-base
+          name: chroot-base-${{ github.run_attempt }}
           path: out/chroot
 
   chroot-x86_64-xsh:
@@ -198,7 +200,7 @@ jobs:
           path: out/native
       - uses: actions/download-artifact@v8.0.2
         with:
-          name: chroot-base
+          name: chroot-base-${{ needs.chroot-x86_64.outputs.attempt }}
           path: out/chroot
       - uses: actions/download-artifact@v8.0.2
         with:
