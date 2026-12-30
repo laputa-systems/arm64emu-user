@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    paths-ignore: [work/**, .github/workflows/fleet-policy.yml]
 
 # A new push to a pull request cancels its superseded run. Runs on main finish.
 concurrency:
