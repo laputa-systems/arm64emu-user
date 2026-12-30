@@ -1,0 +1,26 @@
+{
+  "kind": "ticket",
+  "version": 2,
+  "ref": {
+    "repo": "laputa-systems/arm64emu-user",
+    "id": "AEU-1"
+  },
+  "title": "Make kernel path resolution the only mode",
+  "priority": "P2",
+  "state": "open",
+  "problem": "Draft pull request 31 lets the host kernel resolve guest paths and matches the legacy resolver on all 282 fixtures and both corpora, except where a user namespace maps a single ID. Two resolvers would have to be kept equal, so kernel paths are worth merging only if the legacy resolver goes. The first of five steps, ID parity, stopped: Threadripper has no subordinate ID ranges. Even a full map leaves host root unmapped, so root-owned host files outside /proc read as owned by 65534.",
+  "recommendation": "Implement and test the full ID map in GitHub CI and in a disposable VM, where subordinate ranges are available without changing Threadripper. Then take the remaining steps of pull request 31, one pull request each.",
+  "done_when": [
+    "The five steps of pull request 31 are merged and about 1,650 lines of src/path.c are gone, or the pull request is closed and the roadmap says the legacy resolver stays.",
+    "If kernel paths are adopted, every fixture and both corpora match the legacy resolver apart from the documented owner of unmapped host files."
+  ],
+  "scope": [
+    "src/path.c",
+    "src/main.c",
+    "src/sys_file.c",
+    "docs/roadmap.md"
+  ],
+  "decision_ids": [
+    "AEU-1/id-map"
+  ]
+}

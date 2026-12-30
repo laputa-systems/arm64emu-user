@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "id": "AEU-1/id-map",
+  "repo": "laputa-systems/arm64emu-user",
+  "question": "May kernel path resolution replace the legacy resolver, although host files owned by root would show owner 65534 in the guest?",
+  "kind": "decision",
+  "options": [
+    {
+      "id": "vm",
+      "label": "Yes, and test the ID map in CI and a disposable VM; leave Threadripper unchanged"
+    },
+    {
+      "id": "host",
+      "label": "Yes, and set up subordinate IDs on Threadripper as root"
+    },
+    {
+      "id": "legacy",
+      "label": "No, keep the legacy resolver and close pull request 31"
+    }
+  ],
+  "reason": "Kernel paths remove about 1,650 lines of path handling and make path calls faster, but showed no gain on whole workloads. CI and a VM can supply the ID ranges, so the production host need not change.",
+  "risk": "The wrong owner on root-owned host files cannot be fixed. Hosts that refuse user namespaces, such as a stock Ubuntu 24.04, could no longer run the emulator. The host option changes /etc/subuid and /etc/subgid and installs setuid helpers on Threadripper.",
+  "recommendation": "vm",
+  "blocked": [
+    {
+      "repo": "laputa-systems/arm64emu-user",
+      "id": "AEU-1"
+    }
+  ],
+  "evidence": [
+    {
+      "ref": "docs/roadmap.md:556-566",
+      "revision": "0f5ac59aa3418b3014287b970f512c09057dff6d",
+      "status": "ready"
+    }
+  ],
+  "prerequisites": [],
+  "answers": [],
+  "fulfillment": []
+}

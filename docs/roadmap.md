@@ -562,9 +562,8 @@ system emulation. Do not register binfmt or silently fall back to QEMU.
   subordinate id map is possible in CI but not on threadripper as
   configured. Even a full map leaves real root and the caller's
   supplementary groups unmapped, so host-root-owned files outside /proc
-  read as 65534. Kernel-only paths wait on an owner decision: either
-  approve the threadripper subid setup and accept that residual, or keep
-  the legacy resolver.
+  read as 65534. Ticket [AEU-1](../work/tickets/AEU-1.json) holds the
+  remaining work and the owner question it waits on.
 - In parallel, assess direct/reserved guest address mapping versus the
   existing soft MMU/D-TLB. Keep the reference memory path until the
   experiment proves guest address-space, protection, mapping, fault,
