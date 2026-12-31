@@ -1639,6 +1639,7 @@ int path_pin(struct Machine *m, const char *canon, const char *host, PathPin *p)
     p->dfd = AT_FDCWD;
     p->pinned = 0;
     p->lowfd = -1;
+    p->kernel = 0;
     p->base[0] = 0;
     if (host != p->host) {
         if (strlen(host) + 1 > sizeof p->host) return -ENAMETOOLONG;
@@ -1701,10 +1702,11 @@ int path_pin(struct Machine *m, const char *canon, const char *host, PathPin *p)
 }
 
 void path_unpin(PathPin *p) {
-    if (p->dfd >= 0) fdheld_close(p->dfd);
+    if (p->dfd >= 0 && !p->kernel) fdheld_close(p->dfd);   /* a kernel pin's is the guest's */
     p->dfd = AT_FDCWD;
     p->pinned = 0;
     p->lowfd = -1;
+    p->kernel = 0;
     p->name = p->host;
 }
 
@@ -2636,6 +2638,58 @@ static int path_resolve_walk(struct Machine *m, int dirfd, const char *gpath,
     return r < 0 || pin->pinned ? r : path_pin(m, canon, pin->host, pin);
 }
 
+static int kp_in_zone(const char *abs) {
+    const char *p = abs;
+    while (*p == '/') p++;
+    return (!strncmp(p, "proc", 4) && (p[4] == 0 || p[4] == '/')) ||
+           (!strncmp(p, "dev", 3) && (p[3] == 0 || p[3] == '/'));
+}
+
+int kpath_direct(struct Machine *m, int dirfd, const char *gpath, char *spell,
+                 char *abs) {
+    if (!m->kernel_paths || !gpath[0] || bind_count() > 0 || croot_active(m)) return 0;
+    size_t gl = strlen(gpath);
+    char base[PATH_MAX];
+    if (gpath[0] == '/') {
+        strcpy(base, "/");
+        strcpy(spell, gpath);
+    } else if (dirfd == G_AT_FDCWD) {
+        cwd_get(m, base);
+        strcpy(spell, gpath);
+    } else {
+        char link[64];
+        snprintf(link, sizeof link, "/proc/self/fd/%d", dirfd);
+        ssize_t n = readlink(link, base, sizeof base - 1);
+        if (n <= 0 || base[0] != '/') return 0;
+        base[n] = 0;
+        if (strstr(base, " (deleted)") || (size_t)n + 1 + gl >= PATH_MAX) return 0;
+        snprintf(spell, PATH_MAX, "%s/%s", base, gpath);
+    }
+    char tmp[PATH_MAX];
+    if (!abs) abs = tmp;
+    size_t o = 0;
+    abs[o++] = '/';
+    for (int pass = 0; pass < 2; pass++) {
+        const char *s = pass ? gpath : base;
+        while (*s) {
+            while (*s == '/') s++;
+            const char *e = s;
+            while (*e && *e != '/') e++;
+            size_t l = (size_t)(e - s);
+            if (l == 2 && s[0] == '.' && s[1] == '.') return 0;
+            if (l && !(l == 1 && s[0] == '.')) {
+                if (o + l + 2 >= PATH_MAX) return 0;
+                if (o > 1) abs[o++] = '/';
+                memcpy(abs + o, s, l);
+                o += l;
+            }
+            s = e;
+        }
+    }
+    abs[o] = 0;
+    return !kp_in_zone(abs);
+}
+
 /* Resolve a guest path and pin it in one step, taking the optimistic route
  * where it applies.
  *
@@ -2701,10 +2755,30 @@ int path_resolve_pin(struct Machine *m, int dirfd, const char *gpath,
     pin->dfd = AT_FDCWD;
     pin->pinned = 0;
     pin->lowfd = -1;
+    pin->kernel = 0;
     pin->name = pin->host;
     pin->host[0] = 0;
     size_t glen = strlen(gpath);
     pin->slash = glen && gpath[glen - 1] == '/';
+    int rel = gpath[0] != '/' && dirfd != G_AT_FDCWD;
+    if (!(flags & (PATH_BENEATH | PATH_IN_ROOT | PATH_NO_SYMLINKS | PATH_NO_MAGICLINKS |
+                   PATH_NO_XDEV | PATH_LEGACY)) &&
+        (!rel || glen < sizeof pin->base) &&
+        kpath_direct(m, dirfd, gpath, pin->host, canon_out)) {
+        /* The host kernel resolves the name as the guest's would, trailing
+         * slash and all, so nothing is pinned and the caller passes the
+         * guest's own follow flags through. */
+        pin->slash = 0;
+        pin->kernel = 1;
+        /* Relative to a descriptor, the kernel walks from the descriptor itself,
+         * which no rename of its path can redirect; host keeps the spelling. */
+        if (rel) {
+            memcpy(pin->base, gpath, glen + 1);
+            pin->dfd = dirfd;
+            pin->name = pin->base;
+        }
+        return 0;
+    }
     int fast = !pathfast_off() && !(flags & PATH_NO_XDEV);
     if (fast) {
         int r = path_walk(m, dirfd, gpath, flags, pin->host, canon, &fast, NULL);
@@ -2741,6 +2815,7 @@ int path_resolve_pin(struct Machine *m, int dirfd, const char *gpath,
         pin->dfd = AT_FDCWD;
         pin->pinned = 0;
         pin->lowfd = -1;
+        pin->kernel = 0;
         pin->name = pin->host;
         pin->host[0] = 0;
         return r;
