@@ -10,14 +10,17 @@
  * at the wrong address, so a pthread_cancel unwinding out of the handler that
  * interrupted it jumped to garbage.
  *
- * A thread takes a flood of SIGUSR1 and SIGUSR2, the two handlers blocking
- * only their own signal, so that one is often on its way while the other
- * returns. Each compares the pc its frame saved with the trampoline, which is
- * its own return address. Nothing can place a signal on those two
- * instructions on demand, so this is a matter of odds: of 20000 deliveries,
- * the emulator used to put up to a few hundred there, in most runs under the
- * interpreter and in some under the JIT. The counters are atomic because the
- * two handlers nest.
+ * A thread takes SIGUSR1 and SIGUSR2 in turn, the two handlers blocking only
+ * their own signal, and each is sent as soon as the handler of the last has
+ * counted it, so that one is on its way while the other returns. The sender
+ * waits for that count: signals sent without a pause interrupt the thread
+ * faster than the emulator runs its handlers, and the test took minutes. Each
+ * handler compares the pc its frame saved with the trampoline, which is its
+ * own return address. Nothing can place a signal on those two instructions on
+ * demand, so this is a matter of odds: of 100000 deliveries, the emulator used
+ * to put up to twenty or so there. On a machine too busy to run both threads
+ * at once each delivery costs a time slice, so the sender also stops after ten
+ * seconds. The counters are atomic because the two handlers nest.
  * Self-checking: an emulator property, not something every kernel
  * guarantees. */
 #define _GNU_SOURCE
@@ -27,14 +30,15 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <ucontext.h>
 #include <unistd.h>
 
-#define ROUNDS 20000
+#define ROUNDS 100000
 
 static volatile unsigned long tramp;
 static long handled, on_tramp;
-static volatile int tid_b;
+static volatile int tid_b, over;
 
 static void on_sig(int s, siginfo_t *si, void *uc_) {
     (void)s; (void)si;
@@ -53,7 +57,7 @@ static void *target(void *a) {
     sigaddset(&m, SIGUSR2);
     pthread_sigmask(SIG_UNBLOCK, &m, NULL);
     tid_b = (int)syscall(SYS_gettid);
-    while (handled < ROUNDS) { __asm__ volatile("" ::: "memory"); }
+    while (!over) { __asm__ volatile("" ::: "memory"); }
     return NULL;
 }
 
@@ -74,10 +78,15 @@ int main(void) {
     pthread_create(&t, NULL, target, NULL);
     while (!tid_b) sched_yield();
     pid_t pid = getpid();
-    for (long i = 0; handled < ROUNDS; i++) {
+    time_t end = time(NULL) + 10;
+    for (long i = 0; i < ROUNDS; i++) {
+        if ((i & 255) == 0 && time(NULL) >= end) break;
+        long seen = handled;
         syscall(SYS_tgkill, pid, tid_b, (i & 1) ? SIGUSR2 : SIGUSR1);
-        if ((i & 63) == 63) sched_yield();
+        for (int spins = 0; handled == seen; spins++)
+            if (spins >= 1000) sched_yield();
     }
+    over = 1;
     pthread_join(t, NULL);
     printf("on_trampoline=%ld\n", on_tramp);
     printf("done\n");
